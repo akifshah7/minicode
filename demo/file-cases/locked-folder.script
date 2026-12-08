@@ -1,0 +1,6 @@
+# A writable file in a folder that allows no new files: there is no safe way
+# to replace it, so it is left alone.
+key ctrl+end
+type my edit
+key ctrl+s
+screenshot screenshots/11-locked-folder-save-refused.png

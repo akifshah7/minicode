@@ -1,0 +1,7 @@
+# Opened with a path that does not exist yet: starts empty, and the file
+# appears on the first save.
+screenshot screenshots/1-new-file-opened.png
+type This file did not exist a moment ago.
+key enter
+key ctrl+s
+screenshot screenshots/2-new-file-saved.png

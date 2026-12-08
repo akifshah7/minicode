@@ -1,0 +1,40 @@
+# Edits a copy of demo/notes.txt, saves it and takes a picture of the window.
+# From the repository root:
+#
+#   mkdir -p scratch && cp demo/notes.txt scratch/notes.txt
+#   xvfb-run -a ./target/release/minicode scratch/notes.txt --script demo/edit-and-save.script
+#
+# Afterwards scratch/notes.txt holds the edited text and scratch/demo.png the picture.
+
+# Replace a word: double-click "milk" and type over it.
+doubleclick 8:8
+type oat milk
+
+# Move a line: triple-click "fix the bike", cut it, paste it two lines up.
+tripleclick 14:10
+key ctrl+x
+key up 2
+key ctrl+v
+
+# Add a list item. Enter keeps the indentation; Backspace fixes a typo.
+click 9:20
+key enter
+type - cofee
+key backspace 2
+type fee
+
+# Copy a word from the title and paste it into a new last line.
+doubleclick 1:3
+key ctrl+c
+key ctrl+end
+key ctrl+v
+type  saved this from a script.
+key enter
+
+# Shrink the window, scroll back to the top, select the shopping list by
+# dragging, and save.
+resize 900 560
+wheel up 20
+drag 7:5 10:13
+key ctrl+s
+screenshot scratch/demo.png

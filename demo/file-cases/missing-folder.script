@@ -1,0 +1,9 @@
+# A new file in a folder that does not exist: saving is refused with the
+# reason, the text stays. The runner creates the folder during the wait.
+screenshot screenshots/8-missing-folder-opened.png
+type notes for a folder that is not there yet
+key ctrl+s
+screenshot screenshots/9-missing-folder-save-refused.png
+wait 1500
+key ctrl+s
+screenshot screenshots/10-missing-folder-saved-once-created.png

@@ -1,0 +1,197 @@
+# A session with the mouse and the clipboard on a copy of demo/sample.rs.
+# At each stop the status line is printed and a picture of the window is
+# saved. Run it with demo/mouse-and-clipboard.sh.
+#
+# The window is 720x400: 22 whole lines and 82 columns of text. A place
+# written LINE:COL is the left edge of that character cell; a place written
+# X Y is in pixels, used here for the two halves of a character and for
+# places outside the text.
+
+status 01 start
+screenshot screenshots/mouse-and-clipboard/01-start.png
+
+# --- Clicks: the nearest gap between two characters ---
+click 13:7
+status 02 click between the o and the r of "word" on line 13
+screenshot screenshots/mouse-and-clipboard/02-click-in-a-word.png
+click 78 200
+status 03 click on the left half of the w (2 pixels into it)
+screenshot screenshots/mouse-and-clipboard/03-click-left-half.png
+click 81 200
+status 04 click on the right half of the w (5 pixels into it)
+screenshot screenshots/mouse-and-clipboard/04-click-right-half.png
+click 13:60
+status 05 click far right of line 13, which is 17 characters long
+screenshot screenshots/mouse-and-clipboard/05-click-past-line-end.png
+click 6:40
+status 06 click far right on the empty line 6
+screenshot screenshots/mouse-and-clipboard/06-click-on-empty-line.png
+
+# --- Clicks in tabs: line 40 starts with two, covering columns 1-4 and 5-8 ---
+wheel down 7
+click 40:2
+status 07 wheel down x7, click in the left half of the first tab
+screenshot screenshots/mouse-and-clipboard/07-click-tab-left-half.png
+click 40:4
+status 08 click in the right half of the first tab
+screenshot screenshots/mouse-and-clipboard/08-click-tab-right-half.png
+click 40:6
+status 09 click in the left half of the second tab
+screenshot screenshots/mouse-and-clipboard/09-click-second-tab-left-half.png
+click 40:8
+status 10 click in the right half of the second tab
+screenshot screenshots/mouse-and-clipboard/10-click-second-tab-right-half.png
+click 43:40
+status 11 click far right of line 43, two tabs and eight characters
+screenshot screenshots/mouse-and-clipboard/11-click-past-tabbed-line-end.png
+
+# --- Double click: a word; triple click: a line ---
+doubleclick 42:20
+status 12 double-click on push_str
+screenshot screenshots/mouse-and-clipboard/12-double-click-word.png
+doubleclick 42:25
+status 13 double-click on the ( after it: the run of punctuation
+screenshot screenshots/mouse-and-clipboard/13-double-click-punctuation.png
+doubleclick 40:6
+status 14 double-click in the tabs of line 40
+screenshot screenshots/mouse-and-clipboard/14-double-click-tabs.png
+doubleclick 41:60
+status 15 double-click far right of line 41: the last thing on it
+screenshot screenshots/mouse-and-clipboard/15-double-click-past-line-end.png
+tripleclick 39:20
+status 16 triple-click on line 39
+screenshot screenshots/mouse-and-clipboard/16-triple-click-line.png
+tripleclick 43:70
+status 17 triple-click far right of line 43
+screenshot screenshots/mouse-and-clipboard/17-triple-click-past-line-end.png
+click 41:12
+click 43:11 shift
+status 18 click at 41:12, then Shift+click at 43:11
+screenshot screenshots/mouse-and-clipboard/18-shift-click.png
+
+# --- Dragging, inside the view and then past each edge ---
+key ctrl+home
+drag 3:4 8:12
+status 19 Ctrl+Home, drag from 3:4 to 8:12
+screenshot screenshots/mouse-and-clipboard/19-drag-in-view.png
+
+# Below the window's text, held still: the view keeps going down.
+press 3:4
+move 300 390
+hold 250
+status 20 press at 3:4, drag to the status line and hold for 0.25 s
+screenshot screenshots/mouse-and-clipboard/20-drag-below-quarter-second.png
+hold 250
+status 21 held 0.25 s more
+screenshot screenshots/mouse-and-clipboard/21-drag-below-half-second.png
+hold 3000
+status 22 held 3 s more: the end of the file
+screenshot screenshots/mouse-and-clipboard/22-drag-below-to-the-end.png
+release
+
+# Above the window, 20 pixels over its top edge.
+press 100:10
+move 300 -20
+hold 250
+status 23 press at 100:10, drag above the window and hold for 0.25 s
+screenshot screenshots/mouse-and-clipboard/23-drag-above-quarter-second.png
+hold 3000
+status 24 held 3 s more: the first line
+screenshot screenshots/mouse-and-clipboard/24-drag-above-to-the-start.png
+release
+
+# Past the right edge, on line 29 (106 columns), then back past the left.
+wheel down 4
+press 29:5
+move 715 264
+hold 250
+status 25 wheel down x4, press at 29:5, drag onto the scroll bar on the right, hold 0.25 s
+screenshot screenshots/mouse-and-clipboard/25-drag-right-quarter-second.png
+hold 2000
+status 26 held 2 s more: the end of line 29
+screenshot screenshots/mouse-and-clipboard/26-drag-right-to-line-end.png
+move 20 264
+hold 250
+status 27 still held, drag onto the line numbers on the left, hold 0.25 s
+screenshot screenshots/mouse-and-clipboard/27-drag-left-quarter-second.png
+hold 2000
+status 28 held 2 s more: the start of line 29, left of where the drag began
+screenshot screenshots/mouse-and-clipboard/28-drag-left-to-line-start.png
+release
+
+# --- Shift+wheel moves the view sideways and leaves the cursor alone ---
+click 31:30
+status 29 click at 31:30
+screenshot screenshots/mouse-and-clipboard/29-click-before-sideways.png
+wheel down 3 shift
+status 30 Shift+wheel down x3: 18 columns to the right
+screenshot screenshots/mouse-and-clipboard/30-shift-wheel-right.png
+click 31:60
+status 31 click at 31:60 in the shifted view
+screenshot screenshots/mouse-and-clipboard/31-click-in-shifted-view.png
+wheel down 5 shift
+status 32 Shift+wheel down x5: as far right as the longest line goes
+screenshot screenshots/mouse-and-clipboard/32-shift-wheel-far-right.png
+wheel up 9 shift
+status 33 Shift+wheel up x9: back at column 1
+screenshot screenshots/mouse-and-clipboard/33-shift-wheel-back.png
+
+# --- Typing and pasting over a selection: rename share to percent ---
+wheel down 3
+doubleclick 40:15
+type percent
+status 34 wheel down x3, double-click share on line 40, type percent
+screenshot screenshots/mouse-and-clipboard/34-type-over-selection.png
+doubleclick 40:15
+key ctrl+c
+status 35 double-click percent, Ctrl+C
+screenshot screenshots/mouse-and-clipboard/35-copy-word.png
+doubleclick 41:14
+key ctrl+v
+status 36 double-click share on line 41, Ctrl+V
+screenshot screenshots/mouse-and-clipboard/36-paste-over-selection.png
+doubleclick 42:73
+key ctrl+v
+status 37 double-click share on line 42, Ctrl+V
+screenshot screenshots/mouse-and-clipboard/37-paste-over-selection-again.png
+
+# --- Cut and copy with nothing selected take the whole line ---
+key ctrl+home
+click 13:9
+key ctrl+x
+status 38 Ctrl+Home, click in line 13, Ctrl+X with nothing selected
+screenshot screenshots/mouse-and-clipboard/38-cut-line.png
+key down
+key ctrl+v
+status 39 Down, Ctrl+V: the line goes in above the cursor's line
+screenshot screenshots/mouse-and-clipboard/39-paste-cut-line.png
+wheel down 24
+click 86:20
+key ctrl+c
+status 40 wheel down x24, click in line 86, Ctrl+C with nothing selected
+screenshot screenshots/mouse-and-clipboard/40-copy-line.png
+click 88:30
+key ctrl+v
+status 41 click at 88:30, Ctrl+V: the line goes in above, the cursor stays in its line
+screenshot screenshots/mouse-and-clipboard/41-paste-copied-line.png
+
+# --- Pasting several lines: the cursor ends after them ---
+drag 75:1 82:1
+key ctrl+c
+status 42 drag from 75:1 to 82:1 (an empty line and a whole test), Ctrl+C
+screenshot screenshots/mouse-and-clipboard/42-copy-seven-lines.png
+key ctrl+end
+click 108:1
+status 43 Ctrl+End, click before the last brace
+screenshot screenshots/mouse-and-clipboard/43-click-before-last-brace.png
+key ctrl+v
+status 44 Ctrl+V: seven lines in, the cursor after them
+screenshot screenshots/mouse-and-clipboard/44-paste-seven-lines.png
+doubleclick 110:10
+type blank_text_has_no_words
+status 45 double-click the pasted test's name, type a new one
+screenshot screenshots/mouse-and-clipboard/45-rename-pasted-test.png
+
+key ctrl+s
+status 46 Ctrl+S
+screenshot screenshots/mouse-and-clipboard/46-saved.png

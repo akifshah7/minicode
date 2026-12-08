@@ -1,0 +1,9 @@
+# Saving a read-only file: refused with the reason, the edit stays. The runner
+# makes the file writable during the wait, and the same edit then saves.
+key ctrl+end
+type my edit
+key ctrl+s
+screenshot screenshots/6-read-only-save-refused.png
+wait 1500
+key ctrl+s
+screenshot screenshots/7-read-only-saved-once-writable.png

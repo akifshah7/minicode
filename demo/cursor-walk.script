@@ -1,0 +1,127 @@
+# A walk through demo/sample.rs using only movement keys. At each stop the
+# status line is printed and a picture of the window is saved.
+# Run it with demo/cursor-walk.sh. Nothing in the file is changed.
+
+status 01 start
+screenshot screenshots/cursor-walk/01-start.png
+
+# --- Home and End, on line 27 (indented by 8 spaces) ---
+key down 26
+key end
+status 02 down x26, End
+screenshot screenshots/cursor-walk/02-end.png
+key home
+status 03 Home: first non-blank
+screenshot screenshots/cursor-walk/03-home-first-non-blank.png
+key home
+status 04 Home again: column 1
+screenshot screenshots/cursor-walk/04-home-column-1.png
+
+# --- Ctrl+Left and Ctrl+Right, by word ---
+key ctrl+right 4
+status 05 Ctrl+Right x4
+screenshot screenshots/cursor-walk/05-ctrl-right-x4.png
+key ctrl+right 4
+status 06 Ctrl+Right x4 more
+screenshot screenshots/cursor-walk/06-ctrl-right-x8.png
+key ctrl+left 3
+status 07 Ctrl+Left x3
+screenshot screenshots/cursor-walk/07-ctrl-left-x3.png
+key ctrl+left 6
+status 08 Ctrl+Left x6: past the line start to the end of the line above
+screenshot screenshots/cursor-walk/08-ctrl-left-to-line-above.png
+key ctrl+right
+status 09 Ctrl+Right: to the first word of the next line
+screenshot screenshots/cursor-walk/09-ctrl-right-to-next-line.png
+
+# --- Up and Down keep the column: 21, through short, empty and tab lines ---
+key right 12
+key down
+status 10 Right x12 to column 21, Down onto a short line
+screenshot screenshots/cursor-walk/10-down-short-line.png
+key down
+status 11 Down: column 21 again
+screenshot screenshots/cursor-walk/11-down-column-kept.png
+key down 5
+status 12 Down x5: onto an empty line
+screenshot screenshots/cursor-walk/12-down-empty-line.png
+key down 3
+status 13 Down x3: column 21 on a tab-indented line
+screenshot screenshots/cursor-walk/13-down-tab-line.png
+key down 9
+key up 4
+status 14 Down x9 through short lines, Up x4: column 21 behind three tabs
+screenshot screenshots/cursor-walk/14-up-three-tabs.png
+key up 6
+key home
+key right 6
+key down 4
+status 15 column 7 on line 36, Down x4: column 7 is inside a tab, so its nearer side
+screenshot screenshots/cursor-walk/15-column-inside-a-tab.png
+key down 10
+status 16 Down x10: column 7 again
+screenshot screenshots/cursor-walk/16-column-back-after-tabs.png
+
+# --- Shift extends ---
+key shift+down 3
+status 17 Shift+Down x3
+screenshot screenshots/cursor-walk/17-shift-down-x3.png
+key shift+ctrl+right 2
+status 18 Shift+Ctrl+Right x2
+screenshot screenshots/cursor-walk/18-shift-ctrl-right-x2.png
+key shift+home
+status 19 Shift+Home
+screenshot screenshots/cursor-walk/19-shift-home.png
+key shift+end
+status 20 Shift+End
+screenshot screenshots/cursor-walk/20-shift-end.png
+key shift+up 2
+status 21 Shift+Up x2
+screenshot screenshots/cursor-walk/21-shift-up-x2.png
+key left
+status 22 Left: the selection is dropped, cursor at its start
+screenshot screenshots/cursor-walk/22-left-drops-selection.png
+
+# --- Page Up and Page Down ---
+key pagedown
+status 23 Page Down
+screenshot screenshots/cursor-walk/23-page-down.png
+key pagedown
+status 24 Page Down
+screenshot screenshots/cursor-walk/24-page-down-2.png
+key pagedown
+status 25 Page Down: stops on the last line
+screenshot screenshots/cursor-walk/25-page-down-last-line.png
+key pageup
+status 26 Page Up
+screenshot screenshots/cursor-walk/26-page-up.png
+key shift+pageup
+status 27 Shift+Page Up
+screenshot screenshots/cursor-walk/27-shift-page-up.png
+
+# --- Ctrl+Home and Ctrl+End ---
+key ctrl+end
+status 28 Ctrl+End
+screenshot screenshots/cursor-walk/28-ctrl-end.png
+key ctrl+home
+status 29 Ctrl+Home
+screenshot screenshots/cursor-walk/29-ctrl-home.png
+key shift+ctrl+end
+status 30 Shift+Ctrl+End
+screenshot screenshots/cursor-walk/30-shift-ctrl-end.png
+
+# --- The view follows sideways, on line 29 (106 columns; 82 fit) ---
+key ctrl+home
+key down 28
+key end
+status 31 line 29, End: the view moves right
+screenshot screenshots/cursor-walk/31-end-of-long-line.png
+key down 3
+status 32 Down x3 onto a short line: the view returns to column 1
+screenshot screenshots/cursor-walk/32-down-view-returns.png
+key up 3
+status 33 Up x3: back at the end of line 29
+screenshot screenshots/cursor-walk/33-up-view-moves-right.png
+key home
+status 34 Home
+screenshot screenshots/cursor-walk/34-home-from-far-right.png
