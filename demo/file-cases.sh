@@ -18,7 +18,7 @@ mkdir -p $work screenshots
 rm -f screenshots/*.png
 
 run() { # run FILE SCRIPT: one case, with a time limit
-    timeout 30 "$bin" "$1" --script "demo/file-cases/$2.script" --size 860x200
+    timeout 30 "$bin" "$1" --script "demo/file-cases/$2.script" --size 860x224 --no-tree
     echo "   exit status $?"
 }
 when_shown() { # when_shown PICTURE COMMAND...: act once the script has taken PICTURE
@@ -71,7 +71,7 @@ for round in 1 2 3 4 5 6; do
     yes 'a line of ordinary text for the crash test, forty-odd bytes' | head -c 8000000 > $big
     size=$(stat -c %s $big)
     sum=$(md5sum < $big)
-    "$bin" $big --script $work/saves.script &
+    "$bin" $big --script $work/saves.script --no-tree &
     editor=$!
     sleep 0.$((1 + round * 13 % 7))$((round * 3 % 10))
     kill -9 $editor 2>/dev/null && killed="killed" || killed="had already finished"
@@ -83,7 +83,7 @@ for round in 1 2 3 4 5 6; do
     left=$(ls -A $work | grep -c 'minicode-.*tmp')
     # The next save that succeeds clears away what the dead one left.
     printf 'type y\nkey ctrl+s\n' > $work/one-save.script
-    timeout 30 "$bin" $big --script $work/one-save.script
+    timeout 30 "$bin" $big --script $work/one-save.script --no-tree
     after=$(ls -A $work | grep -c 'minicode-.*tmp')
     echo "   round $round: $killed after $saves complete saves; file whole: $whole; half-written copies beside it: $left, after the next save: $after"
 done

@@ -2,10 +2,10 @@
 # At each stop the status line is printed and a picture of the window is
 # saved. Run it with demo/mouse-and-clipboard.sh.
 #
-# The window is 720x400: 22 whole lines and 82 columns of text. A place
-# written LINE:COL is the left edge of that character cell; a place written
-# X Y is in pixels, used here for the two halves of a character and for
-# places outside the text.
+# The window is 720x424: the tab bar, then 22 whole lines and 82 columns of
+# text. A place written LINE:COL is the left edge of that character cell; a
+# place written X Y is in pixels, used here for the two halves of a character
+# and for places outside the text.
 
 status 01 start
 screenshot screenshots/mouse-and-clipboard/01-start.png
@@ -14,10 +14,10 @@ screenshot screenshots/mouse-and-clipboard/01-start.png
 click 13:7
 status 02 click between the o and the r of "word" on line 13
 screenshot screenshots/mouse-and-clipboard/02-click-in-a-word.png
-click 78 200
+click 78 224
 status 03 click on the left half of the w (2 pixels into it)
 screenshot screenshots/mouse-and-clipboard/03-click-left-half.png
-click 81 200
+click 81 224
 status 04 click on the right half of the w (5 pixels into it)
 screenshot screenshots/mouse-and-clipboard/04-click-right-half.png
 click 13:60
@@ -77,7 +77,7 @@ screenshot screenshots/mouse-and-clipboard/19-drag-in-view.png
 
 # Below the window's text, held still: the view keeps going down.
 press 3:4
-move 300 390
+move 300 414
 hold 250
 status 20 press at 3:4, drag to the status line and hold for 0.25 s
 screenshot screenshots/mouse-and-clipboard/20-drag-below-quarter-second.png
@@ -103,14 +103,14 @@ release
 # Past the right edge, on line 29 (106 columns), then back past the left.
 wheel down 4
 press 29:5
-move 715 264
+move 715 288
 hold 250
 status 25 wheel down x4, press at 29:5, drag onto the scroll bar on the right, hold 0.25 s
 screenshot screenshots/mouse-and-clipboard/25-drag-right-quarter-second.png
 hold 2000
 status 26 held 2 s more: the end of line 29
 screenshot screenshots/mouse-and-clipboard/26-drag-right-to-line-end.png
-move 20 264
+move 20 288
 hold 250
 status 27 still held, drag onto the line numbers on the left, hold 0.25 s
 screenshot screenshots/mouse-and-clipboard/27-drag-left-quarter-second.png

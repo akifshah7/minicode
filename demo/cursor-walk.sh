@@ -11,4 +11,4 @@ cd "$(dirname "$0")/.." || exit 1
 mkdir -p screenshots/cursor-walk
 rm -f screenshots/cursor-walk/*.png
 timeout 60 "${MINICODE:-target/release/minicode}" demo/sample.rs \
-    --script demo/cursor-walk.script --size 720x400
+    --script demo/cursor-walk.script --size 720x424 --no-tree

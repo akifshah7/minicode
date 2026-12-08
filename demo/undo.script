@@ -1,0 +1,109 @@
+# A session with undo and redo on a three-line shopping list, made by
+# demo/undo.sh (which runs this). It types, pastes, deletes and saves, then
+# takes everything back one Ctrl+Z at a time and brings it back with Ctrl+Y.
+# At each stop the text is printed, with `|` where the cursor is and `[` `]`
+# around what is selected, and under it the status line. A star after the
+# file name there means unsaved changes, as the dot on the tab does.
+#
+# `type` sends one key at a time, as a keyboard does, with no time passing
+# between the keys. `hold` lets time pass, as when the typing stops.
+
+text 01 start
+status 01
+
+# --- Typing: three words in one go, so one step of undo ---
+doubleclick 2:4
+key ctrl+c
+key ctrl+end
+type - oat milk
+text 02 "bread" copied, Ctrl+End, typed "- oat milk"
+status 02
+
+# --- Enter, a paste, more typing, three Backspaces ---
+key enter
+key ctrl+v
+type  rolls
+key backspace 3
+text 03 Enter, Ctrl+V, typed " rolls", Backspace x3
+status 03
+
+# --- Typing over a selection, then a save ---
+doubleclick 3:4
+type soy
+key ctrl+s
+text 04 double-click "oat", typed "soy", Ctrl+S
+status 04
+screenshot screenshots/undo/04-saved.png
+
+# --- After the save: a whole line cut, two characters deleted ---
+click 2:3
+key ctrl+x
+key ctrl+end
+key home
+key delete 2
+text 05 click on line 2, Ctrl+X, Ctrl+End, Home, Delete x2
+status 05
+screenshot screenshots/undo/05-edited-after-the-save.png
+
+# --- Back, one Ctrl+Z at a time ---
+key ctrl+z
+text 06 Ctrl+Z: the two Deletes, as one step
+status 06
+key ctrl+z
+text 07 Ctrl+Z: the cut line; this is the text that was saved
+status 07
+screenshot screenshots/undo/07-undone-to-the-save.png
+key ctrl+z
+text 08 Ctrl+Z: "soy" typed over "oat", which is selected again
+status 08
+key ctrl+z
+text 09 Ctrl+Z: the three Backspaces, as one step
+status 09
+key ctrl+z
+text 10 Ctrl+Z: " rolls", the blank and the word together
+status 10
+key ctrl+z
+text 11 Ctrl+Z: the paste
+status 11
+key ctrl+z
+text 12 Ctrl+Z: Enter
+status 12
+key ctrl+z
+text 13 Ctrl+Z: "- oat milk"; the text is as it was opened
+status 13
+screenshot screenshots/undo/13-undone-to-the-start.png
+key ctrl+z
+status 14 Ctrl+Z once more
+
+# --- Forward again ---
+key ctrl+y 6
+text 15 Ctrl+Y x6: back at the text that was saved
+status 15
+key ctrl+shift+z 2
+text 16 Ctrl+Shift+Z x2: everything is back
+status 16
+key ctrl+y
+status 17 Ctrl+Y once more
+
+# --- Something new after an undo: nothing is left to redo ---
+key ctrl+z 2
+type x
+key ctrl+y
+text 18 Ctrl+Z x2, typed "x", Ctrl+Y
+status 18
+key ctrl+z
+
+# --- A pause in the typing ends the step ---
+key ctrl+end
+type lls
+hold 1500
+type  and jam
+text 19 Ctrl+Z, Ctrl+End, typed "lls", 1.5 s pause, typed " and jam"
+status 19
+key ctrl+z
+text 20 Ctrl+Z: what was typed after the pause
+status 20
+key ctrl+z
+text 21 Ctrl+Z: what was typed before it; the saved text again
+status 21
+key ctrl+s

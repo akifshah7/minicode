@@ -192,10 +192,18 @@ fn translate(raw: &RawEvent) -> Option<Event> {
             SDL_WINDOWEVENT_EXPOSED => Some(Event::Redraw),
             _ => None,
         },
-        SDL_KEYDOWN => key_from(raw.i32_at(20)).map(|key| Event::Key {
-            key,
-            mods: mods_from(raw.u16_at(24)),
-        }),
+        SDL_KEYDOWN => {
+            let key = key_from(raw.i32_at(20))?;
+            let mods = mods_from(raw.u16_at(24));
+            // Closing a tab and quitting ask first when there are unsaved
+            // changes, and the same keys again confirm. A key that is held
+            // down repeats, and must not answer its own question.
+            let repeated = raw.u8_at(13) != 0;
+            if repeated && mods.ctrl && matches!(key, Key::Char('w' | 'q')) {
+                return None;
+            }
+            Some(Event::Key { key, mods })
+        }
         SDL_TEXTINPUT => {
             // Ctrl and Alt combinations are shortcuts, never text.
             let mods = held();
@@ -502,6 +510,25 @@ mod tests {
                 mods: Mods::SHIFT
             })
         );
+
+        // A held key repeats, except the two that confirm a discard.
+        let held = |sym: i32, repeat: u8| {
+            translate(&raw(SDL_KEYDOWN, |b| {
+                b[13] = repeat;
+                b[20..24].copy_from_slice(&sym.to_ne_bytes());
+                b[24..26].copy_from_slice(&0x0040u16.to_ne_bytes());
+            }))
+        };
+        let ctrl = |c: char| {
+            Some(Event::Key {
+                key: Key::Char(c),
+                mods: Mods::CTRL,
+            })
+        };
+        assert_eq!(held('w' as i32, 0), ctrl('w'));
+        assert_eq!(held('w' as i32, 1), None);
+        assert_eq!(held('q' as i32, 1), None);
+        assert_eq!(held('v' as i32, 1), ctrl('v'));
 
         let text = raw(SDL_TEXTINPUT, |b| {
             b[12..15].copy_from_slice("éx".as_bytes())

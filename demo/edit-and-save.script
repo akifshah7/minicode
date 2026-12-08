@@ -2,7 +2,7 @@
 # From the repository root:
 #
 #   mkdir -p scratch && cp demo/notes.txt scratch/notes.txt
-#   xvfb-run -a ./target/release/minicode scratch/notes.txt --script demo/edit-and-save.script
+#   xvfb-run -a ./target/release/minicode scratch/notes.txt --no-tree --script demo/edit-and-save.script
 #
 # Afterwards scratch/notes.txt holds the edited text and scratch/demo.png the picture.
 

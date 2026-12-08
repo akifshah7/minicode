@@ -1,0 +1,20 @@
+# Second run: no files named, so the session of the first run comes back.
+
+tabs 02 started again, with no files named
+status 02
+text 02
+tree 02
+screenshot screenshots/session/02-after-restart.png
+
+# The tabs behind kept their places too.
+key ctrl+tab
+status 03 Ctrl+Tab: todo.md
+key ctrl+tab
+status 04 Ctrl+Tab: notes.txt
+
+# Back to log.txt, the tree hidden, and Ctrl+Q.
+key ctrl+tab
+key ctrl+b
+tabs 05 Ctrl+Tab to log.txt, Ctrl+B
+tree 05
+key ctrl+q

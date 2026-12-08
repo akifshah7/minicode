@@ -1,5 +1,5 @@
-# Opened with a folder: an empty unnamed text and the reason. Saving has
-# nowhere to go, so nothing can land in or on the folder.
+# Opened with a folder: an empty unnamed text and the reason. Saving asks
+# for a file name, so nothing can land in or on the folder by accident.
 screenshot screenshots/3-folder.png
 type typed anyway
 key ctrl+s

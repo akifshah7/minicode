@@ -1,0 +1,8 @@
+# Fourth run: one file is named on the command line, so the session is
+# left where it is. The tree shows that file's folder, as it always did for
+# a file named, and is not hidden.
+
+tabs 08 started with recipes/soup.txt
+status 08
+tree 08
+key ctrl+q

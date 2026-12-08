@@ -10,6 +10,7 @@
 
 use crate::document::Document;
 use crate::rope::Rope;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,73 @@ const MEASURE_LIMIT: usize = 16 * 1024;
 /// move sideways, so that what comes next on the line can be seen.
 const SIDE_MARGIN: usize = 4;
 
+/// Where a view of a text was left: the cursor and the scroll position in
+/// lines and columns, both from 0, rather than as places in the text, so
+/// that they still mean something if the file has changed by the time they
+/// are put back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The end of the selection that stays put, as (line, column).
+    pub anchor: (usize, usize),
+    /// The end where the cursor is. Equal to `anchor` for a bare cursor.
+    pub head: (usize, usize),
+    /// First line shown.
+    pub top: usize,
+    /// First column shown.
+    pub left: usize,
+}
+
+/// How a `Place` went back onto a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// The cursor is where it was.
+    Exact,
+    /// The cursor's line or column is no longer there; it is as near as
+    /// the text allows.
+    CursorMoved,
+    /// The cursor is where it was, but the first line shown is no longer
+    /// there.
+    ViewMoved,
+}
+
+/// What an edit was, which decides whether it goes into the undo step
+/// before it or starts a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    /// Characters typed at the cursor.
+    Typing,
+    /// Backspace over one character that is not a line break.
+    Backspace,
+    /// Delete over one character that is not a line break.
+    Delete,
+    /// Anything else: always a step of its own.
+    Other,
+}
+
+/// One step of undo: what a single Ctrl+Z takes back. The step is kept as
+/// the whole text from before it, which costs little because a copy of a
+/// rope shares everything that did not change.
+struct Step {
+    kind: EditKind,
+    before_text: Rope,
+    before_version: u64,
+    before_sels: Vec<Selection>,
+    /// The text after the step, held only while the step is undone and
+    /// waiting to be redone. Otherwise it is the text that came next.
+    after_text: Option<Rope>,
+    after_version: u64,
+    after_sels: Vec<Selection>,
+    /// When the last edit in the step was made, on the editor's clock.
+    at_ms: u64,
+}
+
+/// How many steps can be taken back. Past this the oldest is forgotten.
+pub const UNDO_LIMIT: usize = 10_000;
+
+/// A run of typing, of Backspaces or of Deletes is one step of undo until
+/// this long passes between two keys of it.
+pub const UNDO_PAUSE_MS: u64 = 1000;
+
 pub struct Editor {
     pub doc: Document,
     /// Sorted by position and never overlapping. There is always at least one.
@@ -116,6 +184,17 @@ pub struct Editor {
     /// view scrolls sideways.
     pub widest: usize,
     pub tab_width: usize,
+    /// The time in milliseconds, from any fixed start; set by whoever
+    /// passes the input on. Only pauses in editing are read from it.
+    pub now_ms: u64,
+    /// The steps that can be undone, oldest first.
+    undo: VecDeque<Step>,
+    /// The steps that were undone and can be redone, the next one last.
+    redo: Vec<Step>,
+    /// Nothing more goes into the last undo step: a cursor was moved,
+    /// something was selected, or something else came between it and
+    /// whatever is edited next.
+    sealed: bool,
 }
 
 impl Editor {
@@ -129,6 +208,10 @@ impl Editor {
             cols: 1,
             widest: 0,
             tab_width: 4,
+            now_ms: 0,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            sealed: false,
         }
     }
 
@@ -222,6 +305,28 @@ impl Editor {
             }
         }
         col
+    }
+
+    /// Width in columns of the widest line of the whole text, each line
+    /// counted as `line_width` counts it, in one pass.
+    fn widest_line(&self) -> usize {
+        let (mut widest, mut col, mut bytes) = (0, 0, 0);
+        let mut end_line = |col: usize, bytes: usize| {
+            widest = widest.max(if bytes > MEASURE_LIMIT { bytes } else { col });
+        };
+        for chunk in self.text().chunks(0..self.text().len()) {
+            for ch in chunk.chars() {
+                if ch == '\n' {
+                    end_line(col, bytes);
+                    (col, bytes) = (0, 0);
+                } else {
+                    col += self.cells(ch, col);
+                    bytes += ch.len_utf8();
+                }
+            }
+        }
+        end_line(col, bytes);
+        widest
     }
 
     fn next(&self, at: usize) -> usize {
@@ -350,6 +455,7 @@ impl Editor {
     /// Moves every cursor; with `extend` the anchors stay, growing or
     /// shrinking the selections.
     pub fn move_cursors(&mut self, motion: Motion, extend: bool) {
+        self.sealed = true;
         let page = self.rows.max(2) as isize - 1;
         let mut sels = self.sels.clone();
         for sel in &mut sels {
@@ -388,15 +494,18 @@ impl Editor {
 
     /// Replaces all selections with one.
     pub fn select(&mut self, anchor: usize, head: usize) {
+        self.sealed = true;
         self.sels = vec![Selection::new(anchor, head)];
     }
 
     pub fn select_all(&mut self) {
+        self.sealed = true;
         self.select(0, self.text().len());
     }
 
     /// Drops the selections, leaving each cursor where it is.
     pub fn collapse(&mut self) {
+        self.sealed = true;
         for sel in &mut self.sels {
             sel.anchor = sel.head;
         }
@@ -425,6 +534,124 @@ impl Editor {
             }
         }
         self.sels = out;
+    }
+
+    // ---- undo and redo ----------------------------------------------------
+
+    /// Whether an edit of `kind` goes into the undo step before it rather
+    /// than starting a step of its own.
+    ///
+    /// It does when all of this holds: the edit is typing, a Backspace or
+    /// a Delete, and the step before is of the same kind; nothing came in
+    /// between that moved a cursor or selected something (even if the
+    /// cursor ended up where it was), nor an undo, a redo, a save or a
+    /// change of tab; and less than `UNDO_PAUSE_MS` passed since the last
+    /// edit of that step.
+    fn continues(&self, kind: EditKind) -> bool {
+        let Some(last) = self.undo.back() else {
+            return false;
+        };
+        kind != EditKind::Other
+            && kind == last.kind
+            && !self.sealed
+            && last.after_version == self.doc.version()
+            && last.after_sels == self.sels
+            && !self.doc.is_as_saved()
+            && self.now_ms.saturating_sub(last.at_ms) < UNDO_PAUSE_MS
+    }
+
+    /// Carries out `change`, which is all of one editing command, and
+    /// notes it for undo: in the step before it if it continues that one,
+    /// and otherwise as a new step, after which nothing is left to redo.
+    fn record(&mut self, kind: EditKind, change: impl FnOnce(&mut Editor)) {
+        if self.continues(kind) {
+            change(self);
+            let (version, sels, now) = (self.doc.version(), self.sels.clone(), self.now_ms);
+            if let Some(last) = self.undo.back_mut() {
+                last.after_version = version;
+                last.after_sels = sels;
+                last.at_ms = now;
+            }
+            return;
+        }
+        let before_text = self.doc.text.clone();
+        let before_version = self.doc.version();
+        let before_sels = self.sels.clone();
+        change(self);
+        if self.doc.version() == before_version {
+            // Nothing changed, such as a Backspace at the very start.
+            return;
+        }
+        self.redo.clear();
+        self.sealed = false;
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(Step {
+            kind,
+            before_text,
+            before_version,
+            before_sels,
+            after_text: None,
+            after_version: self.doc.version(),
+            after_sels: self.sels.clone(),
+            at_ms: self.now_ms,
+        });
+    }
+
+    /// Takes back the last step: the text and the selections are again
+    /// what they were before it. False when there is nothing to take back.
+    pub fn undo(&mut self) -> bool {
+        let Some(mut step) = self.undo.pop_back() else {
+            return false;
+        };
+        step.after_text = Some(self.doc.text.clone());
+        self.doc
+            .restore(step.before_text.clone(), step.before_version);
+        self.sels = step.before_sels.clone();
+        self.redo.push(step);
+        self.sealed = true;
+        self.reveal_cursor();
+        true
+    }
+
+    /// Does again the step that was last taken back. False when there is
+    /// none, which is the case as soon as anything new has been edited.
+    pub fn redo(&mut self) -> bool {
+        let Some(mut step) = self.redo.pop() else {
+            return false;
+        };
+        let Some(text) = step.after_text.take() else {
+            return false;
+        };
+        self.doc.restore(text, step.after_version);
+        self.sels = step.after_sels.clone();
+        self.undo.push_back(step);
+        self.sealed = true;
+        self.reveal_cursor();
+        true
+    }
+
+    /// Ends the current undo step: the next edit starts a new one. For
+    /// what comes between edits without going through the editor, such
+    /// as leaving the tab.
+    pub fn seal_undo(&mut self) {
+        self.sealed = true;
+    }
+
+    /// A Backspace or Delete that takes exactly one character at every
+    /// cursor can continue a run of them, so it keeps its `kind`. One that
+    /// removes a selection or a line break is a step of its own.
+    fn one_character(
+        &self,
+        kind: EditKind,
+        taken: impl Fn(&Rope, usize) -> Option<char>,
+    ) -> EditKind {
+        let plain = self
+            .sels
+            .iter()
+            .all(|s| s.is_empty() && taken(self.text(), s.head) != Some('\n'));
+        if plain { kind } else { EditKind::Other }
     }
 
     // ---- changing the text ------------------------------------------------
@@ -459,8 +686,24 @@ impl Editor {
         self.reveal_cursor();
     }
 
-    /// Types or pastes `text` at every cursor, replacing what is selected.
+    /// Types `text` at every cursor, replacing what is selected. Typing
+    /// is undone a run at a time; see `continues`.
+    pub fn type_text(&mut self, text: &str) {
+        let kind = if text.contains(['\n', '\r']) {
+            EditKind::Other
+        } else {
+            EditKind::Typing
+        };
+        self.record(kind, |ed| ed.put(text));
+    }
+
+    /// Pastes `text` at every cursor, replacing what is selected, as one
+    /// step of undo.
     pub fn insert(&mut self, text: &str) {
+        self.record(EditKind::Other, |ed| ed.put(text));
+    }
+
+    fn put(&mut self, text: &str) {
         let text = self.doc.clean_input(text).into_owned();
         let edits = self
             .sels
@@ -472,6 +715,10 @@ impl Editor {
 
     /// Starts a new line that keeps the indentation of the current one.
     pub fn newline(&mut self) {
+        self.record(EditKind::Other, Editor::break_line);
+    }
+
+    fn break_line(&mut self) {
         let edits = self
             .sels
             .iter()
@@ -493,43 +740,47 @@ impl Editor {
     }
 
     /// Deletes each selection, or for a bare cursor the range `reach` gives.
-    fn delete_with(&mut self, reach: impl Fn(&Editor, usize) -> Range<usize>) {
-        let edits = self
-            .sels
-            .iter()
-            .map(|s| {
-                (
-                    if s.is_empty() {
-                        reach(self, s.head)
-                    } else {
-                        s.range()
-                    },
-                    String::new(),
-                )
-            })
-            .collect();
-        self.apply(edits);
+    fn delete_with(&mut self, kind: EditKind, reach: impl Fn(&Editor, usize) -> Range<usize>) {
+        self.record(kind, |ed| {
+            let edits = ed
+                .sels
+                .iter()
+                .map(|s| {
+                    (
+                        if s.is_empty() {
+                            reach(ed, s.head)
+                        } else {
+                            s.range()
+                        },
+                        String::new(),
+                    )
+                })
+                .collect();
+            ed.apply(edits);
+        });
     }
 
     pub fn backspace(&mut self) {
-        self.delete_with(|ed, at| ed.prev(at)..at);
+        let kind = self.one_character(EditKind::Backspace, Rope::char_before);
+        self.delete_with(kind, |ed, at| ed.prev(at)..at);
     }
 
     pub fn delete_forward(&mut self) {
-        self.delete_with(|ed, at| at..ed.next(at));
+        let kind = self.one_character(EditKind::Delete, Rope::char_at);
+        self.delete_with(kind, |ed, at| at..ed.next(at));
     }
 
     pub fn delete_word_left(&mut self) {
-        self.delete_with(|ed, at| ed.word_left(at)..at);
+        self.delete_with(EditKind::Other, |ed, at| ed.word_left(at)..at);
     }
 
     pub fn delete_word_right(&mut self) {
-        self.delete_with(|ed, at| at..ed.word_right(at));
+        self.delete_with(EditKind::Other, |ed, at| at..ed.word_right(at));
     }
 
     /// Deletes what is selected and nothing else.
     pub fn delete_selected(&mut self) {
-        self.delete_with(|_, at| at..at);
+        self.delete_with(EditKind::Other, |_, at| at..at);
     }
 
     /// The selected text, one line per selection; `None` when nothing is selected.
@@ -581,6 +832,10 @@ impl Editor {
     /// Removes `lines` (as given by `caret_lines`), leaving a cursor at the
     /// start of the line that moves up into each one's place.
     pub fn delete_lines(&mut self, lines: Vec<Range<usize>>) {
+        self.record(EditKind::Other, |ed| ed.drop_lines(lines));
+    }
+
+    fn drop_lines(&mut self, lines: Vec<Range<usize>>) {
         let len = self.text().len();
         let edits = lines
             .into_iter()
@@ -607,6 +862,10 @@ impl Editor {
         let Some(lines) = self.caret_lines() else {
             return self.insert(text);
         };
+        self.record(EditKind::Other, |ed| ed.put_lines(text, lines));
+    }
+
+    fn put_lines(&mut self, text: &str, lines: Vec<Range<usize>>) {
         let text = self.doc.clean_input(text).into_owned();
         for span in lines.iter().rev() {
             self.doc.replace(span.start..span.start, &text);
@@ -637,6 +896,46 @@ impl Editor {
     pub fn scroll_to(&mut self, top: usize, left: usize) {
         self.top = top.min(self.max_top());
         self.left = left.min(self.max_left());
+    }
+
+    /// Where the cursor and the view are, to be put back later.
+    pub fn place(&self) -> Place {
+        let cursor = self.cursor();
+        Place {
+            anchor: self.line_col(cursor.anchor),
+            head: self.line_col(cursor.head),
+            top: self.top,
+            left: self.left,
+        }
+    }
+
+    /// Puts the cursor and the view back where `place` says, as nearly as
+    /// the text allows: a line past the end becomes the last line, a column
+    /// past the end of its line the end of that line, and the view stays
+    /// within the text. `rows` and `cols` must be set first.
+    pub fn restore_place(&mut self, place: &Place) -> Fit {
+        let last = self.text().line_count().saturating_sub(1);
+        let mut moved = false;
+        let mut offset = |(line, col): (usize, usize)| {
+            let at = self.offset_at(line.min(last), col);
+            moved |= line > last || self.col_of(at) != col;
+            at
+        };
+        let (anchor, head) = (offset(place.anchor), offset(place.head));
+        self.select(anchor, head);
+        if place.left > 0 {
+            // How far the view may go sideways is learnt from the lines
+            // drawn so far, which here is none.
+            self.widest = self.widest_line();
+        }
+        self.scroll_to(place.top, place.left);
+        if moved {
+            Fit::CursorMoved
+        } else if place.top > last {
+            Fit::ViewMoved
+        } else {
+            Fit::Exact
+        }
     }
 
     pub fn scroll_by(&mut self, lines: isize, cols: isize) {
@@ -1380,5 +1679,604 @@ mod tests {
         ed.select_all();
         ed.insert("short");
         assert_eq!(ed.top, 0);
+    }
+
+    // ---- places ------------------------------------------------------------
+
+    fn place(head: (usize, usize), anchor: (usize, usize), top: usize, left: usize) -> Place {
+        Place {
+            anchor,
+            head,
+            top,
+            left,
+        }
+    }
+
+    #[test]
+    fn a_place_goes_back_exactly_onto_the_same_text() {
+        let text: String = (1..=50)
+            .map(|n| format!("line {n}\t{}\n", "wide ".repeat(n % 7 * 5)))
+            .collect();
+        let mut ed = editor(&text);
+        // A selection made backwards across a tab, the view moved away
+        // from it in both directions.
+        let (anchor, head) = (ed.offset_at(30, 12), ed.offset_at(28, 3));
+        ed.select(anchor, head);
+        ed.widest = 200;
+        ed.scroll_to(17, 23);
+        let left = ed.place();
+        assert_eq!(left, place((28, 3), (30, 12), 17, 23));
+
+        let mut again = editor(&text);
+        assert_eq!(again.restore_place(&left), Fit::Exact);
+        assert_eq!(again.cursor(), Selection::new(anchor, head));
+        assert_eq!((again.top, again.left), (17, 23));
+        assert_eq!(again.place(), left);
+        assert_eq!(again.widest, 158, "measured, to know how far left can go");
+
+        // A column in the middle of a tab is where a cursor cannot be.
+        let mut again = editor(&text);
+        assert_eq!(
+            again.restore_place(&place((0, 7), (0, 7), 0, 0)),
+            Fit::CursorMoved
+        );
+        assert_eq!(again.line_col(again.cursor().head), (0, 8));
+        assert_eq!(
+            again.widest, 0,
+            "not measured when the view starts at column 1"
+        );
+    }
+
+    #[test]
+    fn a_place_that_is_no_longer_there_goes_to_the_nearest() {
+        // Fewer lines: the last line, at the same column or its end.
+        let mut ed = editor("one\ntwo\nthree");
+        assert_eq!(
+            ed.restore_place(&place((7, 2), (7, 2), 5, 0)),
+            Fit::CursorMoved
+        );
+        assert_eq!(marked(&ed), "one\ntwo\nth|ree");
+        assert_eq!(ed.top, 0);
+        assert_eq!(
+            ed.restore_place(&place((7, 20), (2, 1), 0, 0)),
+            Fit::CursorMoved
+        );
+        assert_eq!(marked(&ed), "one\ntwo\nt[hree]");
+
+        // A shorter line: its end.
+        assert_eq!(
+            ed.restore_place(&place((1, 9), (1, 9), 0, 0)),
+            Fit::CursorMoved
+        );
+        assert_eq!(marked(&ed), "one\ntwo|\nthree");
+
+        // An empty text has one place.
+        let mut ed = editor("");
+        assert_eq!(
+            ed.restore_place(&place((3, 3), (0, 0), 9, 9)),
+            Fit::CursorMoved
+        );
+        assert_eq!((marked(&ed).as_str(), ed.top, ed.left), ("|", 0, 0));
+        assert_eq!(
+            ed.restore_place(&place(
+                (usize::MAX, usize::MAX),
+                (0, 0),
+                usize::MAX,
+                usize::MAX
+            )),
+            Fit::CursorMoved
+        );
+
+        // The cursor still fits but the first line shown has gone.
+        let mut ed = editor(&"x\n".repeat(30));
+        assert_eq!(
+            ed.restore_place(&place((2, 1), (2, 1), 40, 0)),
+            Fit::ViewMoved
+        );
+        assert_eq!(ed.top, 21, "the last ten lines of 31");
+        // A view that only has to move because the window holds more
+        // lines now is not worth a word.
+        assert_eq!(ed.restore_place(&place((2, 1), (2, 1), 28, 0)), Fit::Exact);
+        assert_eq!(ed.top, 21);
+
+        // Sideways the view goes no further than the widest line there is
+        // now, wherever in the text that line is.
+        let mut ed = editor(&format!("short\n{}\n{}", "y".repeat(100), "x\n".repeat(30)));
+        assert_eq!(
+            ed.restore_place(&place((20, 0), (20, 0), 15, 60)),
+            Fit::Exact
+        );
+        assert_eq!((ed.top, ed.left), (15, 60));
+        let mut ed = editor(&format!("short\n{}\n{}", "y".repeat(50), "x\n".repeat(30)));
+        assert_eq!(
+            ed.restore_place(&place((20, 0), (20, 0), 15, 60)),
+            Fit::Exact
+        );
+        assert_eq!((ed.top, ed.left), (15, 50 + 1 + SIDE_MARGIN - 40));
+    }
+
+    // ---- undo and redo ----------------------------------------------------
+
+    /// Types `text` the way a keyboard does, one character at a time.
+    fn keys(ed: &mut Editor, text: &str) {
+        for ch in text.chars() {
+            ed.type_text(&ch.to_string());
+        }
+    }
+
+    /// Undoes until nothing is left, giving the marked text after each step.
+    fn undo_all(ed: &mut Editor) -> Vec<String> {
+        let mut seen = Vec::new();
+        while ed.undo() {
+            seen.push(marked(ed));
+        }
+        seen
+    }
+
+    fn redo_all(ed: &mut Editor) -> Vec<String> {
+        let mut seen = Vec::new();
+        while ed.redo() {
+            seen.push(marked(ed));
+        }
+        seen
+    }
+
+    /// Lets a pause pass that is just long enough to end a step.
+    fn pause(ed: &mut Editor) {
+        ed.now_ms += UNDO_PAUSE_MS;
+    }
+
+    #[test]
+    fn typing_without_a_pause_is_one_step_however_many_words() {
+        let mut ed = editor("");
+        keys(&mut ed, "one two  three, four");
+        assert_eq!(undo_all(&mut ed), ["|"]);
+        assert!(!ed.undo(), "nothing more to take back");
+        assert_eq!(marked(&ed), "|");
+
+        // Blanks are typing like anything else, wherever they come.
+        keys(&mut ed, "  x\ty z ");
+        assert_eq!(undo_all(&mut ed), ["|"]);
+        ed.insert("pasted");
+        keys(&mut ed, " rolls");
+        assert_eq!(undo_all(&mut ed), ["pasted|", "|"]);
+
+        // So is text that arrives several characters at once, as from an
+        // input method.
+        for piece in ["ab", "cd ", "ef", " ", "gh ij"] {
+            ed.type_text(piece);
+        }
+        assert_eq!(undo_all(&mut ed), ["|"]);
+    }
+
+    #[test]
+    fn a_pause_ends_a_step() {
+        let mut ed = editor("");
+        keys(&mut ed, "one ");
+        ed.now_ms += UNDO_PAUSE_MS - 1;
+        keys(&mut ed, "two");
+        pause(&mut ed);
+        keys(&mut ed, " three");
+        pause(&mut ed);
+        // The pause is counted from the key before, not from the first of
+        // the run: slow typing with no gap that long stays one step.
+        for ch in " four".chars() {
+            ed.type_text(&ch.to_string());
+            ed.now_ms += UNDO_PAUSE_MS - 1;
+        }
+        assert_eq!(marked(&ed), "one two three four|");
+        assert_eq!(
+            undo_all(&mut ed),
+            ["one two three|", "one two|", "|"],
+            "just under the pause joins, the pause itself does not"
+        );
+
+        // The same for runs of Backspace and of Delete.
+        let mut ed = editor("abcdefgh");
+        ed.move_cursors(Motion::End, false);
+        ed.backspace();
+        ed.backspace();
+        pause(&mut ed);
+        ed.backspace();
+        ed.move_cursors(Motion::Home, false);
+        ed.delete_forward();
+        pause(&mut ed);
+        ed.delete_forward();
+        ed.delete_forward();
+        assert_eq!(marked(&ed), "|de");
+        assert_eq!(
+            undo_all(&mut ed),
+            ["|bcde", "|abcde", "abcdef|", "abcdefgh|"]
+        );
+
+        // Only editing is timed: a pause before an undo changes nothing.
+        keys(&mut ed, "xy");
+        pause(&mut ed);
+        assert_eq!(undo_all(&mut ed), ["abcdefgh|"]);
+    }
+
+    #[test]
+    fn a_step_ends_when_the_cursor_is_moved_or_something_is_selected() {
+        let mut ed = editor("");
+        keys(&mut ed, "abc");
+        ed.move_cursors(Motion::Left, false);
+        keys(&mut ed, "X");
+        ed.move_cursors(Motion::Right, false);
+        keys(&mut ed, "de");
+        assert_eq!(marked(&ed), "abXcde|");
+        assert_eq!(undo_all(&mut ed), ["abXc|", "ab|c", "|"]);
+
+        // Also when the cursor comes back to where it was by another way.
+        keys(&mut ed, "abc");
+        ed.move_cursors(Motion::Left, true);
+        ed.collapse();
+        ed.move_cursors(Motion::DocEnd, false);
+        keys(&mut ed, "def");
+        assert_eq!(undo_all(&mut ed), ["abc|", "|"]);
+
+        // Scrolling moves no cursor, so it ends nothing.
+        keys(&mut ed, "abc");
+        ed.scroll_by(1, 1);
+        keys(&mut ed, "def");
+        assert_eq!(undo_all(&mut ed), ["|"]);
+
+        // Something in between that needs no cursor to move.
+        keys(&mut ed, "abc");
+        ed.seal_undo();
+        keys(&mut ed, "def");
+        assert_eq!(undo_all(&mut ed), ["abc|", "|"]);
+    }
+
+    #[test]
+    fn runs_of_backspace_and_of_delete_are_one_step_each() {
+        let mut ed = editor("one two three");
+        ed.move_cursors(Motion::End, false);
+        for _ in 0..7 {
+            ed.backspace();
+        }
+        assert_eq!(marked(&ed), "one tw|");
+        keys(&mut ed, "in");
+        ed.move_cursors(Motion::Home, false);
+        for _ in 0..4 {
+            ed.delete_forward();
+        }
+        ed.backspace();
+        assert_eq!(marked(&ed), "|twin", "a Backspace with nothing before it");
+        ed.delete_forward();
+        assert_eq!(
+            undo_all(&mut ed),
+            ["|one twin", "one tw|", "one two three|"],
+            "the Delete after the idle Backspace went with the first four"
+        );
+
+        // Backspace then Delete at the same spot are different steps.
+        let mut ed = editor("abcdef");
+        carets(&mut ed, &[3]);
+        ed.backspace();
+        ed.backspace();
+        ed.delete_forward();
+        ed.delete_forward();
+        ed.backspace();
+        assert_eq!(marked(&ed), "|f");
+        assert_eq!(undo_all(&mut ed), ["a|f", "a|def", "abc|def"]);
+    }
+
+    #[test]
+    fn line_breaks_are_steps_of_their_own() {
+        let mut ed = editor("");
+        keys(&mut ed, "  one");
+        ed.newline();
+        keys(&mut ed, "two");
+        ed.newline();
+        ed.newline();
+        assert_eq!(marked(&ed), "  one\n  two\n  \n  |");
+        assert_eq!(
+            undo_all(&mut ed),
+            [
+                "  one\n  two\n  |",
+                "  one\n  two|",
+                "  one\n  |",
+                "  one|",
+                "|",
+            ]
+        );
+
+        // Backspace and Delete over a line break do not join a run.
+        let mut ed = editor("ab\ncd\nef");
+        carets(&mut ed, &[4]);
+        for _ in 0..3 {
+            ed.backspace();
+        }
+        assert_eq!(marked(&ed), "a|d\nef");
+        for _ in 0..3 {
+            ed.delete_forward();
+        }
+        assert_eq!(marked(&ed), "a|f");
+        assert_eq!(
+            undo_all(&mut ed),
+            [
+                "a|ef",
+                "a|\nef",
+                "a|d\nef",
+                "ab|d\nef",
+                "ab\n|d\nef",
+                "ab\nc|d\nef",
+            ]
+        );
+    }
+
+    #[test]
+    fn everything_but_plain_typing_and_deleting_is_a_step_of_its_own() {
+        let mut ed = editor("");
+        ed.insert("pasted ");
+        ed.insert("twice ");
+        keys(&mut ed, "typed");
+        ed.insert(" pasted");
+        keys(&mut ed, "!");
+        assert_eq!(
+            undo_all(&mut ed),
+            [
+                "pasted twice typed pasted|",
+                "pasted twice typed|",
+                "pasted twice |",
+                "pasted |",
+                "|"
+            ]
+        );
+
+        let mut ed = editor("one two three four\nsecond\nthird");
+        ed.move_cursors(Motion::End, false);
+        ed.delete_word_left();
+        ed.delete_word_left();
+        ed.move_cursors(Motion::Home, false);
+        ed.delete_word_right();
+        ed.delete_word_right();
+        let lines = ed.caret_lines().unwrap();
+        ed.delete_lines(lines);
+        ed.insert_lines("whole line\n");
+        ed.insert_lines("another\n");
+        assert_eq!(marked(&ed), "whole line\nanother\n|second\nthird");
+        assert_eq!(
+            undo_all(&mut ed),
+            [
+                "whole line\n|second\nthird",
+                "|second\nthird",
+                "|\nsecond\nthird",
+                "|two \nsecond\nthird",
+                "|one two \nsecond\nthird",
+                "one two three |\nsecond\nthird",
+                "one two three four|\nsecond\nthird",
+            ]
+        );
+    }
+
+    #[test]
+    fn undo_puts_the_selection_back_and_redo_the_cursor_after_the_edit() {
+        let mut ed = editor("the quick brown fox");
+        ed.select(4, 9);
+        keys(&mut ed, "slow old");
+        assert_eq!(marked(&ed), "the slow old| brown fox");
+        // Typing over a selection starts a step that the typing after it joins.
+        assert!(ed.undo());
+        assert_eq!(marked(&ed), "the [quick] brown fox");
+        assert_eq!(
+            ed.cursor(),
+            Selection::new(4, 9),
+            "anchor and head as they were"
+        );
+        assert_eq!(redo_all(&mut ed), ["the slow old| brown fox"]);
+
+        // A selection made backwards comes back backwards.
+        ed.select(22, 19);
+        ed.insert("pasted");
+        ed.undo();
+        assert_eq!(ed.cursor(), Selection::new(22, 19));
+        // Removing a selection is a step of its own, whatever removes it.
+        ed.backspace();
+        ed.backspace();
+        ed.backspace();
+        assert_eq!(marked(&ed), "the slow old brow|");
+        ed.select(4, 8);
+        ed.delete_forward();
+        ed.delete_forward();
+        assert_eq!(marked(&ed), "the |old brow");
+        assert_eq!(
+            undo_all(&mut ed)[..4],
+            [
+                "the | old brow",
+                "the [slow] old brow",
+                "the slow old brown |",
+                "the slow old brown [fox]",
+            ]
+        );
+    }
+
+    #[test]
+    fn redo_goes_forward_until_something_new_is_edited() {
+        let mut ed = editor("");
+        keys(&mut ed, "one ");
+        pause(&mut ed);
+        keys(&mut ed, "two ");
+        pause(&mut ed);
+        keys(&mut ed, "three");
+        assert!(!ed.redo(), "nothing was undone");
+        ed.undo();
+        ed.undo();
+        assert_eq!(marked(&ed), "one |");
+        assert!(ed.redo());
+        assert_eq!(marked(&ed), "one two |");
+        // What is typed after an undo or a redo is a step of its own, even
+        // straight away.
+        keys(&mut ed, "2");
+        assert!(!ed.redo(), "the step that was undone is gone for good");
+        assert_eq!(marked(&ed), "one two 2|");
+        assert_eq!(undo_all(&mut ed), ["one two |", "one |", "|"]);
+        assert_eq!(redo_all(&mut ed), ["one |", "one two |", "one two 2|"]);
+        ed.undo();
+        ed.redo();
+        keys(&mut ed, "3");
+        ed.undo();
+        assert_eq!(marked(&ed), "one two 2|");
+
+        // Moving about between undo and redo loses nothing.
+        ed.undo();
+        ed.move_cursors(Motion::DocStart, false);
+        ed.select_all();
+        assert!(ed.redo());
+        assert_eq!(marked(&ed), "one two 2|");
+    }
+
+    #[test]
+    fn several_cursors_are_undone_together() {
+        let mut ed = editor("a\nb\nc");
+        carets(&mut ed, &[1, 3, 5]);
+        keys(&mut ed, "x y");
+        assert_eq!(marked(&ed), "ax y|\nbx y|\ncx y|");
+        ed.backspace();
+        assert_eq!(undo_all(&mut ed), ["ax y|\nbx y|\ncx y|", "a|\nb|\nc|"]);
+        assert_eq!(ed.sels.len(), 3);
+    }
+
+    #[test]
+    fn undoing_back_to_the_saved_text_makes_the_document_unmodified() {
+        use crate::document::tests::TestDir;
+        let dir = TestDir::new("undo-saved");
+        let path = dir.file("a.txt");
+        std::fs::write(&path, "start").unwrap();
+        let mut ed = Editor::new(Document::open(&path).unwrap());
+        ed.rows = 10;
+        ed.cols = 40;
+        ed.move_cursors(Motion::End, false);
+        keys(&mut ed, " one");
+        assert!(ed.doc.modified);
+        ed.undo();
+        assert_eq!(marked(&ed), "start|");
+        assert!(!ed.doc.modified, "as it was opened");
+        ed.redo();
+        assert!(ed.doc.modified);
+
+        // A save in the middle of a run of typing: what is typed next is a
+        // new step, so undo can stop exactly at what was saved.
+        keys(&mut ed, " tw");
+        ed.doc.save().unwrap();
+        assert!(!ed.doc.modified);
+        keys(&mut ed, "o three");
+        assert_eq!(marked(&ed), "start one two three|");
+        ed.undo();
+        assert_eq!(marked(&ed), "start one tw|");
+        assert!(!ed.doc.modified, "exactly what is in the file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "start one tw");
+        // Further back is not what was saved either, nor is the text as
+        // it was opened any more.
+        ed.undo();
+        assert_eq!(marked(&ed), "start one|");
+        assert!(ed.doc.modified);
+        assert_eq!(undo_all(&mut ed), ["start|"]);
+        assert!(ed.doc.modified);
+        // Forward again, the saved text is unmodified once more.
+        for _ in 0..2 {
+            ed.redo();
+        }
+        assert_eq!(marked(&ed), "start one tw|");
+        assert!(!ed.doc.modified);
+        ed.redo();
+        assert!(ed.doc.modified);
+
+        // The same text reached by typing is not known to be the same.
+        ed.undo();
+        keys(&mut ed, "x");
+        ed.backspace();
+        assert_eq!(marked(&ed), "start one tw|");
+        assert!(ed.doc.modified);
+        ed.undo();
+        ed.undo();
+        assert!(!ed.doc.modified);
+    }
+
+    #[test]
+    fn the_oldest_steps_are_forgotten_past_the_limit() {
+        let mut ed = editor("");
+        for n in 0..UNDO_LIMIT + 5 {
+            ed.insert(if n % 2 == 0 { "a" } else { "b" });
+        }
+        let mut steps = 0;
+        while ed.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, UNDO_LIMIT);
+        assert_eq!(marked(&ed), "ababa|", "the first five cannot be taken back");
+        assert!(ed.doc.modified, "so neither can the text as it was opened");
+    }
+
+    #[test]
+    fn undo_brings_the_cursor_into_view() {
+        let lines: String = (0..100).map(|n| format!("line {n}\n")).collect();
+        let mut ed = editor(&lines);
+        carets(&mut ed, &[lines.len()]);
+        ed.reveal_cursor();
+        keys(&mut ed, "end");
+        ed.scroll_to(0, 0);
+        ed.undo();
+        assert_eq!(ed.top, 91, "the last ten lines");
+        ed.scroll_to(0, 0);
+        ed.redo();
+        assert_eq!(ed.top, 91);
+    }
+
+    /// Not part of the normal run: how long it takes to put a view back.
+    ///   cargo test --offline --release -- --ignored --nocapture place_timing
+    #[test]
+    #[ignore]
+    fn place_timing() {
+        // A view that was moved sideways has every line measured.
+        let far = place((10, 0), (10, 0), 10, 30);
+        for (what, line) in [
+            ("lines of 80", "x".repeat(79) + "\n"),
+            ("lines of 4", "abc\n".to_string()),
+        ] {
+            let mut ed = editor(&line.repeat(5_000_000 / line.len()));
+            let start = std::time::Instant::now();
+            ed.restore_place(&far);
+            println!(
+                "5 MB in {what}: {} lines measured in {:.1?}",
+                ed.doc.text.line_count(),
+                start.elapsed()
+            );
+        }
+    }
+
+    /// Not part of the normal run: how much memory a full undo history holds.
+    ///   cargo test --offline --release -- --ignored --nocapture undo_history
+    #[test]
+    #[ignore]
+    fn undo_history_memory() {
+        fn resident_kb() -> u64 {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split(' ').nth(1).unwrap().parse::<u64>().unwrap() * 4
+        }
+        let line = "a line of ordinary text, some forty bytes\n";
+        let mut ed = editor(&line.repeat(5_000_000 / line.len()));
+        let len = ed.doc.text.len();
+        let before = resident_kb();
+        let start = std::time::Instant::now();
+        // Every step somewhere else in the text, the worst case: no two
+        // steps share the part of the rope they had to copy.
+        for n in 0..UNDO_LIMIT {
+            carets(&mut ed, &[(n * 7919 * line.len()) % len]);
+            ed.insert("x");
+        }
+        let took = start.elapsed();
+        let held = resident_kb() - before;
+        println!(
+            "{UNDO_LIMIT} steps in a 5 MB text: {took:.1?}, {held} KB held, {:.1} KB a step",
+            held as f64 / UNDO_LIMIT as f64
+        );
+        let start = std::time::Instant::now();
+        let mut steps = 0;
+        while ed.undo() {
+            steps += 1;
+        }
+        println!("{steps} undone in {:.1?}", start.elapsed());
+        assert_eq!(ed.doc.text.len(), len);
     }
 }

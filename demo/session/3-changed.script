@@ -1,0 +1,12 @@
+# Third run, again with no files named. Since the last quit log.txt, which
+# was in front, has been deleted, and todo.md has lost all but its first
+# line.
+
+tabs 06 started again, log.txt deleted and todo.md cut to one line
+status 06
+text 06
+tree 06
+screenshot screenshots/session/03-file-gone-and-file-shorter.png
+key ctrl+tab
+status 07 Ctrl+Tab: notes.txt is as it was left
+key ctrl+q

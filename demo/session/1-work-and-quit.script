@@ -1,0 +1,32 @@
+# First run of demo/session.sh: minicode is started with three files, so
+# there are three tabs, and the tree shows their folder. Each tab gets a
+# place of its own, then Ctrl+Q.
+
+# notes.txt: the cursor on line 4, column 11
+click 4:11
+
+# log.txt: the view moved down 60 lines, a word on line 64 selected
+click tab:2
+move 700 300
+wheel down 20
+doubleclick 64:12
+
+# todo.md: the cursor at the end of line 4
+click tab:3
+key down 3
+key end
+
+# The tree: the folder recipes opened
+click tree:recipes
+
+# log.txt in front again, and the mouse off the tabs and the tree
+click tab:2
+move 700 300
+
+tabs 01 before the quit
+status 01
+text 01
+tree 01
+screenshot screenshots/session/01-before-quit.png
+
+key ctrl+q

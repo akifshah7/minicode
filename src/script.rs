@@ -4,7 +4,7 @@
 //! One command per line; blank lines and lines starting with `#` are skipped.
 //!
 //! ```text
-//! type TEXT                 type the rest of the line
+//! type TEXT                 type the rest of the line, a key at a time
 //! key CHORD [COUNT]         press a key, e.g. `key ctrl+s`, `key shift+down 3`
 //! click PLACE [shift]       click the left button
 //! doubleclick PLACE         select a word
@@ -14,26 +14,40 @@
 //! move PLACE                move the mouse, dragging if the button is down
 //! hold MILLISECONDS         let that much time pass for the editor, at once,
 //!                           as when the mouse is held still during a drag
+//!                           or the typing stops for a while
 //! release                   let the button go where the mouse is
 //! wheel up|down|left|right [COUNT] [shift|ctrl]
 //! resize WIDTH HEIGHT       resize the window
 //! screenshot FILE.png       save a picture of the window
 //! status [LABEL]            print the status line, after LABEL if given
-//! wait MILLISECONDS         pause
+//! tabs [LABEL]              print the tab bar: the names in order, the active
+//!                           one in brackets, a star on unsaved ones
+//! tree [LABEL]              print the file tree as it is in view: `>` before
+//!                           a closed folder, `v` before an open one
+//! text [LABEL]              print the lines of text in view, with `|` at the
+//!                           cursor and `[` `]` around what is selected
+//! wait MILLISECONDS         pause for real; the editor's own clock, which
+//!                           only `hold` moves, stands still
 //! quit                      stop here
 //! ```
 //!
 //! A PLACE is either `X Y` in pixels or `LINE:COL` in the text (both from 1),
 //! which must be in view. Pixels may lie outside the window, as they do when
-//! a drag leaves it.
+//! a drag leaves it. `tab:N` is the Nth tab from the left and `close:N` the
+//! cross that closes it. `tree:NAME` is a row of the file tree, named by its
+//! path below the tree's folder (`tree:src/main.rs`; no spaces). These too
+//! must be in view.
 
 use crate::app::App;
 use crate::event::{Button, Event, Key, Mods};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     Pixel(i32, i32),
     Cell(usize, usize),
+    Tab(usize),
+    TabClose(usize),
+    Tree(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +64,9 @@ pub enum Command {
     Resize(i32, i32),
     Screenshot(String),
     Status(String),
+    Tabs(String),
+    Tree(String),
+    Text(String),
     Wait(u64),
     Quit,
 }
@@ -182,6 +199,18 @@ fn parse_line(line: &str) -> Result<Command, String> {
             words.clear();
             Command::Status(rest.trim().to_string())
         }
+        "tabs" => {
+            words.clear();
+            Command::Tabs(rest.trim().to_string())
+        }
+        "tree" => {
+            words.clear();
+            Command::Tree(rest.trim().to_string())
+        }
+        "text" => {
+            words.clear();
+            Command::Text(rest.trim().to_string())
+        }
         "wait" => Command::Wait(number(take(&mut words, "a time in milliseconds")?)?),
         "quit" => Command::Quit,
         other => return Err(format!("unknown command {other:?}")),
@@ -207,6 +236,23 @@ fn number<T: std::str::FromStr>(word: &str) -> Result<T, String> {
 
 fn place(words: &mut Vec<&str>) -> Result<Place, String> {
     let first = take(words, "a place (X Y or LINE:COL)")?;
+    if let Some((what @ ("tab" | "close"), n)) = first.split_once(':') {
+        let n: usize = number(n)?;
+        if n == 0 {
+            return Err("tabs count from 1".to_string());
+        }
+        return Ok(if what == "tab" {
+            Place::Tab(n)
+        } else {
+            Place::TabClose(n)
+        });
+    }
+    if let Some(name) = first.strip_prefix("tree:") {
+        if name.is_empty() {
+            return Err("tree: needs the name of a file or folder".to_string());
+        }
+        return Ok(Place::Tree(name.to_string()));
+    }
     if let Some((line, col)) = first.split_once(':') {
         let (line, col): (usize, usize) = (number(line)?, number(col)?);
         if line == 0 || col == 0 {
@@ -272,12 +318,21 @@ fn parse_chord(chord: &str) -> Result<(Key, Mods), String> {
     Ok((key, mods))
 }
 
-fn pixel(app: &App, place: Place) -> Result<(i32, i32), String> {
-    match place {
+fn pixel(app: &App, place: &Place) -> Result<(i32, i32), String> {
+    match *place {
         Place::Pixel(x, y) => Ok((x, y)),
         Place::Cell(line, col) => app
             .cell_to_pixel(line, col)
             .ok_or(format!("line {line}, column {col} is not in view")),
+        Place::Tab(n) => app
+            .tab_pixel(n, false)
+            .ok_or(format!("tab {n} is not in view")),
+        Place::TabClose(n) => app
+            .tab_pixel(n, true)
+            .ok_or(format!("the close cross of tab {n} is not in view")),
+        Place::Tree(ref name) => app
+            .tree_pixel(name)
+            .ok_or(format!("{name} is not in view in the file tree")),
     }
 }
 
@@ -285,7 +340,13 @@ fn pixel(app: &App, place: Place) -> Result<(i32, i32), String> {
 /// handed back to the caller.
 pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
     match command {
-        Command::Type(text) => app.handle(Event::Text(text.clone())),
+        Command::Type(text) => {
+            // A keyboard sends one character at a time, and how typing is
+            // taken back by undo depends on it.
+            for ch in text.chars() {
+                app.handle(Event::Text(ch.to_string()));
+            }
+        }
         Command::Key { key, mods, count } => {
             for _ in 0..*count {
                 app.handle(Event::Key {
@@ -295,7 +356,7 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
             }
         }
         Command::Click { at, clicks, mods } => {
-            let (x, y) = pixel(app, *at)?;
+            let (x, y) = pixel(app, at)?;
             app.handle(Event::MouseMove { x, y });
             // A real double click arrives as a single click followed by a double one.
             for n in 1..=*clicks {
@@ -314,8 +375,8 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
             }
         }
         Command::Drag { from, to } => {
-            let (x0, y0) = pixel(app, *from)?;
-            let (x1, y1) = pixel(app, *to)?;
+            let (x0, y0) = pixel(app, from)?;
+            let (x1, y1) = pixel(app, to)?;
             app.handle(Event::MouseMove { x: x0, y: y0 });
             app.handle(Event::MouseDown {
                 x: x0,
@@ -338,7 +399,7 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
             });
         }
         Command::Press { at, mods } => {
-            let (x, y) = pixel(app, *at)?;
+            let (x, y) = pixel(app, at)?;
             app.handle(Event::MouseMove { x, y });
             app.handle(Event::MouseDown {
                 x,
@@ -349,7 +410,7 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
             });
         }
         Command::Move(to) => {
-            let (x, y) = pixel(app, *to)?;
+            let (x, y) = pixel(app, to)?;
             app.handle(Event::MouseMove { x, y });
         }
         Command::Hold(ms) => {
@@ -386,6 +447,33 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
                 format!("{label}: {status}")
             };
             return Ok(Request::Print(line));
+        }
+        Command::Tabs(label) => {
+            let tabs = app.tab_line();
+            let line = if label.is_empty() {
+                tabs
+            } else {
+                format!("{label}: {tabs}")
+            };
+            return Ok(Request::Print(line));
+        }
+        Command::Tree(label) => {
+            let mut lines = app.tree_lines();
+            if !label.is_empty() {
+                lines.insert(0, format!("{label}:"));
+            }
+            return Ok(Request::Print(lines.join("\n")));
+        }
+        Command::Text(label) => {
+            let mut lines: Vec<String> = app
+                .text_lines()
+                .iter()
+                .map(|line| format!("    {line}"))
+                .collect();
+            if !label.is_empty() {
+                lines.insert(0, format!("{label}:"));
+            }
+            return Ok(Request::Print(lines.join("\n")));
         }
         Command::Wait(ms) => return Ok(Request::Wait(*ms)),
         Command::Quit => return Ok(Request::Quit),
@@ -544,13 +632,13 @@ mod tests {
             run(&mut app, &step.command).unwrap();
         }
         // Half a second is ten steps; how far each goes is the editor's business.
-        assert!(app.editor.top >= 10, "top is {}", app.editor.top);
-        let selected = app.editor.selected_text().unwrap();
+        assert!(app.editor().top >= 10, "top is {}", app.editor().top);
+        let selected = app.editor().selected_text().unwrap();
         assert!(selected.starts_with("line 2\nline 3\n"));
-        assert_eq!(app.editor.cursor().anchor, 7);
-        let top = app.editor.top;
+        assert_eq!(app.editor().cursor().anchor, 7);
+        let top = app.editor().top;
         run(&mut app, &Command::Hold(500)).unwrap();
-        assert_eq!(app.editor.top, top, "nothing is held any more");
+        assert_eq!(app.editor().top, top, "nothing is held any more");
     }
 
     #[test]
@@ -575,6 +663,12 @@ mod tests {
             ("screenshot", "line 1: screenshot needs a file name"),
             ("quit now", "line 1: unexpected \"now\""),
             ("resize 800", "line 1: expected a height"),
+            ("click tab:0", "line 1: tabs count from 1"),
+            (
+                "click tree:",
+                "line 1: tree: needs the name of a file or folder",
+            ),
+            ("click close:x", "line 1: \"x\" is not a number"),
         ] {
             assert_eq!(parse(source).unwrap_err(), problem);
         }
@@ -619,7 +713,7 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "call mum\nbuy bread\nrun with the dog\ndone\n"
         );
-        assert!(!app.editor.doc.modified);
+        assert!(!app.editor().doc.modified);
         assert_eq!(
             requests.last(),
             Some(&Request::Screenshot("unused.png".to_string()))
@@ -652,5 +746,144 @@ mod tests {
         );
         let resize = run(&mut app, &Command::Resize(300, 200)).unwrap();
         assert_eq!(resize, Request::Resize(300, 200));
+    }
+
+    #[test]
+    fn a_script_works_with_tabs() {
+        assert_eq!(
+            commands("click tab:2\nclick close:3\ntabs\ntabs after closing "),
+            [
+                Command::Click {
+                    at: Place::Tab(2),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Click {
+                    at: Place::TabClose(3),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Tabs(String::new()),
+                Command::Tabs("after closing".to_string()),
+            ]
+        );
+
+        let editor = Editor::new(Document::from_bytes(b"first".to_vec()));
+        let mut app = App::new(editor, Box::new(MemoryClipboard::default()), 640, 400);
+        let mut printed = Vec::new();
+        let source = "key ctrl+n\ntype second\nkey ctrl+n\ntabs\nclick tab:1\ntabs one\n\
+                      key ctrl+tab\ntabs\nclick close:3\ntabs\nclick close:2\nclick close:2\ntabs";
+        for step in parse(source).unwrap() {
+            if let Request::Print(line) = run(&mut app, &step.command).unwrap() {
+                printed.push(line);
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "untitled  untitled *  [untitled]",
+                "one: [untitled]  untitled *  untitled",
+                "untitled  [untitled *]  untitled",
+                "untitled  [untitled *]",
+                "[untitled]",
+            ]
+        );
+        let click = |at| Command::Click {
+            at,
+            clicks: 1,
+            mods: Mods::NONE,
+        };
+        assert_eq!(
+            run(&mut app, &click(Place::Tab(2))).unwrap_err(),
+            "tab 2 is not in view"
+        );
+        assert_eq!(
+            run(&mut app, &click(Place::TabClose(9))).unwrap_err(),
+            "the close cross of tab 9 is not in view"
+        );
+    }
+
+    #[test]
+    fn a_script_works_with_the_file_tree() {
+        assert_eq!(
+            commands("click tree:src/main.rs\nmove tree:a:b\ntree\ntree two open "),
+            [
+                Command::Click {
+                    at: Place::Tree("src/main.rs".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Move(Place::Tree("a:b".to_string())),
+                Command::Tree(String::new()),
+                Command::Tree("two open".to_string()),
+            ]
+        );
+
+        let dir = TestDir::new("script-tree");
+        crate::tree::tests::make(&dir, &["src/main.rs", "notes.txt"]);
+        let editor = Editor::new(Document::empty());
+        let mut app = App::new(editor, Box::new(MemoryClipboard::default()), 640, 400);
+        let mut printed = Vec::new();
+        let mut play = |app: &mut App, source: &str| {
+            for step in parse(source).unwrap() {
+                if let Request::Print(text) = run(app, &step.command).unwrap() {
+                    printed.push(text);
+                }
+            }
+        };
+        play(&mut app, "tree");
+        app.set_tree(crate::tree::Tree::new(dir.0.clone()), true);
+        play(
+            &mut app,
+            "click tree:src\nclick tree:src/main.rs\ntree open\ntabs\nkey ctrl+b\ntree",
+        );
+        assert_eq!(
+            printed,
+            [
+                "(the file tree is hidden)",
+                "open:\ntest-script-tree\n  v src\n      main.rs   <- the tab in front\n    notes.txt",
+                "[main.rs]",
+                "(the file tree is hidden)",
+            ]
+        );
+        let click = Command::Click {
+            at: Place::Tree("notes.txt".to_string()),
+            clicks: 1,
+            mods: Mods::NONE,
+        };
+        assert_eq!(
+            run(&mut app, &click).unwrap_err(),
+            "notes.txt is not in view in the file tree"
+        );
+    }
+
+    #[test]
+    fn a_script_types_a_key_at_a_time_and_prints_the_text() {
+        assert_eq!(
+            commands("text\ntext after undo "),
+            [
+                Command::Text(String::new()),
+                Command::Text("after undo".to_string())
+            ]
+        );
+        let editor = Editor::new(Document::from_bytes(b"first\nsecond".to_vec()));
+        let mut app = App::new(editor, Box::new(MemoryClipboard::default()), 640, 400);
+        let mut printed = Vec::new();
+        let source = "type one two\nhold 1000\ntype  three\ntext typed\nkey ctrl+z\ntext\n\
+                      key ctrl+z 2\nkey ctrl+y\nkey shift+down\ntext";
+        for step in parse(source).unwrap() {
+            if let Request::Print(text) = run(&mut app, &step.command).unwrap() {
+                printed.push(text);
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "typed:\n    one two three|first\n    second",
+                "    one two|first\n    second",
+                "    one two[first\n    second]",
+            ],
+            "typed as single keys; only the time that `hold` lets pass ends a step of undo"
+        );
     }
 }

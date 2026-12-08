@@ -1,0 +1,5 @@
+# Sixth run: the session file holds something else.
+
+tabs 10 started with a session file that is not one
+status 10
+quit

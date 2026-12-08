@@ -1,5 +1,117 @@
 # Changelog
 
+## Unreleased
+
+Tabs: several files in one window. A file tree to open them from. Undo and
+redo. The session comes back on the next start.
+
+### Added
+
+- **Tabs.** Every file named on the command line opens in its own tab
+  (`minicode a.rs b.rs notes.txt`). A click on a tab, Ctrl+Tab or
+  Ctrl+Shift+Tab switches. Each tab keeps its own cursor, selection and
+  scroll position. When the tabs do not fit, the row follows the active tab
+  and the wheel over the tab bar moves it.
+- **Unsaved mark.** A tab with unsaved changes has a dot before its name.
+- **New.** Ctrl+N opens an empty tab without a file name.
+- **Save As.** Ctrl+Shift+S, or Ctrl+S on a text without a file name, asks
+  for the name in the status line: Enter saves, Esc cancels. A file that
+  already exists is replaced only on a second Enter. A file that is open in
+  another tab is not saved over.
+- **Closing tabs.** Ctrl+W, the cross on the tab or the middle mouse button.
+  A tab with unsaved changes is brought to the front and the status line
+  asks first; the same request again closes it without saving. Closing the
+  last tab leaves an empty one.
+- **File tree.** A panel on the left lists the folder of the first file
+  named on the command line, or the folder minicode was started in. A click
+  opens or closes a folder; folders are read only when opened. Ctrl+B hides
+  the panel and shows it again, and `--no-tree` starts with it hidden.
+- **Opening from the tree.** A click on a file opens it in a new tab, or
+  goes to the tab that already has it. The file in the active tab is picked
+  out in the tree, and a file saved for the first time appears in it.
+- **Big folders.** A folder lists its first 10,000 entries and says how
+  many more there are; the tree scrolls with the wheel and its own scroll
+  bar. A folder of 100,000 files opens in 55 ms.
+- **When the disk disagrees with the tree.** A folder that may not be read
+  opens onto "(no permission to read)". A file or folder deleted after it
+  was listed is reported in the status line and taken off the tree; the
+  click does not create it again.
+- **Undo and redo.** Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z, in each tab on its
+  own. The text, the cursor and the selection go back to what they were.
+  A run of typing comes back in one go, as does a run of Backspaces or of
+  Deletes; a pause of a second, a cursor move, Enter or a save ends the run.
+  Each paste, cut and line break is its own step. Up to 10,000 steps per
+  tab.
+- **Undo and unsaved changes.** Undoing or redoing to the text that was last
+  saved clears the dot on the tab; going past it sets it again.
+- **Session.** Quitting remembers what was open, and `minicode` with no
+  file named brings it back: the tabs in their order, the tab in front,
+  the cursor, selection and scroll position of each, and the file tree's
+  folder, open folders and whether it was hidden. Files named on the
+  command line win, and then nothing is brought back. The session is kept
+  in `minicode/session` under `$XDG_STATE_HOME` or `~/.local/state`;
+  `--session FILE` keeps it elsewhere and `--no-session` keeps none.
+- **When the session no longer fits.** A file that has gone is left out and
+  named in the status line, a cursor past the end of a file that got
+  shorter goes to the nearest place and the status line says so, and a
+  session file that cannot be read is ignored with a note.
+- **Script mode.** `click tab:N` and `click close:N` click a tab and its
+  cross; `click tree:NAME` clicks a row of the file tree. `tabs` prints the
+  tab bar, `tree` the file tree and `text` the lines in view with the cursor
+  and the selection marked.
+- **Demos.** `demo/tabs.sh`, 15 stops with pictures in `screenshots/tabs/`;
+  `demo/file-tree.sh`, 13 pictures in `screenshots/file-tree/`;
+  `demo/undo.sh`, 21 stops, four of them with pictures in
+  `screenshots/undo/`; `demo/session.sh`, six runs of the editor with three
+  pictures in `screenshots/session/`.
+
+### Changed
+
+- The window has a tab bar along the top, 24 pixels high at zoom 1, also
+  with a single file. The demo scripts run in windows that much taller and
+  all their pictures were taken again.
+- The window starts with the file tree on its left, 224 pixels wide at
+  zoom 1. The older demo scripts run with `--no-tree`; their pictures did
+  not change.
+- `minicode` with no file named used to start with one empty tab and the
+  current folder in the tree. It still does when there is no session; a
+  run with `--script` keeps no session unless given `--session`.
+- A tab that was behind while the window was made taller no longer shows
+  empty lines past the end of its text when it comes to the front.
+- Ctrl+S on a text without a file name used to answer "Nothing saved"; it
+  now asks for a name.
+- Ctrl+Q and closing the window ask about unsaved changes in any tab, and
+  name the tabs when it is not just the one in front.
+- A held Ctrl+Q no longer confirms its own question, and neither does a
+  held Ctrl+W: the repeats of those two keys are ignored.
+- In scripts, `type` sends one character at a time, as a keyboard does,
+  where it used to send the whole text at once. `hold` lets time pass
+  between keys, which ends a step of undo; `wait` does not.
+  The pictures of the older demos did not change.
+- With several files named, one that cannot be opened is left out and
+  reported, instead of standing in as an empty unnamed text. A file named
+  twice opens once.
+
+### Known gaps
+
+`FEATURES.md` has the full list. The ones that matter most:
+
+- **Files.** No Open inside the editor: a file outside the tree's folder
+  can only be named on the command line. No Save All, and no way to bring
+  back a tab closed without saving.
+- **Tabs.** They cannot be reordered. Two files of the same name, or
+  several unnamed texts, cannot be told apart by their tabs.
+- **File tree.** It does not watch the disk (Ctrl+B twice reads it again),
+  has no keyboard control, and cannot be widened or pointed at another
+  folder: `minicode some-folder` is still refused.
+- **Undo.** It brings the cursor back into view but does not put the scroll
+  position back. The history goes when a tab is closed and is not kept
+  between runs.
+- **Session.** It is written only on an ordinary quit, there is one for the
+  user and not one per folder, and it does not hold unsaved changes, texts
+  without a file, the zoom or the window's size. When several of its files
+  have gone, the note that names them is cut off at the window's edge.
+
 ## 0.1.0 - 2026-12-08
 
 The first working editor: one file in a real window, edited with keyboard and

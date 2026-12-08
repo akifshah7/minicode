@@ -20,7 +20,7 @@ rm -f screenshots/mouse-and-clipboard/*.png
 cp demo/sample.rs $work/sample.rs
 
 timeout 60 "${MINICODE:-target/release/minicode}" $work/sample.rs \
-    --script demo/mouse-and-clipboard.script --size 720x400
+    --script demo/mouse-and-clipboard.script --size 720x424 --no-tree
 echo "exit status $?"
 
 echo

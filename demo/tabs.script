@@ -1,0 +1,90 @@
+# A session with tabs: two files from the command line, a third made with
+# New and named with Save As. At each stop the tab bar and the status line
+# are printed and a picture of the window is saved. Run it with demo/tabs.sh.
+#
+# In the tab bar as printed, the tab in front is in brackets and a star
+# marks unsaved changes; in the pictures that is the white tab and the dot.
+
+tabs 01 two files named on the command line
+status 01
+screenshot screenshots/tabs/01-two-files.png
+
+# --- Each tab has its own cursor and scroll position ---
+doubleclick 8:8
+tabs 02 double-click "milk" on line 8 of notes.txt
+status 02
+screenshot screenshots/tabs/02-selection-in-first-tab.png
+
+key ctrl+tab
+wheel down 10
+click 44:9
+tabs 03 Ctrl+Tab, wheel down x10, click at 44:9
+status 03
+screenshot screenshots/tabs/03-second-tab-scrolled.png
+
+# --- New: an empty tab without a file name ---
+key ctrl+n
+type - water the plants
+key enter
+type - return the library books
+tabs 04 Ctrl+N, two lines typed
+status 04
+screenshot screenshots/tabs/04-new-tab-typed-in.png
+
+# --- Save As: Ctrl+S on a text without a name asks for one ---
+key ctrl+s
+type scratch/tabs/notes.txt
+status 05 Ctrl+S, a name typed
+screenshot screenshots/tabs/05-save-as-prompt.png
+key enter
+status 06 Enter: that file is open in the first tab
+screenshot screenshots/tabs/06-save-as-refused.png
+key backspace 9
+type todo.txt
+key enter
+tabs 07 the name changed to todo.txt, Enter
+status 07
+screenshot screenshots/tabs/07-saved-under-its-name.png
+
+# --- Back to the first tab with a click: selection as it was left ---
+click tab:1
+tabs 08 click on the first tab
+status 08
+screenshot screenshots/tabs/08-first-tab-as-left.png
+type oat milk
+tabs 09 typed over the selection: three tabs, one with unsaved changes
+status 09
+screenshot screenshots/tabs/09-three-tabs-one-unsaved.png
+
+key ctrl+tab
+tabs 10 Ctrl+Tab: the second tab, still at line 44
+status 10
+screenshot screenshots/tabs/10-second-tab-as-left.png
+
+# --- Closing: a tab with unsaved changes is shown and asks first ---
+click close:1
+tabs 11 click on the cross of the first tab
+status 11
+screenshot screenshots/tabs/11-close-asks-first.png
+key ctrl+s
+click close:1
+tabs 12 Ctrl+S, the cross again: saved, so it closes at once
+status 12
+screenshot screenshots/tabs/12-closed-after-saving.png
+
+key ctrl+shift+tab
+key ctrl+end
+key enter
+type - this line is thrown away
+key ctrl+w
+tabs 13 Ctrl+Shift+Tab to todo.txt, a line typed, Ctrl+W
+status 13
+screenshot screenshots/tabs/13-ctrl-w-asks-first.png
+key ctrl+w
+tabs 14 Ctrl+W again: closed without saving
+status 14
+screenshot screenshots/tabs/14-closed-without-saving.png
+key ctrl+w
+tabs 15 Ctrl+W on the last tab leaves an empty one
+status 15
+screenshot screenshots/tabs/15-last-tab-closed.png

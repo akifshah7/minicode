@@ -1,0 +1,96 @@
+# A session with the file tree, in a small project made by demo/file-tree.sh
+# (which runs this). minicode is started with the project's README.md, so
+# the tree shows that file's folder. At each stop the tree is printed as
+# text, with the tab bar or the status line where they matter, and a picture
+# of the window is saved.
+#
+# In the tree as printed, `>` is a closed folder and `v` an open one, as the
+# triangles are in the pictures. The window is 944x424: the tree takes 224
+# pixels and holds 23 rows.
+
+tree 01 started with project/README.md
+tabs 01
+screenshot screenshots/file-tree/01-start.png
+
+# --- Folders open and close with a click ---
+click tree:docs
+click tree:src
+tree 02 click on docs, click on src
+screenshot screenshots/file-tree/02-two-folders-open.png
+
+# --- A click on a file opens it in a tab ---
+click tree:src/sample.rs
+tree 03 click on sample.rs
+tabs 03
+status 03
+screenshot screenshots/file-tree/03-file-opened.png
+
+click tree:src/util
+click tree:src/util/strings.rs
+tree 04 click on util, click on strings.rs inside it
+tabs 04
+screenshot screenshots/file-tree/04-file-in-nested-folder.png
+
+# --- A click on a file that is open goes to its tab ---
+click tree:README.md
+tree 05 click on README.md, which has been open all along
+tabs 05
+screenshot screenshots/file-tree/05-back-to-open-tab.png
+
+# --- A folder that may not be read ---
+click tree:private
+tree 06 click on private, which allows no reading
+status 06
+screenshot screenshots/file-tree/06-unreadable-folder.png
+
+# --- A file that goes before it is clicked: the runner deletes
+# docs/todo.txt during the wait, while the tree still lists it ---
+wait 1500
+tree 07 docs/todo.txt has been deleted behind the editor's back
+click tree:docs/todo.txt
+tree 08 click on todo.txt
+tabs 08
+status 08
+screenshot screenshots/file-tree/08-vanished-file.png
+
+# --- A folder of 12,000 files ---
+click tree:src
+click tree:docs
+click tree:photos
+tree 09 src and docs closed, click on photos
+screenshot screenshots/file-tree/09-big-folder.png
+press 215 30
+move 215 500
+release
+tree 10 the thumb of the tree's scroll bar dragged to the bottom
+screenshot screenshots/file-tree/10-big-folder-end.png
+move 100 200
+wheel up 4
+tree 11 wheel up x4 over the tree
+click tree:photos/img-09990.jpg
+tabs 12 click on img-09990.jpg, an empty file
+wheel up 5000
+click tree:photos
+tree 13 wheel back to the top, photos closed
+screenshot screenshots/file-tree/13-big-folder-closed.png
+
+# --- Ctrl+B hides the tree and shows it again ---
+key ctrl+b
+tree 14 Ctrl+B
+status 14
+screenshot screenshots/file-tree/14-hidden.png
+key ctrl+b
+click tree:docs
+tree 15 Ctrl+B again, click on docs
+screenshot screenshots/file-tree/15-shown-again.png
+
+# --- A file saved for the first time appears in the tree ---
+key ctrl+n
+type remember the milk
+key ctrl+s
+type scratch/tree/project/docs/shopping.txt
+key enter
+tree 16 Ctrl+N, a line typed, saved as docs/shopping.txt
+tabs 16
+status 16
+screenshot screenshots/file-tree/16-new-file-listed.png

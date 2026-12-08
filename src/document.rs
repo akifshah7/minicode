@@ -38,11 +38,20 @@ pub struct Document {
     /// The file uses CR LF line ends. In memory every line ends with a single
     /// `\n`; the CRs are put back when saving.
     pub crlf: bool,
+    /// The text differs from what was last saved, or from what was opened.
     pub modified: bool,
     /// The path did not exist when opened; the file appears on first save.
     pub is_new: bool,
     /// Copies left by saves that died part-way have been cleared away.
     swept: bool,
+    /// A number for the text as it is now. Every change gives the text a
+    /// number never used before; undo and redo put an earlier text back
+    /// together with its number. Equal numbers mean equal texts.
+    version: u64,
+    /// The highest number given out so far.
+    newest: u64,
+    /// The number of the text that was opened or last saved.
+    saved: u64,
 }
 
 impl Document {
@@ -55,6 +64,9 @@ impl Document {
             modified: false,
             is_new: true,
             swept: false,
+            version: 0,
+            newest: 0,
+            saved: 0,
         }
     }
 
@@ -99,6 +111,9 @@ impl Document {
             modified: false,
             is_new: false,
             swept: false,
+            version: 0,
+            newest: 0,
+            saved: 0,
         }
     }
 
@@ -106,8 +121,21 @@ impl Document {
     /// that will be written there on save. Anything that cannot be edited as
     /// text is refused, with the reason in words fit for the status line.
     pub fn open(path: &Path) -> Result<Document, String> {
+        Document::load(path, true)
+    }
+
+    /// Opens a file that is expected to be there, such as one picked from a
+    /// list. If it has gone in the meantime that is an error like any
+    /// other, where `open` would start a new file of that name.
+    pub fn open_existing(path: &Path) -> Result<Document, String> {
+        Document::load(path, false)
+    }
+
+    fn load(path: &Path, may_be_new: bool) -> Result<Document, String> {
+        let gone = || "it is no longer there".to_string();
         let mut doc = match fs::metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Document::empty(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && may_be_new => Document::empty(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(gone()),
             Err(e) => return Err(reason(&e)),
             Ok(meta) if meta.is_dir() => return Err("it is a folder, not a file".to_string()),
             // Devices and pipes can block forever or never end.
@@ -117,6 +145,8 @@ impl Document {
                     io::ErrorKind::PermissionDenied => {
                         "you have no permission to read it".to_string()
                     }
+                    // Gone between being looked at and being read.
+                    io::ErrorKind::NotFound => gone(),
                     _ => reason(&e),
                 })?;
                 if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
@@ -155,7 +185,28 @@ impl Document {
         }
         self.text.delete(range.clone());
         self.text.insert(range.start, text);
+        self.newest += 1;
+        self.version = self.newest;
         self.modified = true;
+    }
+
+    /// The number of the text as it is now; see the `version` field.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The text is the one that was opened or last saved.
+    pub fn is_as_saved(&self) -> bool {
+        self.version == self.saved
+    }
+
+    /// Puts back a text this document held before, with the number it had
+    /// then: what undo and redo do. The document counts as modified unless
+    /// that text is the one last saved.
+    pub fn restore(&mut self, text: Rope, version: u64) {
+        self.text = text;
+        self.version = version;
+        self.modified = !self.is_as_saved();
     }
 
     /// Makes typed or pasted text fit the document: line ends become `\n`,
@@ -215,12 +266,40 @@ impl Document {
         let path = self.path.clone().ok_or("this text has no file name")?;
         let written = replace_file(&path, |file| self.write_file(file))?;
         self.modified = false;
+        self.saved = self.version;
         self.is_new = false;
         if !self.swept {
             self.swept = true;
             remove_leftovers(&resolve(&path));
         }
         Ok(written)
+    }
+
+    /// Saves to `path`, which becomes the document's file. On failure the
+    /// document keeps the file it had, or none.
+    pub fn save_as(&mut self, path: &Path) -> Result<u64, String> {
+        let old_path = self.path.replace(path.to_path_buf());
+        let old_swept = std::mem::take(&mut self.swept);
+        let result = self.save();
+        if result.is_err() {
+            self.path = old_path;
+            self.swept = old_swept;
+        }
+        result
+    }
+
+    /// Whether `path` names the file this document is saved to, however it
+    /// is written: relative or absolute, or through a symlink.
+    pub fn is_at(&self, path: &Path) -> bool {
+        self.path
+            .as_ref()
+            .is_some_and(|own| identity(own) == identity(path))
+    }
+
+    /// The file this document is saved to, spelled the one way that every
+    /// path to it comes down to.
+    pub fn real_path(&self) -> Option<PathBuf> {
+        self.path.as_deref().map(identity)
     }
 
     /// Why a save would fail right now for a reason already plain to see: a
@@ -243,7 +322,7 @@ impl Document {
 }
 
 /// An error from the system in plain words, without the error number.
-fn reason(error: &io::Error) -> String {
+pub fn reason(error: &io::Error) -> String {
     let text = error.to_string();
     match text.find(" (os error") {
         Some(cut) => text[..cut].to_string(),
@@ -318,13 +397,29 @@ fn resolve(path: &Path) -> PathBuf {
     current
 }
 
+/// One spelling for every path that leads to the same file, whether or not
+/// the file exists yet.
+fn identity(path: &Path) -> PathBuf {
+    let target = resolve(path);
+    if target.exists() {
+        return target;
+    }
+    match (fs::canonicalize(parent_of(&target)), target.file_name()) {
+        (Ok(folder), Some(name)) => folder.join(name),
+        _ => target,
+    }
+}
+
 /// Replaces the file at `path` with what `write` puts into the file it is
 /// given, all or nothing: the new contents go to a temporary file in the same
 /// folder, which takes the place of the old file in a single step only once it
 /// is complete and on disk. If anything fails, or the program dies part-way,
 /// the old file is untouched. The file is never written in place, so a folder
 /// that does not allow new files cannot be saved into.
-fn replace_file(path: &Path, write: impl FnOnce(File) -> io::Result<u64>) -> Result<u64, String> {
+pub fn replace_file(
+    path: &Path,
+    write: impl FnOnce(File) -> io::Result<u64>,
+) -> Result<u64, String> {
     let target = resolve(path);
     let name = target
         .file_name()
@@ -822,6 +917,72 @@ pub mod tests {
             Document::open(&dir.0).is_err(),
             "a folder is not a document"
         );
+
+        // A file that was picked because it was there is not made anew.
+        assert_eq!(
+            Document::open_existing(&dir.file("vanished.txt")).err(),
+            Some("it is no longer there".to_string())
+        );
+        assert!(!dir.file("vanished.txt").exists());
+        let doc = Document::open_existing(&path).unwrap();
+        assert!(!doc.is_new && doc.text.to_string() == "hello\n");
+    }
+
+    #[test]
+    fn save_as_moves_the_document_to_another_file() {
+        let dir = TestDir::new("save-as");
+        let (first, second) = (dir.file("first.txt"), dir.file("second.txt"));
+        fs::write(&first, "one\r\n").unwrap();
+        let mut doc = Document::open(&first).unwrap();
+        doc.replace(0..0, "more\n");
+        assert_eq!(doc.save_as(&second).unwrap(), 11);
+        assert_eq!(fs::read(&second).unwrap(), b"more\r\none\r\n");
+        assert_eq!(
+            fs::read(&first).unwrap(),
+            b"one\r\n",
+            "the old file is left"
+        );
+        assert!(!doc.modified && doc.name() == "second.txt");
+        doc.replace(0..0, "x");
+        doc.save().unwrap();
+        assert_eq!(fs::read(&second).unwrap(), b"xmore\r\none\r\n");
+
+        // Refused: the document stays with the file it had, still modified.
+        doc.replace(0..0, "y");
+        let why = doc.save_as(&dir.file("no-folder/third.txt")).unwrap_err();
+        assert!(why.ends_with("no-folder does not exist"), "{why}");
+        assert!(doc.modified && doc.path.as_deref() == Some(second.as_path()));
+        assert_eq!(doc.save_as(&dir.0).unwrap_err(), "it is a folder");
+
+        // A text that never had a file gets one, or stays without.
+        let mut untitled = Document::empty();
+        untitled.replace(0..0, "text");
+        assert!(untitled.save_as(&dir.0).is_err());
+        assert!(untitled.path.is_none() && untitled.is_new && untitled.modified);
+        untitled.save_as(&dir.file("named.txt")).unwrap();
+        assert!(!untitled.is_new && !untitled.modified);
+        assert_eq!(fs::read_to_string(dir.file("named.txt")).unwrap(), "text");
+    }
+
+    #[test]
+    fn the_same_file_is_recognised_however_it_is_written() {
+        let dir = TestDir::new("same-file");
+        let path = dir.file("here.txt");
+        fs::write(&path, "x").unwrap();
+        std::os::unix::fs::symlink("here.txt", dir.file("link.txt")).unwrap();
+        let doc = Document::open(&path).unwrap();
+        assert!(doc.is_at(&path));
+        assert!(doc.is_at(&dir.0.join("../test-same-file/./here.txt")));
+        assert!(doc.is_at(&dir.file("link.txt")));
+        assert!(doc.is_at(Path::new("scratch/test-same-file/here.txt")));
+        assert!(!doc.is_at(&dir.file("other.txt")));
+        assert!(!doc.is_at(&dir.0));
+
+        // Also for a file that does not exist yet.
+        let new = Document::open(&dir.file("new.txt")).unwrap();
+        assert!(new.is_at(&dir.0.join("../test-same-file/new.txt")));
+        assert!(!new.is_at(&dir.file("newer.txt")));
+        assert!(!Document::empty().is_at(&path), "no file, no match");
     }
 
     #[test]

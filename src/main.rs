@@ -8,44 +8,65 @@ mod png;
 mod rope;
 mod script;
 mod sdl;
+mod session;
+mod tree;
 
-use app::App;
+use app::{App, Clipboard};
 use document::Document;
-use editor::Editor;
+use editor::{Editor, Fit, Place};
 use event::Event;
 use script::{Request, Step};
 use sdl::{SystemClipboard, Window};
+use session::Session;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use tree::Tree;
 
 const USAGE: &str = "\
-usage: minicode [FILE] [options]
+usage: minicode [FILE...] [options]
 
-  FILE             the file to edit; it is created on first save if missing
+  FILE...          the files to edit, each in its own tab; one that is
+                   missing is created on first save. The file tree shows
+                   the folder of the first. Without a FILE the last
+                   session comes back: its tabs, with the cursor and the
+                   view of each, and its file tree. Without a session
+                   either, one empty tab and the current folder
   --script FILE    run the commands in FILE instead of waiting for input,
                    then exit (see src/script.rs for the commands)
   --size WxH       window size in pixels (default 1000x700)
   --zoom N         text size, 1 to 4 (default 1)
+  --no-tree        start with the file tree hidden; Ctrl+B shows it
+  --session FILE   keep the session in FILE. Otherwise it is kept in
+                   minicode/session under $XDG_STATE_HOME or ~/.local/state,
+                   and a run with --script keeps none
+  --no-session     do not bring the last session back, and do not
+                   remember this one
   --timing         print how long loading and drawing took
   --help           show this text
 ";
 
 #[derive(Debug)]
 struct Options {
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
     script: Option<PathBuf>,
     size: (i32, i32),
     zoom: i32,
+    tree: bool,
+    session: Option<PathBuf>,
+    no_session: bool,
     timing: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
-        file: None,
+        files: Vec::new(),
         script: None,
         size: (1000, 700),
         zoom: 1,
+        tree: true,
+        session: None,
+        no_session: false,
         timing: false,
     };
     let mut args = args.iter();
@@ -70,10 +91,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     .filter(|z| (1..=4).contains(z))
                     .ok_or(format!("{text:?} is not a zoom from 1 to 4"))?;
             }
+            "--no-tree" => options.tree = false,
+            "--session" => options.session = Some(PathBuf::from(value("a file name")?)),
+            "--no-session" => options.no_session = true,
             "--timing" => options.timing = true,
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
-            file if options.file.is_none() => options.file = Some(PathBuf::from(file)),
-            _ => return Err("only one file can be opened for now".to_string()),
+            file => options.files.push(PathBuf::from(file)),
         }
     }
     Ok(options)
@@ -183,41 +206,187 @@ fn run_script(
         }
         frame(app, window, timing);
     }
-    if app.editor.doc.modified {
+    if app.any_unsaved() {
         eprintln!("minicode: the script ended with unsaved changes");
     }
     Ok(())
 }
 
-/// Opens the file named on the command line. When it cannot be edited the
-/// editor still starts, with an empty unnamed text and the reason to show, so
-/// that nothing typed afterwards can be saved over the file by accident.
-fn open_or_explain(path: &Path) -> (Document, Option<String>) {
-    match Document::open(path) {
-        Ok(doc) => {
-            // Better to hear now than after an hour's typing.
-            let notice = doc.unsavable().map(|why| format!("New file, but {why}"));
-            (doc, notice)
+/// Opens the files named on the command line, one document each, in that
+/// order. A file named twice is opened once. A file that cannot be edited
+/// is left out and the reason returned to be shown; if that leaves nothing,
+/// the editor starts with an empty unnamed text, so that nothing typed
+/// afterwards can be saved over the file by accident.
+fn open_files(paths: &[PathBuf]) -> (Vec<Document>, Option<String>) {
+    let mut docs: Vec<Document> = Vec::new();
+    let mut notices = Vec::new();
+    for path in paths {
+        if docs.iter().any(|doc| doc.is_at(path)) {
+            continue;
         }
-        Err(why) => {
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
-            (
-                Document::empty(),
-                Some(format!("Cannot open {name}: {why}")),
-            )
+        match Document::open(path) {
+            Ok(doc) => {
+                // Better to hear now than after an hour's typing.
+                if let Some(why) = doc.unsavable() {
+                    notices.push(format!("New file, but {why}"));
+                }
+                docs.push(doc);
+            }
+            Err(why) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                notices.push(format!("Cannot open {name}: {why}"));
+            }
         }
+    }
+    if docs.is_empty() {
+        docs.push(Document::empty());
+    }
+    let notice = (!notices.is_empty()).then(|| notices.join("; "));
+    (docs, notice)
+}
+
+/// The folder the file tree shows: the one the first file named is in, and
+/// without a file, or when that folder is not there, the one minicode was
+/// started in.
+fn tree_root(files: &[PathBuf]) -> PathBuf {
+    let here = PathBuf::from(".");
+    let folder = match files.first().and_then(|file| file.parent()) {
+        Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
+        _ => here.clone(),
+    };
+    std::fs::canonicalize(&folder)
+        .or_else(|_| std::fs::canonicalize(&here))
+        .unwrap_or(folder)
+}
+
+/// The file the session is kept in, if this run keeps one. A script run
+/// keeps one only where it is told to, so that it starts the same way each
+/// time and leaves the user's own session alone.
+fn session_file(options: &Options) -> Option<PathBuf> {
+    if options.no_session {
+        None
+    } else if options.session.is_some() {
+        options.session.clone()
+    } else if options.script.is_some() {
+        None
+    } else {
+        session::default_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
     }
 }
 
-fn run(options: Options) -> Result<(), String> {
-    let load_start = Instant::now();
-    let (doc, notice) = match &options.file {
-        Some(path) => open_or_explain(path),
-        None => (Document::empty(), None),
+/// What the window starts with.
+struct Start {
+    docs: Vec<Document>,
+    /// Where each of `docs` was left in the last session. Empty when they
+    /// do not come from one.
+    places: Vec<Place>,
+    /// Which of `docs` goes in front.
+    active: usize,
+    tree: Tree,
+    tree_shown: bool,
+    /// What the status line has to say about all this.
+    notices: Vec<String>,
+}
+
+/// Decides what to open. Files named on the command line win: the session
+/// of the run before, kept in `session_file`, is used only when there are
+/// none. Then its tabs and its file tree come back, as far as they are
+/// still there.
+fn start(options: &Options, session_file: Option<&Path>) -> Start {
+    let last = match session_file {
+        Some(file) if options.files.is_empty() => Session::load(file),
+        _ => Ok(None),
     };
+    let mut notices = Vec::new();
+    let session = match last {
+        Ok(session) => session,
+        Err(why) => {
+            notices.push(format!("The last session could not be read: {why}"));
+            None
+        }
+    };
+    let Some(session) = session else {
+        let (docs, notice) = open_files(&options.files);
+        notices.extend(notice);
+        return Start {
+            docs,
+            places: Vec::new(),
+            active: 0,
+            tree: Tree::new(tree_root(&options.files)),
+            tree_shown: options.tree,
+            notices,
+        };
+    };
+    let mut back = session.reopen();
+    notices.append(&mut back.notices);
+    if back.docs.is_empty() {
+        back.docs.push(Document::empty());
+    }
+    let root = match session.tree_root {
+        Some(root) if root.is_dir() => root,
+        Some(root) => {
+            let name = root.file_name().unwrap_or(root.as_os_str());
+            notices.push(format!(
+                "The folder {} is no longer there",
+                name.to_string_lossy()
+            ));
+            tree_root(&[])
+        }
+        None => tree_root(&[]),
+    };
+    let mut tree = Tree::new(root);
+    if !session.tree_open.is_empty() {
+        tree.reopen(&session.tree_open);
+    }
+    tree.top = session.tree_top;
+    Start {
+        docs: back.docs,
+        places: back.places,
+        active: back.active,
+        tree,
+        tree_shown: session.tree_shown && options.tree,
+        notices,
+    }
+}
+
+/// Makes the editor that `start` describes, for a window of `size`.
+fn build(start: Start, clipboard: Box<dyn Clipboard>, size: (i32, i32), zoom: i32) -> App {
+    let mut notices = start.notices;
+    // Until here every notice is about something that could not be done.
+    let alarm = !notices.is_empty();
+    let mut docs = start.docs.into_iter();
+    let first = docs.next().expect("there is always a document");
+    let mut app = App::new(Editor::new(first), clipboard, size.0, size.1);
+    for doc in docs {
+        app.add_tab(Editor::new(doc));
+    }
+    app.set_tree(start.tree, start.tree_shown);
+    app.set_scale(zoom);
+    for (index, place) in start.places.iter().enumerate() {
+        let what = match app.restore_place(index, place) {
+            Fit::Exact => continue,
+            Fit::CursorMoved => "cursor",
+            Fit::ViewMoved => "view",
+        };
+        let name = app.tabs[index].doc.name();
+        notices.push(format!("{name} has changed: the {what} was moved"));
+    }
+    app.switch_to(start.active);
+    if alarm {
+        app.warn(notices.join("; "));
+    } else if !notices.is_empty() {
+        app.note(notices.join("; "));
+    }
+    app
+}
+
+fn run(options: Options) -> Result<(), String> {
+    let session_file = session_file(&options);
+    let load_start = Instant::now();
+    let start = start(&options, session_file.as_deref());
     let load_time = load_start.elapsed();
     let steps = match &options.script {
         Some(path) => {
@@ -228,17 +397,9 @@ fn run(options: Options) -> Result<(), String> {
         None => None,
     };
 
-    let (bytes, lines) = (doc.text.len(), doc.text.line_count());
-    let mut app = App::new(
-        Editor::new(doc),
-        Box::new(SystemClipboard),
-        options.size.0,
-        options.size.1,
-    );
-    app.set_scale(options.zoom);
-    if let Some(notice) = notice {
-        app.warn(notice);
-    }
+    let bytes: usize = start.docs.iter().map(|doc| doc.text.len()).sum();
+    let lines: usize = start.docs.iter().map(|doc| doc.text.line_count()).sum();
+    let mut app = build(start, Box::new(SystemClipboard), options.size, options.zoom);
     let mut window = Window::open(&app.title(), options.size.0, options.size.1)?;
     // The display may not have given the size asked for.
     let (w, h) = window.size();
@@ -252,6 +413,14 @@ fn run(options: Options) -> Result<(), String> {
             Ok(())
         }
     };
+    if let (Ok(()), Some(file)) = (&result, &session_file)
+        && let Err(why) = app.session().save(file)
+    {
+        eprintln!(
+            "minicode: the session was not kept in {}: {why}",
+            file.display()
+        );
+    }
     if options.timing {
         eprintln!("loaded {bytes} bytes, {lines} lines in {load_time:.1?}");
         eprintln!(
@@ -304,34 +473,383 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_opened_gives_an_unnamed_text_and_a_reason() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let (doc, notice) = open_or_explain(&src);
-        assert!(doc.path.is_none() && doc.text.is_empty());
+        let (docs, notice) = open_files(std::slice::from_ref(&src));
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].path.is_none() && docs[0].text.is_empty());
         assert_eq!(
             notice.as_deref(),
             Some("Cannot open src: it is a folder, not a file")
         );
 
-        let (doc, notice) = open_or_explain(&src.join("no-such-file.rs"));
-        assert!(doc.path.is_some() && doc.is_new);
+        let (docs, notice) = open_files(&[src.join("no-such-file.rs")]);
+        assert!(docs[0].path.is_some() && docs[0].is_new);
         assert_eq!(notice, None);
 
-        let (doc, notice) = open_or_explain(Path::new("src/no-such-folder/file.rs"));
-        assert!(doc.path.is_some() && doc.is_new);
+        let (docs, notice) = open_files(&[PathBuf::from("src/no-such-folder/file.rs")]);
+        assert!(docs[0].path.is_some() && docs[0].is_new);
         assert_eq!(
             notice.as_deref(),
             Some("New file, but the folder src/no-such-folder does not exist")
+        );
+
+        let (docs, notice) = open_files(&[]);
+        assert!(docs.len() == 1 && docs[0].path.is_none());
+        assert_eq!(notice, None);
+    }
+
+    #[test]
+    fn several_files_open_as_one_document_each() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (docs, notice) = open_files(&[
+            src.join("main.rs"),
+            src.clone(),
+            src.join("app.rs"),
+            // The same file again, written another way.
+            src.join("../src/main.rs"),
+            src.join("no-such-file.rs"),
+        ]);
+        let names: Vec<String> = docs.iter().map(Document::name).collect();
+        assert_eq!(names, ["main.rs", "app.rs", "no-such-file.rs"]);
+        assert_eq!(
+            notice.as_deref(),
+            Some("Cannot open src: it is a folder, not a file"),
+            "what was refused is left out and named"
+        );
+    }
+
+    #[test]
+    fn the_file_tree_shows_the_folder_of_the_first_file() {
+        let here = std::fs::canonicalize(".").unwrap();
+        assert_eq!(tree_root(&[]), here);
+        assert_eq!(tree_root(&[PathBuf::from("notes.txt")]), here);
+        assert_eq!(
+            tree_root(&[
+                PathBuf::from("src/main.rs"),
+                PathBuf::from("demo/notes.txt")
+            ]),
+            here.join("src")
+        );
+        assert_eq!(
+            tree_root(&[here.join("src/../demo/./sample.rs")]),
+            here.join("demo")
+        );
+        assert_eq!(
+            tree_root(&[PathBuf::from("src/no-such-folder/new.rs")]),
+            here,
+            "a folder that is not there yet cannot be shown"
+        );
+    }
+
+    // ---- the session -------------------------------------------------------
+
+    use app::MemoryClipboard;
+    use document::tests::TestDir;
+    use event::{Button, Key, Mods};
+
+    fn options(files: &[PathBuf]) -> Options {
+        Options {
+            files: files.to_vec(),
+            ..args("").unwrap()
+        }
+    }
+
+    /// The editor as a run with `files` named and the session in `state`
+    /// starts it, in a window of the tests' usual size.
+    fn started(options: &Options, state: &Path) -> App {
+        let start = start(options, Some(state));
+        let mut app = build(start, Box::new(MemoryClipboard::default()), (640, 424), 1);
+        app.blink = false;
+        app
+    }
+
+    fn key(app: &mut App, key: Key, mods: Mods, times: usize) {
+        for _ in 0..times {
+            app.handle(Event::Key { key, mods });
+        }
+    }
+
+    fn click_tree(app: &mut App, name: &str) {
+        let (x, y) = app.tree_pixel(name).expect("the row is in view");
+        let button = Button::Left;
+        app.handle(Event::MouseMove { x, y });
+        app.handle(Event::MouseDown {
+            x,
+            y,
+            button,
+            clicks: 1,
+            mods: Mods::NONE,
+        });
+        app.handle(Event::MouseUp { x, y, button });
+    }
+
+    /// Everything about the window that can be told apart: what is drawn,
+    /// and the cursor and view of every tab.
+    fn looks(app: &mut App) -> (Vec<u32>, Vec<Place>, String, Vec<String>) {
+        app.render();
+        (
+            app.canvas.px.clone(),
+            app.tabs.iter().map(Editor::place).collect(),
+            app.tab_line(),
+            app.tree_lines(),
+        )
+    }
+
+    /// A project of three files and two folders, worked on: each tab with
+    /// its own cursor and view, the last but one in front, a folder open.
+    fn worked_on(dir: &TestDir, state: &Path) -> App {
+        // The session is kept in the project too; its folder is there
+        // from the start, since the tree does not watch the disk.
+        tree::tests::make(dir, &["sub/inner.txt", "other/x.txt", "state/"]);
+        let wide: String = (1..=90)
+            .map(|n| format!("line {n} {}\n", "wide ".repeat(n % 9 * 12)))
+            .collect();
+        std::fs::write(dir.file("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(dir.file("b.txt"), wide).unwrap();
+        std::fs::write(dir.file("c.txt"), "one two three\n").unwrap();
+        let files = ["a.txt", "b.txt", "c.txt"].map(|name| dir.file(name));
+        let mut app = started(&options(&files), state);
+        key(&mut app, Key::Down, Mods::NONE, 2);
+        key(&mut app, Key::Right, Mods::NONE, 3);
+        key(&mut app, Key::Tab, Mods::CTRL, 2);
+        key(&mut app, Key::End, Mods::NONE, 1);
+        key(&mut app, Key::Tab, Mods::CTRL, 2);
+        // b.txt: a selection made backwards, far down and to the right,
+        // then the view moved off it with the wheel.
+        key(&mut app, Key::PageDown, Mods::NONE, 3);
+        key(&mut app, Key::End, Mods::NONE, 1);
+        key(&mut app, Key::Left, Mods::SHIFT, 5);
+        let (x, y) = app
+            .cell_to_pixel(app.editor().top + 2, app.editor().left + 2)
+            .unwrap();
+        app.handle(Event::MouseMove { x, y });
+        app.render();
+        for (dx, dy) in [(0, -4), (2, 0)] {
+            app.handle(Event::Wheel {
+                dx,
+                dy,
+                mods: Mods::NONE,
+            });
+        }
+        click_tree(&mut app, "sub");
+        app.handle(Event::MouseMove { x, y });
+        app
+    }
+
+    #[test]
+    fn the_last_session_comes_back_when_no_file_is_named() {
+        let dir = TestDir::new("main-session");
+        let state = dir.file("state/session");
+        let mut app = worked_on(&dir, &state);
+        assert_eq!(app.tab_line(), "a.txt  [b.txt]  c.txt");
+        let b = app.editor().place();
+        assert!(b.anchor != b.head && b.top > 0 && b.left > 0, "{b:?}");
+        assert!(
+            !(b.top..b.top + app.editor().rows).contains(&b.head.0),
+            "the cursor is out of view"
+        );
+        // Two tabs that cannot come back: a text without a file, and a
+        // file that was named but never saved.
+        app.add_tab(Editor::new(Document::empty()));
+        app.add_tab(Editor::new(Document::open(&dir.file("never.txt")).unwrap()));
+        let session = app.session();
+        assert_eq!(session.tabs.len(), 3);
+        assert_eq!(session.active, 1);
+        assert_eq!(session.tree_root.as_deref(), Some(dir.0.as_path()));
+        assert_eq!(session.tree_open, [dir.file("sub")]);
+        session.save(&state).unwrap();
+        app.tabs.truncate(3);
+        let before = looks(&mut app);
+
+        let mut again = started(&options(&[]), &state);
+        assert_eq!(again.tab_line(), "a.txt  [b.txt]  c.txt");
+        let line = b.head.0 + 1;
+        assert!(
+            again
+                .status_line()
+                .starts_with(&format!("b.txt  |  Ln {line}, Col "))
+        );
+        let after = looks(&mut again);
+        assert_eq!(after.1, before.1, "the cursor and the view of every tab");
+        assert_eq!(after.3, before.3, "the tree");
+        assert!(after.0 == before.0, "the window is drawn the same");
+        // The real window may turn out another size than was asked for.
+        for app in [&mut app, &mut again] {
+            app.handle(Event::Resize { w: 500, h: 300 });
+            key(app, Key::Tab, Mods::CTRL, 1);
+        }
+        assert!(looks(&mut again) == looks(&mut app));
+
+        // The tree hidden: it comes back hidden, and Ctrl+B shows it as
+        // it was. `--no-tree` hides it whatever the session says.
+        key(&mut app, Key::Char('b'), Mods::CTRL, 1);
+        app.session().save(&state).unwrap();
+        let mut again = started(&options(&[]), &state);
+        assert_eq!(again.tree_lines(), ["(the file tree is hidden)"]);
+        key(&mut again, Key::Char('b'), Mods::CTRL, 1);
+        key(&mut app, Key::Char('b'), Mods::CTRL, 1);
+        assert_eq!(again.tree_lines(), app.tree_lines());
+        assert_eq!(again.tree_lines()[3], "  v sub");
+        app.session().save(&state).unwrap();
+        let mut hidden = options(&[]);
+        hidden.tree = false;
+        let again = started(&hidden, &state);
+        assert_eq!(again.tree_lines(), ["(the file tree is hidden)"]);
+        assert_eq!(again.tab_line(), "a.txt  b.txt  [c.txt]");
+    }
+
+    #[test]
+    fn files_named_on_the_command_line_win_over_the_session() {
+        let dir = TestDir::new("main-session-files");
+        let state = dir.file("state/session");
+        let mut app = worked_on(&dir, &state);
+        key(&mut app, Key::Char('b'), Mods::CTRL, 1);
+        app.session().save(&state).unwrap();
+        let kept = std::fs::read(&state).unwrap();
+
+        let named = started(&options(&[dir.file("other/x.txt")]), &state);
+        assert_eq!(named.tab_line(), "[x.txt]");
+        assert_eq!(
+            named.tree_lines(),
+            ["other", "    x.txt   <- the tab in front"],
+            "the folder of the file named, and on show"
+        );
+        assert_eq!(named.editor().place(), Place::default());
+        assert_eq!(
+            std::fs::read(&state).unwrap(),
+            kept,
+            "starting changes nothing"
+        );
+        // A file named that is also in the session starts at its top.
+        let named = started(&options(&[dir.file("b.txt")]), &state);
+        assert_eq!(named.editor().place(), Place::default());
+
+        // Where the session is kept, and when there is none.
+        let file = |text: &str| session_file(&args(text).unwrap());
+        assert_eq!(file("--session s/state"), Some(PathBuf::from("s/state")));
+        assert_eq!(
+            file("a.txt --script x --session s/state"),
+            Some(PathBuf::from("s/state"))
+        );
+        assert_eq!(file("--session s/state --no-session"), None);
+        assert_eq!(file("--script x"), None, "a script leaves the user's alone");
+    }
+
+    #[test]
+    fn a_session_that_no_longer_fits_is_used_as_far_as_it_goes() {
+        let dir = TestDir::new("main-session-changed");
+        let state = dir.file("state/session");
+        let app = worked_on(&dir, &state);
+        app.session().save(&state).unwrap();
+        let none = started(&options(&[]), &dir.file("no-such-state"));
+        assert_eq!(none.tab_line(), "[untitled]");
+        assert!(
+            none.status_line().starts_with("untitled  |"),
+            "no session yet"
+        );
+
+        // The file in front has gone, the one after it is shorter.
+        std::fs::remove_file(dir.file("b.txt")).unwrap();
+        std::fs::write(dir.file("c.txt"), "one\n").unwrap();
+        let again = started(&options(&[]), &state);
+        assert_eq!(again.tab_line(), "a.txt  [c.txt]");
+        assert_eq!(
+            again.status_line(),
+            "c.txt   Cannot reopen b.txt: it is no longer there; \
+             c.txt has changed: the cursor was moved  |  Ln 1, Col 4   2 lines   UTF-8   LF"
+        );
+        assert!(again.alarmed());
+        assert_eq!(
+            again.tabs[0].place().head,
+            (2, 3),
+            "a.txt is as it was left"
+        );
+        assert!(!dir.file("b.txt").exists());
+
+        // Only a cursor moved: said, but nothing went wrong.
+        again.session().save(&state).unwrap();
+        std::fs::write(dir.file("a.txt"), "alpha\n").unwrap();
+        let again = started(&options(&[]), &state);
+        assert!(
+            again
+                .status_line()
+                .starts_with("c.txt   a.txt has changed: the cursor was moved  |")
+        );
+        assert!(!again.alarmed());
+
+        // Every file gone, and the tree's folder with them.
+        again.session().save(&state).unwrap();
+        let moved = dir.file("moved");
+        std::fs::create_dir(&moved).unwrap();
+        for name in ["a.txt", "c.txt", "sub", "other"] {
+            std::fs::rename(dir.file(name), moved.join(name)).unwrap();
+        }
+        let text = String::from_utf8(std::fs::read(&state).unwrap()).unwrap();
+        let root = dir.0.to_str().unwrap();
+        std::fs::write(&state, text.replacen(root, &format!("{root}/sub"), 1)).unwrap();
+        let again = started(&options(&[]), &state);
+        assert_eq!(again.tab_line(), "[untitled]");
+        assert_eq!(
+            again.status_line(),
+            "untitled   Cannot reopen a.txt: it is no longer there; Cannot reopen c.txt: \
+             it is no longer there; The folder sub is no longer there  |  \
+             Ln 1, Col 1   1 line   UTF-8   LF"
+        );
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            again.tree_lines()[0],
+            here.file_name().unwrap().to_string_lossy(),
+            "the current folder"
+        );
+
+        // A session file that holds something else, or cannot be read.
+        for (bytes, why) in [
+            (
+                &b"minicode session 1\ntab 1:1 1:1 1 1 /a\nand then some\n"[..],
+                "line 3 of it is not understood",
+            ),
+            (
+                b"\x00\x01\x02",
+                "it is not a session of this version of minicode",
+            ),
+        ] {
+            std::fs::write(&state, bytes).unwrap();
+            let again = started(&options(&[]), &state);
+            assert_eq!(again.tab_line(), "[untitled]");
+            assert_eq!(
+                again.status_line(),
+                format!(
+                    "untitled   The last session could not be read: {why}  |  \
+                     Ln 1, Col 1   1 line   UTF-8   LF"
+                )
+            );
+            assert!(again.alarmed());
+        }
+        let again = started(&options(&[]), &moved);
+        assert!(
+            again
+                .status_line()
+                .contains("The last session could not be read: ")
         );
     }
 
     #[test]
     fn command_line_is_parsed() {
         let o = args("notes.txt --script s.txt --size 800x600 --zoom 2 --timing").unwrap();
-        assert_eq!(o.file.as_deref(), Some(Path::new("notes.txt")));
+        assert_eq!(o.files, [PathBuf::from("notes.txt")]);
         assert_eq!(o.script.as_deref(), Some(Path::new("s.txt")));
         assert_eq!((o.size, o.zoom, o.timing), ((800, 600), 2, true));
+        assert!(o.tree && !args("--no-tree a.txt").unwrap().tree);
+        assert!(o.session.is_none() && !o.no_session);
+        let o = args("--session here/state --no-session").unwrap();
+        assert_eq!(o.session.as_deref(), Some(Path::new("here/state")));
+        assert!(o.no_session && o.files.is_empty());
+        assert_eq!(
+            args("a.txt --session").unwrap_err(),
+            "--session needs a file name"
+        );
 
         let o = args("").unwrap();
-        assert!(o.file.is_none() && o.script.is_none());
+        assert!(o.files.is_empty() && o.script.is_none());
         assert_eq!((o.size, o.zoom, o.timing), ((1000, 700), 1, false));
 
         assert!(args("--size 800").unwrap_err().contains("not a size"));
@@ -339,6 +857,7 @@ mod tests {
         assert!(args("--zoom 9").unwrap_err().contains("not a zoom"));
         assert!(args("--script").unwrap_err().contains("needs a file name"));
         assert!(args("--frobnicate").unwrap_err().contains("unknown option"));
-        assert!(args("a.txt b.txt").unwrap_err().contains("only one file"));
+        let o = args("a.txt --zoom 2 b.txt c.txt").unwrap();
+        assert_eq!(o.files, ["a.txt", "b.txt", "c.txt"].map(PathBuf::from));
     }
 }
