@@ -161,6 +161,7 @@ fn key_from(sym: i32) -> Option<Key> {
             80 => Key::Left,
             81 => Key::Down,
             82 => Key::Up,
+            84 => Key::Char('/'), // keypad divide
             86 => Key::Char('-'), // keypad minus
             87 => Key::Char('+'), // keypad plus
             88 => Key::Enter,     // keypad enter
@@ -474,6 +475,12 @@ mod tests {
         assert_eq!(key_from(13), Some(Key::Enter));
         assert_eq!(key_from('a' as i32), Some(Key::Char('a')));
         assert_eq!(key_from('=' as i32), Some(Key::Char('=')));
+        assert_eq!(key_from('/' as i32), Some(Key::Char('/')));
+        assert_eq!(
+            key_from(SCANCODE_BIT | 84),
+            Some(Key::Char('/')),
+            "keypad /"
+        );
         assert_eq!(key_from(SCANCODE_BIT | 80), Some(Key::Left));
         assert_eq!(key_from(SCANCODE_BIT | 58), Some(Key::F(1)));
         assert_eq!(key_from(SCANCODE_BIT | 69), Some(Key::F(12)));

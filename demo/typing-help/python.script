@@ -1,0 +1,75 @@
+# Typing help in a Python file: a new line that goes one level in after a
+# colon, brackets and quotes closed as they are typed (three quotes get
+# three), a call written over several lines, the bracket at the cursor and
+# its partner, and Ctrl+/. After each of them, one Ctrl+Z.
+
+# A new function, typed a key at a time on the empty line 14.
+click 14:1
+type def report(seen):
+text 01 the first line, as typed: the ) was put in with the ( and then typed over
+key enter
+text 02 Enter after the colon: one level in
+screenshot screenshots/typing-help/11-python-indent-after-colon.png
+key ctrl+z
+text 03 one Ctrl+Z takes the line break and its indentation
+key ctrl+y
+type """
+text 04 Ctrl+Y, then three quotes: three more are put in after the cursor
+screenshot screenshots/typing-help/12-python-three-quotes.png
+key ctrl+z
+text 05 one Ctrl+Z takes all six
+key ctrl+y
+type Prints the words (most common first), with a ] for luck.
+type """
+text 06 Ctrl+Y, then the words and three quotes: nothing closed inside the string, the quotes typed over
+key enter
+type rows = sorted(
+key enter
+text 07 Enter between the brackets of a call
+type seen.items(),
+key enter
+type key=lambda item: -item[1],  # ) not this one
+key enter
+type )
+text 08 two arguments, then Enter and ): the ) below is the one typed; the ) in the comment closed nothing
+bracket 08
+screenshot screenshots/typing-help/13-python-call-over-lines.png
+key enter
+type for word, count in rows:
+key enter
+type print(f"{word}: {count}")
+text 09 a loop: one level in after its colon; the f-string was closed, nothing closed inside it
+screenshot screenshots/typing-help/14-python-function-typed.png
+
+# The bracket at the cursor and its partner.
+key ctrl+home
+click 3:9
+bracket 10 after the [ of SKIP, past the brackets in strings and the ] in a comment
+screenshot screenshots/typing-help/15-python-matching-bracket.png
+click 10:42
+bracket 11 before the ) of seen.get(word, 0)
+click 3:11
+bracket 12 after the } inside the string
+click 9:28
+type ]
+bracket 13 a ] typed where none belongs
+screenshot screenshots/typing-help/16-python-bracket-without-partner.png
+key ctrl+z
+
+# Ctrl+/.
+click 9:1
+key shift+down 2
+key ctrl+/
+text 14 Ctrl+/ with two lines selected
+screenshot screenshots/typing-help/17-python-lines-commented.png
+key ctrl+z
+text 15 one Ctrl+Z
+key ctrl+y
+key ctrl+/
+text 16 Ctrl+Y, then Ctrl+/ again: code again
+click 7:10
+key ctrl+/
+text 17 Ctrl+/ with the cursor on a line
+key ctrl+/
+key ctrl+s
+status 18 Ctrl+/ again, and saved

@@ -1,0 +1,14 @@
+# A window that opens in the middle of a block comment 4,000 lines long:
+# demo/colours.sh makes the file and a session that has it open at line
+# 2,000, and runs this. The colours of the lines in view are printed with
+# a letter under each coloured character: c comment, t type, k keyword,
+# f function, n number, s string, e escape.
+
+status 12 opened by the session
+colours 12
+screenshot screenshots/colours/12-opened-inside-a-long-comment.png
+
+key ctrl+end
+status 13 Ctrl+End
+colours 13
+screenshot screenshots/colours/13-where-the-comment-ends.png

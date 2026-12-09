@@ -300,6 +300,154 @@ impl Rope {
         };
         start..end.max(start)
     }
+
+    /// Calls `f` with each line from `first` on, without its line break,
+    /// until `f` returns false or the text ends.
+    pub fn each_line(&self, first: usize, mut f: impl FnMut(&str) -> bool) {
+        if first >= self.line_count() {
+            return;
+        }
+        // The start of a line that began in an earlier piece.
+        let mut carry = String::new();
+        for chunk in self.chunks(self.line_to_byte(first)..self.len()) {
+            let mut rest = chunk;
+            while let Some(end) = rest.find('\n') {
+                let go_on = if carry.is_empty() {
+                    f(&rest[..end])
+                } else {
+                    carry.push_str(&rest[..end]);
+                    let go_on = f(&carry);
+                    carry.clear();
+                    go_on
+                };
+                if !go_on {
+                    return;
+                }
+                rest = &rest[end + 1..];
+            }
+            carry.push_str(rest);
+        }
+        f(&carry);
+    }
+
+    /// The two ropes are one and the same tree, as a copy and its original
+    /// are until one of them is changed. Then the texts are equal too.
+    pub fn same_as(&self, other: &Rope) -> bool {
+        Arc::ptr_eq(&self.root.node, &other.root.node)
+    }
+
+    /// How many bytes the two texts share at their start, and how many of
+    /// what follows that they share at their end. Made for a rope and an
+    /// edited copy of it: whatever the two still have in common is passed
+    /// over without being read, so the cost goes with the size of the
+    /// edit and not of the text. Both counts are safe but can fall short
+    /// of the most there is by up to a piece, and they may fall inside a
+    /// character.
+    pub fn common_ends(&self, other: &Rope) -> (usize, usize) {
+        let start = common(&self.root, &other.root, true);
+        let end = common(&self.root, &other.root, false);
+        (start, end.min(self.len().min(other.len()) - start))
+    }
+}
+
+/// A walk over the nodes of a rope from one end, one node at a time, that
+/// can pass over a whole node or go into it.
+struct Walk<'a> {
+    /// The way down to the node: at each level the children and which one.
+    path: Vec<(&'a [Kid], usize)>,
+    /// The node the walk is at; none once it is through.
+    at: Option<&'a Kid>,
+    forward: bool,
+}
+
+impl<'a> Walk<'a> {
+    fn new(root: &'a Kid, forward: bool) -> Walk<'a> {
+        Walk {
+            path: Vec::new(),
+            at: Some(root),
+            forward,
+        }
+    }
+
+    /// Goes to the first child of the node the walk is at, seen from the
+    /// end the walk started from. A node without children is passed over.
+    fn enter(&mut self) {
+        match self.at.map(|kid| &*kid.node) {
+            Some(Node::Branch(kids)) if !kids.is_empty() => {
+                let i = if self.forward { 0 } else { kids.len() - 1 };
+                self.path.push((kids, i));
+                self.at = Some(&kids[i]);
+            }
+            _ => self.pass(),
+        }
+    }
+
+    /// Goes to the node that follows everything below the one it is at.
+    fn pass(&mut self) {
+        while let Some((kids, i)) = self.path.last_mut() {
+            let next = if self.forward {
+                Some(*i + 1).filter(|&n| n < kids.len())
+            } else {
+                i.checked_sub(1)
+            };
+            if let Some(next) = next {
+                *i = next;
+                self.at = Some(&kids[next]);
+                return;
+            }
+            self.path.pop();
+        }
+        self.at = None;
+    }
+}
+
+/// The bytes two trees share at their start (`forward`) or at their end.
+/// Both walks are always the same number of bytes in. Where the two have
+/// the same node there, it is passed over whole; otherwise the walk goes
+/// into the larger of the two, down to the first pair of pieces that
+/// differ.
+fn common(a: &Kid, b: &Kid, forward: bool) -> usize {
+    let (mut a, mut b) = (Walk::new(a, forward), Walk::new(b, forward));
+    let mut same = 0;
+    while let (Some(x), Some(y)) = (a.at, b.at) {
+        if Arc::ptr_eq(&x.node, &y.node) {
+            same += x.bytes;
+            a.pass();
+            b.pass();
+            continue;
+        }
+        match (&*x.node, &*y.node) {
+            (Node::Leaf(s), Node::Leaf(t)) => {
+                let (s, t) = (s.as_bytes(), t.as_bytes());
+                let shared = if forward {
+                    s.iter().zip(t).take_while(|(p, q)| p == q).count()
+                } else {
+                    s.iter()
+                        .rev()
+                        .zip(t.iter().rev())
+                        .take_while(|(p, q)| p == q)
+                        .count()
+                };
+                same += shared;
+                if shared < s.len() || shared < t.len() {
+                    break;
+                }
+                a.pass();
+                b.pass();
+            }
+            (Node::Branch(_), Node::Leaf(_)) => a.enter(),
+            (Node::Leaf(_), Node::Branch(_)) => b.enter(),
+            (Node::Branch(_), Node::Branch(_)) => {
+                if x.bytes >= y.bytes {
+                    a.enter();
+                }
+                if y.bytes >= x.bytes {
+                    b.enter();
+                }
+            }
+        }
+    }
+    same
 }
 
 impl std::fmt::Display for Rope {
@@ -449,7 +597,7 @@ fn can_merge(a: &Kid, b: &Kid) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// Small deterministic random number generator for the tests.
@@ -554,6 +702,93 @@ mod tests {
             assert_eq!(rope.slice(a..b), model[a..b]);
         }
         assert_eq!(rope.line_to_byte(starts.len()), model.len());
+        let first = rng.below(starts.len() + 1);
+        let mut lines = Vec::new();
+        rope.each_line(first, |line| {
+            lines.push(line.to_string());
+            lines.len() < 40
+        });
+        let expected: Vec<&str> = model.split('\n').skip(first).take(40).collect();
+        assert_eq!(lines, expected, "lines from {first}");
+    }
+
+    /// The length of what two strings share at the start, and of what the
+    /// rest of them shares at the end.
+    fn true_ends(a: &str, b: &str) -> (usize, usize) {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let (a, b) = (&a[start..], &b[start..]);
+        let end = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        (start, end)
+    }
+
+    #[test]
+    fn a_copy_is_the_same_rope_until_one_of_them_changes() {
+        let mut rope = Rope::from_text(&"one line of text\n".repeat(5000));
+        let copy = rope.clone();
+        assert!(rope.same_as(&copy));
+        assert_eq!(rope.common_ends(&copy), (rope.len(), 0));
+        rope.insert(40_000, "x");
+        assert!(!rope.same_as(&copy));
+        assert_eq!(copy.common_ends(&rope), (40_000, copy.len() - 40_000));
+        rope.delete(40_000..40_001);
+        // The same text again, but no longer the same tree.
+        assert!(!rope.same_as(&copy));
+        assert_eq!(rope.to_string(), copy.to_string());
+        let (start, end) = rope.common_ends(&copy);
+        assert_eq!(start + end, rope.len());
+    }
+
+    #[test]
+    fn the_ends_two_texts_share_are_found_after_any_edits() {
+        for seed in 1..=4u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+            let mut model = random_text(&mut rng, 60_000);
+            let mut rope = Rope::from_text(&model);
+            for _ in 0..300 {
+                let (before, before_model) = (rope.clone(), model.clone());
+                // One edit most of the time, now and then several.
+                let edits = if rng.below(5) == 0 {
+                    1 + rng.below(4)
+                } else {
+                    1
+                };
+                for _ in 0..edits {
+                    let a = random_boundary(&mut rng, &model);
+                    if rng.below(2) == 0 {
+                        let size = [3, 3, 200, 9000][rng.below(4)];
+                        let text = random_text(&mut rng, size);
+                        rope.insert(a, &text);
+                        model.insert_str(a, &text);
+                    } else {
+                        let reach = [2, 2, 300, 20_000][rng.below(4)];
+                        let b = floor_boundary(&model, (a + rng.below(reach)).min(model.len()));
+                        rope.delete(a..b);
+                        model.replace_range(a..b, "");
+                    }
+                }
+                let (start, end) = before.common_ends(&rope);
+                let (old, new) = (before_model.as_bytes(), model.as_bytes());
+                assert!(start + end <= old.len().min(new.len()));
+                assert_eq!(old[..start], new[..start]);
+                assert_eq!(old[old.len() - end..], new[new.len() - end..]);
+                // Never short of the most there is by more than a piece.
+                let (most_start, most_end) = true_ends(&before_model, &model);
+                assert!(
+                    start + MAX_LEAF + 4 >= most_start,
+                    "{start} of {most_start}"
+                );
+                let reachable = most_end.min(old.len().min(new.len()) - start);
+                assert!(end + MAX_LEAF + 4 >= reachable, "{end} of {reachable}");
+                // The other way round it is the same.
+                assert_eq!(rope.common_ends(&before), (start, end));
+            }
+        }
     }
 
     #[test]
@@ -666,7 +901,7 @@ mod tests {
         rope.check();
     }
 
-    /// Not part of the normal run: `cargo test --offline --release -- --ignored --nocapture big`.
+    /// Not part of the normal run: `cargo test --offline --release -- --ignored --nocapture big_text`.
     #[test]
     #[ignore = "timing run on a 300 MB text"]
     fn big_text_stays_quick() {

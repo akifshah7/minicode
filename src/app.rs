@@ -8,11 +8,15 @@
 //! run and be tested without a screen.
 
 use crate::canvas::{Canvas, Rect};
+use crate::colour::{Painted, SLICE_BYTES};
 use crate::document::Document;
-use crate::editor::{Editor, Fit, Motion, Place};
+use crate::editor::{Editor, Fit, Motion, Pair, Place};
 use crate::event::{Button, Event, Key, Mods};
 use crate::font::{CELL_H, CELL_W, Font};
 use crate::session::{Session, Tab};
+use crate::settings::Settings;
+use crate::syntax::{self, Lang};
+use crate::theme::{self, Source, Theme, Which};
 use crate::tree::{Kind, Tree};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -38,72 +42,6 @@ impl Clipboard for MemoryClipboard {
     fn set(&mut self, text: &str) -> bool {
         self.0 = Some(text.to_string());
         true
-    }
-}
-
-pub struct Theme {
-    pub bg: u32,
-    pub fg: u32,
-    pub current_line: u32,
-    pub selection: u32,
-    pub caret: u32,
-    pub gutter_bg: u32,
-    pub gutter_fg: u32,
-    pub gutter_current: u32,
-    pub bar_track: u32,
-    pub bar_thumb: u32,
-    pub bar_thumb_held: u32,
-    pub status_bg: u32,
-    pub status_fg: u32,
-    pub status_note: u32,
-    pub status_alarm: u32,
-    pub status_edge: u32,
-    pub tab_bar: u32,
-    /// Names and close crosses of the tabs that are not the active one.
-    pub tab_fg: u32,
-    pub tab_edge: u32,
-    /// The line along the top of the active tab.
-    pub tab_accent: u32,
-    /// The dot on a tab with unsaved changes.
-    pub tab_unsaved: u32,
-    /// Behind the close cross the mouse is on.
-    pub tab_hover: u32,
-    pub tree_bg: u32,
-    /// Behind the row of the file in the active tab.
-    pub tree_active: u32,
-    /// Behind the row the mouse is on.
-    pub tree_hover: u32,
-}
-
-impl Theme {
-    pub fn light() -> Theme {
-        Theme {
-            bg: 0xFFFFFF,
-            fg: 0x1A1A1A,
-            current_line: 0xEEF2FB,
-            selection: 0xA9CDF5,
-            caret: 0x000000,
-            gutter_bg: 0xE8E8E8,
-            gutter_fg: 0x7A7A7A,
-            gutter_current: 0x1A1A1A,
-            bar_track: 0xF1F1F1,
-            bar_thumb: 0xC2C2C2,
-            bar_thumb_held: 0x8F8F8F,
-            status_bg: 0xE8E8E8,
-            status_fg: 0x1A1A1A,
-            status_note: 0x1F5A99,
-            status_alarm: 0xB3261E,
-            status_edge: 0xC8C8C8,
-            tab_bar: 0xDCDCDC,
-            tab_fg: 0x5A5A5A,
-            tab_edge: 0xC2C2C2,
-            tab_accent: 0x1F5A99,
-            tab_unsaved: 0xD9730D,
-            tab_hover: 0xC2C2C2,
-            tree_bg: 0xF3F3F3,
-            tree_active: 0xCFE0F7,
-            tree_hover: 0xE2E2E2,
-        }
     }
 }
 
@@ -223,6 +161,9 @@ const MAX_SCALE: i32 = 4;
 /// Above this many selected bytes the status line shows the size in bytes
 /// instead of counting characters on every frame.
 const COUNT_LIMIT: usize = 64 * 1024;
+/// Of a line longer than this many bytes, only the colours of the part in
+/// view are worked out and kept.
+const WIDE_LINE: usize = 4096;
 
 pub struct App {
     /// The open tabs, left to right. There is always at least one.
@@ -235,7 +176,17 @@ pub struct App {
     pub blink: bool,
     pub quit: bool,
     font: Font,
+    /// The colours everything is drawn in: one of the two themes.
     theme: Theme,
+    /// Which of the two it is.
+    which_theme: Which,
+    /// The theme file, if this run reads one, and what became of reading
+    /// it last.
+    themes_file: Option<PathBuf>,
+    theme_source: Source,
+    /// Where the choice of theme is kept for the next start, if this run
+    /// keeps it.
+    settings_file: Option<PathBuf>,
     scale: i32,
     width: i32,
     height: i32,
@@ -266,6 +217,8 @@ pub struct App {
     tree_shown: bool,
     /// The row of the tree that was clicked last, to tell a double click.
     tree_clicked: Option<usize>,
+    /// The syntax colours of the lines last drawn; kept for its storage.
+    painted: Painted,
     dirty: bool,
 }
 
@@ -359,6 +312,10 @@ impl App {
             quit: false,
             font: Font::builtin(),
             theme: Theme::light(),
+            which_theme: Which::Light,
+            themes_file: None,
+            theme_source: Source::BuiltIn,
+            settings_file: None,
             scale: 1,
             width,
             height,
@@ -379,6 +336,7 @@ impl App {
             tree: None,
             tree_shown: false,
             tree_clicked: None,
+            painted: Painted::default(),
             dirty: true,
         };
         app.sync_view();
@@ -859,6 +817,19 @@ impl App {
         self.dirty
     }
 
+    /// How many bytes of text have been read for colouring and for the
+    /// typing help so far, in all tabs; for timing reports.
+    pub fn colour_read(&self) -> u64 {
+        self.tabs.iter().map(|tab| tab.colours.read).sum()
+    }
+
+    /// There is colouring left to do in the tab in front, which each
+    /// `Tick` does a slice of: the window should not sleep but come back
+    /// for the next slice as soon as it has looked for input.
+    pub fn has_work(&self) -> bool {
+        self.editor().colours.pending()
+    }
+
     fn caret_on(&self) -> bool {
         !self.blink || (self.now_ms.saturating_sub(self.last_input_ms) / BLINK_MS).is_multiple_of(2)
     }
@@ -971,6 +942,11 @@ impl App {
             }
             Event::Redraw => {}
             Event::Tick => {
+                // What a line starts inside of is worked out ahead for
+                // the whole text, so that a jump to any part of it finds
+                // its colours ready. Nothing in view changes by it.
+                let ed = &mut self.tabs[self.active];
+                ed.colours.catch_up(&ed.doc, SLICE_BYTES);
                 if self.autoscrolling()
                     && self.now_ms.saturating_sub(self.last_autoscroll_ms) >= AUTOSCROLL_MS
                 {
@@ -1031,17 +1007,8 @@ impl App {
             Key::Delete if ctrl => ed.delete_word_right(),
             Key::Delete => ed.delete_forward(),
             Key::Tab if ctrl => self.next_tab(!shift),
-            Key::Tab if !shift => {
-                // Indenting whole lines is not there yet. Until it is, Tab must
-                // not replace several selected lines with a single tab.
-                if ed.selected_text().is_some_and(|text| text.contains('\n')) {
-                    self.note(
-                        "Tab over several selected lines does nothing yet (indenting is planned)",
-                    );
-                } else {
-                    ed.type_text("\t");
-                }
-            }
+            Key::Tab if shift => ed.outdent(),
+            Key::Tab => ed.indent(),
             Key::Insert if ctrl => self.copy(),
             Key::Insert if shift => self.paste(),
             Key::Escape => ed.collapse(),
@@ -1050,6 +1017,11 @@ impl App {
             Key::Char('0') if ctrl => self.set_scale(1),
             Key::Char('s') if ctrl && shift => self.ask_save_as(),
             Key::Char('z') if ctrl && shift => self.redo(),
+            Key::Char('/') if ctrl => {
+                if !ed.toggle_comment() {
+                    self.note("Plain text has no comments to make of these lines");
+                }
+            }
             Key::Char(c) if ctrl && !shift => match c {
                 'a' => ed.select_all(),
                 'c' => self.copy(),
@@ -1060,6 +1032,7 @@ impl App {
                 'y' => self.redo(),
                 'n' => self.new_tab(),
                 'b' => self.toggle_tree(),
+                't' => self.switch_theme(),
                 'w' => self.close_tab(self.active, armed.close),
                 'q' => self.ask_to_quit(armed.quit),
                 _ => {}
@@ -1080,6 +1053,69 @@ impl App {
         if !self.editor_mut().redo() {
             self.note("Nothing to redo");
         }
+    }
+
+    // ---- themes -----------------------------------------------------------
+
+    /// Says which theme file to read, if any, which of its two themes to
+    /// use, and where to keep that choice when it changes. Reads the
+    /// file. Returns where the themes now come from, which tells whether
+    /// the file could be used.
+    pub fn set_themes(
+        &mut self,
+        themes_file: Option<PathBuf>,
+        which: Which,
+        settings_file: Option<PathBuf>,
+    ) -> &Source {
+        self.themes_file = themes_file;
+        self.settings_file = settings_file;
+        self.which_theme = which;
+        self.read_themes();
+        &self.theme_source
+    }
+
+    /// Reads the theme file and takes the colours of the theme in use
+    /// from it, or from the built-in themes if it cannot be used.
+    fn read_themes(&mut self) {
+        let (themes, source) = theme::load(self.themes_file.as_deref());
+        self.theme = themes.get(self.which_theme);
+        self.theme_source = source;
+        self.dirty = true;
+    }
+
+    /// Ctrl+T: the other theme. The theme file is read again for it, so
+    /// that this is also how a change made to the file comes into the
+    /// window, and the choice is kept for the next start at once.
+    fn switch_theme(&mut self) {
+        self.which_theme = self.which_theme.other();
+        self.read_themes();
+        let kept = match &self.settings_file {
+            Some(file) => Settings {
+                theme: self.which_theme,
+            }
+            .save(file),
+            None => Ok(()),
+        };
+        let words = self.theme_line();
+        if let Err(why) = kept {
+            self.warn(format!("{words}. It will not be remembered: {why}"));
+        } else if matches!(self.theme_source, Source::Broken(..)) {
+            self.warn(words);
+        } else {
+            self.note(words);
+        }
+    }
+
+    /// Which theme is in use and where it comes from, in words for the
+    /// status line: "Dark theme, built in".
+    pub fn theme_line(&self) -> String {
+        let mut words = format!(
+            "{} theme, {}",
+            self.which_theme.name(),
+            self.theme_source.words()
+        );
+        words[..1].make_ascii_uppercase();
+        words
     }
 
     // ---- tabs -------------------------------------------------------------
@@ -1621,6 +1657,9 @@ impl App {
             doc.encoding.label(),
             doc.line_end_label()
         ));
+        if let Some(lang) = Lang::of(doc.path.as_deref(), &doc.text) {
+            right.push_str(&format!("   {}", lang.name()));
+        }
         (name, right)
     }
 
@@ -1670,6 +1709,54 @@ impl App {
         lines.collect()
     }
 
+    /// The bracket next to the cursor and its partner, to be shown. Not
+    /// looked for while the cursor's line is out of view: the search
+    /// reads the text up to that line, which a view elsewhere in a big
+    /// file has no other reason to do.
+    fn bracket_pair(&mut self) -> Option<Pair> {
+        let ed = &mut self.tabs[self.active];
+        let line = ed.doc.text.byte_to_line(ed.cursor().head);
+        (ed.top..=ed.top + ed.rows)
+            .contains(&line)
+            .then(|| ed.bracket_pair())
+            .flatten()
+    }
+
+    /// What is shown of the brackets at the cursor, in words, for scripts.
+    pub fn bracket_line(&mut self) -> String {
+        let Some(pair) = self.bracket_pair() else {
+            return "no bracket is picked out".to_string();
+        };
+        let ed = self.editor();
+        let place = |at: usize| {
+            let (line, col) = ed.line_col(at);
+            let ch = ed.doc.text.char_at(at).unwrap_or(' ');
+            format!("{ch} at {}:{}", line + 1, col + 1)
+        };
+        match pair.partner {
+            Some(partner) => format!("{} pairs with {}", place(pair.at), place(partner)),
+            None => format!("{} has no partner", place(pair.at)),
+        }
+    }
+
+    /// The syntax colours of the lines in view, for scripts: each line of
+    /// text followed by a line with one letter under every character that
+    /// has a colour (see `syntax::Kind::letter`).
+    pub fn colour_lines(&mut self) -> Vec<String> {
+        let ed = &mut self.tabs[self.active];
+        let mut painted = Painted::default();
+        ed.colours
+            .paint(&ed.doc, ed.top, ed.rows, &[], &mut painted);
+        let mut out = Vec::new();
+        ed.doc.text.each_line(ed.top, |line| {
+            let row = out.len() / 2;
+            out.push(line.to_string());
+            out.push(syntax::letters(line, painted.row(row)));
+            row + 1 < ed.rows
+        });
+        out
+    }
+
     /// Draws the whole window into `canvas`.
     pub fn render(&mut self) {
         self.sync_view();
@@ -1679,6 +1766,7 @@ impl App {
         let caret_on = self.caret_on();
         self.caret_drawn = caret_on;
         self.dirty = false;
+        let pair = self.bracket_pair();
         if (self.canvas.w, self.canvas.h) != (self.width.max(1), self.height.max(1)) {
             self.canvas.resize(self.width, self.height);
         }
@@ -1703,6 +1791,7 @@ impl App {
             prompt,
             mouse,
             tree,
+            painted,
             ..
         } = self;
 
@@ -1893,6 +1982,23 @@ impl App {
             .map(|s| s.range())
             .collect();
         let is_selected = |at: usize| selected.iter().any(|r| r.contains(&at));
+
+        // The colours of the lines in view. Of a very long line only the
+        // part in view: a character is at most four bytes and at least
+        // one column.
+        let wide: Vec<(usize, Range<usize>)> = (top..line_count.min(top + shown_rows))
+            .filter_map(|line| {
+                let range = text.line_range(line);
+                (range.len() > WIDE_LINE).then(|| {
+                    let from = editor.offset_of_cell(line, left) - range.start;
+                    (line, from..from + (end_col - left + 1) * 4)
+                })
+            })
+            .collect();
+        editor
+            .colours
+            .paint(&editor.doc, top, shown_rows, &wide, painted);
+
         let mut widest = editor.widest;
         for row in 0..shown_rows {
             let line = top + row;
@@ -1908,6 +2014,10 @@ impl App {
             let mut col = 0;
             let mut at = range.start;
             let mut cut_short = false;
+            // The spans of the line come in order; `span` is the first
+            // that does not end before the character being drawn.
+            let spans = painted.row(row);
+            let mut span = 0;
             'line: for chunk in text.chunks(range.clone()) {
                 for ch in chunk.chars() {
                     let width = editor.cells(ch, col);
@@ -1918,8 +2028,42 @@ impl App {
                                 theme.selection,
                             );
                         }
+                        if let Some(pair) = pair
+                            && (at == pair.at || Some(at) == pair.partner)
+                        {
+                            let (inside, edge) = if pair.partner.is_some() {
+                                (theme.bracket, theme.bracket_edge)
+                            } else {
+                                (theme.bracket_alone, theme.bracket_alone_edge)
+                            };
+                            let cell = Rect::new(x_of(col), y, cw, lh);
+                            canvas.fill(cell, edge);
+                            canvas.fill(
+                                Rect::new(
+                                    cell.x + scale,
+                                    y + scale,
+                                    cw - 2 * scale,
+                                    lh - 2 * scale,
+                                ),
+                                inside,
+                            );
+                        }
+                        let off = at - range.start;
+                        while span < spans.len() && spans[span].end <= off {
+                            span += 1;
+                        }
+                        let kind = match spans.get(span) {
+                            Some(found) if found.start <= off => found.kind,
+                            _ => syntax::Kind::Plain,
+                        };
+                        let color = theme.syntax(kind);
                         if ch != ' ' && ch != '\t' {
-                            canvas.glyph(font.glyph(ch), x_of(col), y, scale, theme.fg);
+                            canvas.glyph(font.glyph(ch), x_of(col), y, scale, color);
+                        }
+                        if kind == syntax::Kind::Error {
+                            let line =
+                                Rect::new(x_of(col), y + 14 * scale, width as i32 * cw, scale);
+                            canvas.fill(line, color);
                         }
                     }
                     col += width;
@@ -2181,12 +2325,12 @@ mod tests {
     #[test]
     fn keys_and_text_edit_the_document() {
         let mut app = app("");
+        // The line after the `{` is indented by Enter, and the `}` goes
+        // back out by itself.
         typed(&mut app, "fn main() {");
         key(&mut app, Key::Enter, NONE);
-        key(&mut app, Key::Tab, NONE);
         typed(&mut app, "body");
         key(&mut app, Key::Enter, NONE);
-        key(&mut app, Key::Backspace, NONE);
         typed(&mut app, "}");
         assert_eq!(text(&app), "fn main() {\n\tbody\n}");
         key(&mut app, Key::Up, NONE);
@@ -2208,16 +2352,26 @@ mod tests {
     }
 
     #[test]
-    fn tab_replaces_a_selection_within_a_line_but_not_several_lines() {
+    fn tab_replaces_a_selection_within_a_line_and_indents_several_lines() {
         let mut app = app("one two\nthree\n");
         app.editor_mut().select(4, 7);
         key(&mut app, Key::Tab, NONE);
         assert_eq!(text(&app), "one \t\nthree\n");
         app.editor_mut().select(0, 8);
         key(&mut app, Key::Tab, NONE);
+        assert_eq!(text(&app), "\tone \t\n\tthree\n");
+        assert_eq!(selection(&app), "\tone \t\n\tth");
+        assert!(app.message.is_empty());
+        key(&mut app, Key::Tab, SHIFT);
         assert_eq!(text(&app), "one \t\nthree\n");
-        assert!(app.message.starts_with("Tab over several selected lines"));
         assert_eq!(selection(&app), "one \t\nth");
+        // Ctrl+Z, once for each key.
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "\tone \t\n\tthree\n");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "one \t\nthree\n");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "one two\nthree\n");
     }
 
     #[test]
@@ -4718,5 +4872,527 @@ mod tests {
         key(&mut app, Key::Escape, NONE);
         press_key(&mut app, UNDO);
         assert!(!text(&app).ends_with("the end"));
+    }
+
+    // ---- syntax colours -------------------------------------------------------
+
+    /// How many pixels of each of the given colours the character cell at
+    /// `line` and `col` of the view has.
+    fn cell_colors<const N: usize>(app: &App, line: i32, col: i32, colors: [u32; N]) -> [usize; N] {
+        let lay = app.layout();
+        let cell = Rect::new(lay.text_x + col * 8, lay.text.y + line * 16, 8, 16);
+        colors.map(|color| count_color(app, cell, color))
+    }
+
+    /// Whether the character at `line` and `col` of the view is drawn in
+    /// `color` and in no part in the plain text colour.
+    fn drawn_in(app: &App, line: i32, col: i32, color: u32) -> bool {
+        let [wanted, plain] = cell_colors(app, line, col, [color, Theme::light().fg]);
+        wanted > 0 && (plain == 0 || color == Theme::light().fg)
+    }
+
+    #[test]
+    fn text_is_drawn_in_the_colours_of_its_language() {
+        let text = "fn f() { 12 } // why\nlet s = \"a\\n\";\n";
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", text);
+        app.add_tab(named("a.txt", text));
+        app.render();
+        let theme = Theme::light();
+        // fn f() { 12 } // why
+        assert!(drawn_in(&app, 0, 1, theme.keyword));
+        assert!(drawn_in(&app, 0, 3, theme.function));
+        assert!(drawn_in(&app, 0, 4, theme.fg));
+        assert!(drawn_in(&app, 0, 9, theme.number));
+        assert!(drawn_in(&app, 0, 14, theme.comment));
+        assert!(drawn_in(&app, 0, 19, theme.comment));
+        // let s = "a\n";
+        assert!(drawn_in(&app, 1, 0, theme.keyword));
+        assert!(drawn_in(&app, 1, 4, theme.fg));
+        assert!(drawn_in(&app, 1, 9, theme.string));
+        assert!(drawn_in(&app, 1, 11, theme.escape));
+        assert!(drawn_in(&app, 1, 12, theme.string));
+        assert!(drawn_in(&app, 1, 13, theme.fg));
+        assert!(app.status_line().ends_with("3 lines   UTF-8   LF   Rust"));
+
+        // The same text in a file that is no language: all one colour.
+        app.switch_to(1);
+        app.render();
+        for col in [1, 3, 9, 14] {
+            assert!(drawn_in(&app, 0, col, theme.fg), "column {col}");
+        }
+        assert!(app.status_line().ends_with("3 lines   UTF-8   LF"));
+        assert!(!app.has_work());
+
+        // Selected text keeps its colours.
+        app.switch_to(0);
+        key(&mut app, Key::Char('a'), CTRL);
+        app.render();
+        assert!(drawn_in(&app, 0, 1, theme.keyword));
+        assert!(cell_colors(&app, 0, 1, [theme.selection])[0] > 50);
+    }
+
+    #[test]
+    fn what_a_language_does_not_allow_is_underlined() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.json", "\n[yes, 1]\n\"a b\n");
+        app.render();
+        let theme = Theme::light();
+        let underline = |app: &App, line: i32, col: i32| {
+            let lay = app.layout();
+            let row = Rect::new(lay.text_x + col * 8, lay.text.y + line * 16 + 14, 8, 1);
+            count_color(app, row, theme.error)
+        };
+        assert!(drawn_in(&app, 1, 1, theme.error));
+        assert_eq!(underline(&app, 1, 1), 8);
+        assert_eq!(underline(&app, 1, 3), 8);
+        for col in [0, 4, 5, 6] {
+            assert_eq!(underline(&app, 1, col), 0, "column {col}");
+        }
+        assert!(drawn_in(&app, 1, 6, theme.number));
+        // A string that is not closed: the blank in it is underlined too.
+        for col in 0..4 {
+            assert_eq!(underline(&app, 2, col), 8, "column {col}");
+        }
+        assert_eq!(underline(&app, 2, 4), 0);
+    }
+
+    /// A C file: a line of code, a block comment of `lines` lines, code.
+    fn long_comment(lines: usize) -> String {
+        let mut text = String::from("int before;\n/* opens\n");
+        for n in 0..lines {
+            text.push_str(&format!("line {n}: \"x\" int // y\n"));
+        }
+        text.push_str("closes */ int after;\nint last;\n");
+        text
+    }
+
+    #[test]
+    fn a_window_that_opens_in_the_middle_of_a_block_comment_draws_it_as_comment() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("long.c", &long_comment(3000));
+        // As a session does: the place is put back before anything is drawn.
+        let place = Place {
+            anchor: (1500, 0),
+            head: (1500, 0),
+            top: 1490,
+            left: 0,
+        };
+        assert_eq!(app.restore_place(0, &place), Fit::Exact);
+        app.render();
+        let theme = Theme::light();
+        let rows = app.editor().rows as i32;
+        for line in 0..rows {
+            for col in [0, 5, 11, 15, 19] {
+                assert!(drawn_in(&app, line, col, theme.comment), "{line}:{col}");
+            }
+        }
+        // The end of the comment, further down.
+        key(&mut app, Key::End, CTRL);
+        app.render();
+        let last = app.editor().rows as i32 - 1;
+        assert!(drawn_in(&app, last - 3, 0, theme.comment));
+        assert!(drawn_in(&app, last - 2, 0, theme.comment));
+        assert!(drawn_in(&app, last - 2, 10, theme.type_name));
+        assert!(drawn_in(&app, last - 1, 0, theme.type_name));
+        assert!(drawn_in(&app, last - 1, 4, theme.fg));
+    }
+
+    #[test]
+    fn opening_and_closing_a_comment_recolours_what_follows() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.c", "int a;\nint b;\nint c;\n");
+        app.render();
+        let theme = Theme::light();
+        let colours = |app: &mut App| {
+            app.render();
+            [0, 1, 2].map(|line| {
+                let col = if line == 0 { 3 } else { 0 };
+                let [comment, type_name] =
+                    cell_colors(app, line, col, [theme.comment, theme.type_name]);
+                (comment > 0, type_name > 0)
+            })
+        };
+        // "int a;" becomes "/* int a;".
+        keys(&mut app, "/* ");
+        assert_eq!(colours(&mut app), [(true, false); 3]);
+        // Closed on the second line: the third is code again.
+        key(&mut app, Key::Down, NONE);
+        key(&mut app, Key::End, NONE);
+        keys(&mut app, " */");
+        assert_eq!(
+            colours(&mut app),
+            [(true, false), (true, false), (false, true)]
+        );
+        // Undo takes the closing away, and again the opening.
+        press_key(&mut app, UNDO);
+        assert_eq!(colours(&mut app), [(true, false); 3]);
+        press_key(&mut app, UNDO);
+        app.render();
+        assert!(drawn_in(&app, 0, 0, theme.type_name));
+        assert!(drawn_in(&app, 2, 0, theme.type_name));
+        press_key(&mut app, REDO);
+        assert_eq!(colours(&mut app), [(true, false); 3]);
+    }
+
+    #[test]
+    fn a_file_saved_under_another_name_takes_the_colours_of_that_name() {
+        let dir = TestDir::new("app-colour-save-as");
+        let mut app = app("x = 'a'  # why\n");
+        app.render();
+        let theme = Theme::light();
+        assert!(drawn_in(&app, 0, 5, theme.fg));
+        assert!(!app.status_line().contains("Python"));
+        ask_save_as(&mut app, dir.file("tool.py").to_str().unwrap());
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(app.tab_line(), "[tool.py]");
+        app.render();
+        assert!(drawn_in(&app, 0, 5, theme.string));
+        assert!(drawn_in(&app, 0, 9, theme.comment));
+        assert!(drawn_in(&app, 0, 11, theme.comment));
+        assert!(app.status_line().ends_with("Python"));
+        // And loses them with a name that tells nothing.
+        ask_save_as(&mut app, dir.file("tool.txt").to_str().unwrap());
+        key(&mut app, Key::Enter, NONE);
+        app.render();
+        assert!(drawn_in(&app, 0, 5, theme.fg));
+    }
+
+    #[test]
+    fn the_rest_of_a_big_file_is_coloured_tick_by_tick_without_redrawing() {
+        let text = crate::colour::tests::rust_text(8000);
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("big.rs", &text);
+        app.add_tab(named("b.txt", "plain"));
+        app.render();
+        // The first picture read the lines in view and no more.
+        assert!(app.colour_read() < 4000, "{}", app.colour_read());
+        assert!(app.has_work());
+        let mut ticks = 0;
+        while app.has_work() {
+            app.handle(Event::Tick);
+            ticks += 1;
+            assert!(!app.needs_redraw(), "work in the background draws nothing");
+            assert!(app.colour_read() < (ticks + 1) * (SLICE_BYTES as u64 + 8000));
+        }
+        assert_eq!(ticks as usize, text.len() / SLICE_BYTES + 1);
+        // Now a jump to the end reads only what it shows.
+        let was = app.colour_read();
+        key(&mut app, Key::End, CTRL);
+        app.render();
+        assert!(app.colour_read() - was < 4000);
+        assert!(!app.has_work());
+        // Typing there leaves a little to do, which the next tick does.
+        typed(&mut app, "x");
+        app.render();
+        assert!(app.has_work());
+        app.handle(Event::Tick);
+        assert!(!app.has_work());
+        assert!(app.colour_read() - was < 12_000);
+        // A tab that is not in front keeps its work for later.
+        app.switch_to(1);
+        assert!(!app.has_work());
+    }
+
+    #[test]
+    fn a_very_long_line_is_coloured_where_it_is_in_view() {
+        let line = "[1, \"two\", true], ".repeat(20_000);
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("long.json", &format!("[{line}0]\n"));
+        app.render();
+        let theme = Theme::light();
+        assert!(drawn_in(&app, 0, 2, theme.number));
+        assert!(drawn_in(&app, 0, 6, theme.string));
+        assert!(drawn_in(&app, 0, 12, theme.number));
+        assert!(
+            app.painted.row(0).len() < 200,
+            "{}",
+            app.painted.row(0).len()
+        );
+        // Far to the right: column 180,001 is the 1 of the 10,001st group.
+        key(&mut app, Key::End, NONE);
+        app.editor_mut().scroll_to(0, 180_000);
+        app.render();
+        assert_eq!(app.editor().left, 180_000);
+        assert!(drawn_in(&app, 0, 2, theme.number));
+        assert!(drawn_in(&app, 0, 6, theme.string));
+        assert!(app.painted.row(0).len() < 200);
+    }
+
+    // ---- typing help ------------------------------------------------------------
+
+    #[test]
+    fn the_bracket_at_the_cursor_and_its_partner_are_picked_out() {
+        let text = "fn f() {\n    g(1);\n}\nfn h() { ]\n";
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", text);
+        let theme = Theme::light();
+        let marked = |app: &App, line: i32, col: i32| {
+            cell_colors(app, line, col, [theme.bracket, theme.bracket_alone])
+        };
+        // The cursor at the start is next to no bracket.
+        app.render();
+        assert_eq!(app.bracket_line(), "no bracket is picked out");
+        assert_eq!(count_color(&app, app.layout().text, theme.bracket), 0);
+        // After the `{`: that and the `}` two lines down, and no other.
+        key(&mut app, Key::End, NONE);
+        app.render();
+        assert_eq!(app.bracket_line(), "{ at 1:8 pairs with } at 3:1");
+        assert!(marked(&app, 0, 7)[0] > 50 && marked(&app, 2, 0)[0] > 50);
+        assert_eq!(marked(&app, 0, 5), [0, 0], "the ) before it");
+        assert_eq!(marked(&app, 1, 5), [0, 0], "the ( on the next line");
+        // The bracket itself is still drawn, in its own colour.
+        assert!(cell_colors(&app, 0, 7, [theme.fg])[0] > 0);
+        // One with no partner is picked out differently.
+        key(&mut app, Key::End, CTRL);
+        key(&mut app, Key::Left, NONE);
+        app.render();
+        assert_eq!(app.bracket_line(), "] at 4:10 has no partner");
+        assert!(marked(&app, 3, 9)[1] > 50);
+        assert_eq!(marked(&app, 3, 9)[0], 0);
+        // With something selected nothing is.
+        key(&mut app, Key::Left, SHIFT);
+        app.render();
+        assert_eq!(app.bracket_line(), "no bracket is picked out");
+        assert_eq!(marked(&app, 3, 9), [0, 0]);
+    }
+
+    #[test]
+    fn typed_keys_get_help_and_each_is_undone_by_one_ctrl_z() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.py", "");
+        for ch in "def f(x):".chars() {
+            typed(&mut app, &ch.to_string());
+        }
+        key(&mut app, Key::Enter, NONE);
+        for ch in "return [x]".chars() {
+            typed(&mut app, &ch.to_string());
+        }
+        assert_eq!(text(&app), "def f(x):\n    return [x]");
+        // Ctrl+/ with the cursor on the line, and again.
+        key(&mut app, Key::Char('/'), CTRL);
+        assert_eq!(text(&app), "def f(x):\n    # return [x]");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "def f(x):\n    return [x]");
+        key(&mut app, Key::Char('y'), CTRL);
+        key(&mut app, Key::Char('/'), CTRL);
+        assert_eq!(text(&app), "def f(x):\n    return [x]");
+        // The typed line, then the line break with its indentation.
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "def f(x):\n    ");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "def f(x):");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "");
+
+        // Tab and Backspace go by the level, Shift+Tab takes one off the
+        // line, and a quote typed over a selection goes around it.
+        typed(&mut app, "if x:");
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Tab, NONE);
+        assert_eq!(text(&app), "if x:\n        ");
+        key(&mut app, Key::Backspace, NONE);
+        assert_eq!(text(&app), "if x:\n    ");
+        typed(&mut app, "y");
+        key(&mut app, Key::Tab, SHIFT);
+        assert_eq!(text(&app), "if x:\ny");
+        key(&mut app, Key::Left, SHIFT);
+        typed(&mut app, "\"");
+        assert_eq!(text(&app), "if x:\n\"y\"");
+        assert_eq!(selection(&app), "y");
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "if x:\n    y");
+        key(&mut app, Key::Char('a'), CTRL);
+        key(&mut app, Key::Delete, NONE);
+
+        // Pasted text is put in as it is.
+        app.clipboard.set("f(");
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), "f(");
+
+        // Plain text has no comments, and says so.
+        app.add_tab(named("notes.txt", "some text"));
+        app.switch_to(1);
+        key(&mut app, Key::Char('/'), CTRL);
+        assert_eq!(text(&app), "some text");
+        assert!(
+            app.status_line().contains("no comments"),
+            "{}",
+            app.status_line()
+        );
+    }
+
+    // ---- themes -----------------------------------------------------------------
+
+    /// The colour of a pixel of the text area that has no text on it,
+    /// and of one of the status line.
+    fn grounds(app: &App) -> (u32, u32) {
+        let lay = app.layout();
+        let text = app
+            .canvas
+            .pixel(lay.text.right() - 30, lay.text.bottom() - 30);
+        let status = app.canvas.pixel(lay.status.x + 2, lay.status.bottom() - 2);
+        (text, status)
+    }
+
+    #[test]
+    fn ctrl_t_switches_between_the_light_and_the_dark_theme() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", "fn f() { 12 } // why\n");
+        let (light, dark) = (Theme::light(), Theme::dark());
+        app.render();
+        assert_eq!(grounds(&app), (light.bg, light.status_bg));
+        assert!(drawn_in(&app, 0, 1, light.keyword));
+        assert_eq!(app.theme_line(), "Light theme, built in");
+
+        key(&mut app, Key::Char('t'), CTRL);
+        assert!(app.needs_redraw());
+        app.render();
+        assert_eq!(grounds(&app), (dark.bg, dark.status_bg));
+        let [keyword, old] = cell_colors(&app, 0, 1, [dark.keyword, light.keyword]);
+        assert!(keyword > 0 && old == 0);
+        assert!(cell_colors(&app, 0, 14, [dark.comment])[0] > 0);
+        assert!(
+            app.status_line()
+                .starts_with("a.rs   Dark theme, built in  |")
+        );
+        assert!(!app.alarmed());
+        // No part of the window is left in a colour of the light theme.
+        // (Its white is the dark theme's cursor.)
+        let whole = Rect::new(0, 0, 640, 424);
+        let of_light = [
+            light.gutter_bg,
+            light.tab_bar,
+            light.current_line,
+            light.status_edge,
+            light.bar_track,
+            light.fg,
+        ];
+        for colour in of_light {
+            assert_eq!(count_color(&app, whole, colour), 0, "#{colour:06X}");
+        }
+        assert_eq!(count_color(&app, whole, light.bg), 2 * 16, "the cursor");
+
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app), (light.bg, light.status_bg));
+        assert_eq!(app.theme_line(), "Light theme, built in");
+        // The text and what can be undone are as they were.
+        assert_eq!(text(&app), "fn f() { 12 } // why\n");
+        assert!(!app.editor().doc.modified);
+    }
+
+    #[test]
+    fn the_theme_file_is_read_at_the_start_and_again_at_every_switch() {
+        let dir = TestDir::new("app-themes");
+        let (themes, settings) = (dir.file("themes"), dir.file("state/settings"));
+        std::fs::write(&themes, "[dark]\nbackground = #102030\n").unwrap();
+        let mut app = app("some text\n");
+        let source = app.set_themes(Some(themes.clone()), Which::Light, Some(settings.clone()));
+        assert_eq!(*source, Source::File(themes.clone()));
+        app.render();
+        assert_eq!(grounds(&app).0, Theme::light().bg);
+        assert!(!settings.exists(), "nothing was chosen yet");
+
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app), (0x102030, Theme::dark().status_bg));
+        assert_eq!(
+            app.theme_line(),
+            format!("Dark theme, from {}", themes.display())
+        );
+        // The choice is kept at once, not when the window closes.
+        assert_eq!(
+            Settings::load(&settings),
+            Ok(Settings { theme: Which::Dark })
+        );
+
+        // The file is changed while the window is open: the next switch,
+        // and the one back, read it again.
+        std::fs::write(
+            &themes,
+            "[dark]\nbackground = #203040\n[light]\nbackground = #FFFFF0\n",
+        )
+        .unwrap();
+        app.render();
+        assert_eq!(grounds(&app).0, 0x102030, "not before a switch");
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app).0, 0xFFFFF0);
+        assert_eq!(Settings::load(&settings), Ok(Settings::default()));
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app).0, 0x203040);
+    }
+
+    #[test]
+    fn a_theme_file_with_a_wrong_line_gives_way_to_the_built_in_themes() {
+        let dir = TestDir::new("app-bad-theme");
+        let themes = dir.file("themes");
+        std::fs::write(&themes, "[dark]\nbackground = #102030\ncomment = gren\n").unwrap();
+        let mut app = app("some text\n");
+        let source = app.set_themes(Some(themes.clone()), Which::Dark, None);
+        let trouble = source.trouble().expect("the file is wrong");
+        assert_eq!(
+            trouble,
+            "Theme file line 3: \"gren\" is not a colour (write it as #RRGGBB)"
+        );
+        app.render();
+        assert_eq!(
+            grounds(&app).0,
+            Theme::dark().bg,
+            "not the file's background"
+        );
+
+        // Every switch says so again, as a warning.
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app).0, Theme::light().bg);
+        assert!(app.alarmed());
+        assert_eq!(
+            app.status_line().split("  |  ").next().unwrap(),
+            "untitled   Light theme, built in. Theme file line 3: \"gren\" is not a colour \
+             (write it as #RRGGBB)"
+        );
+        // Once the line is put right, the next switch takes the file.
+        std::fs::write(&themes, "[dark]\nbackground = #102030\ncomment = #88AA88\n").unwrap();
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app).0, 0x102030);
+        assert!(!app.alarmed());
+
+        // A file that has gone is no trouble: the built-in themes, and
+        // the note says where a file would be.
+        std::fs::remove_file(&themes).unwrap();
+        key(&mut app, Key::Char('t'), CTRL);
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app).0, Theme::dark().bg);
+        assert!(!app.alarmed());
+        assert_eq!(
+            app.theme_line(),
+            format!("Dark theme, built in (there is no {})", themes.display())
+        );
+    }
+
+    #[test]
+    fn a_choice_of_theme_that_cannot_be_kept_is_reported() {
+        let dir = TestDir::new("app-theme-kept");
+        // A file where the folder of the settings would have to be.
+        std::fs::write(dir.file("state"), "in the way").unwrap();
+        let mut app = app("some text\n");
+        app.set_themes(None, Which::Light, Some(dir.file("state/settings")));
+        key(&mut app, Key::Char('t'), CTRL);
+        app.render();
+        assert_eq!(grounds(&app).0, Theme::dark().bg, "switched all the same");
+        assert!(app.alarmed());
+        let status = app.status_line();
+        assert!(
+            status.contains("Dark theme, built in. It will not be remembered: "),
+            "{status}"
+        );
     }
 }

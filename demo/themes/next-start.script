@@ -1,0 +1,5 @@
+# A later start, with another file named: the theme is the one that was
+# in use when minicode was last switched.
+theme 05 the next start
+status 05
+screenshot screenshots/themes/05-next-start-dark.png

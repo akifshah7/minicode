@@ -1,0 +1,69 @@
+# Indenting in a Python file that uses four spaces: Tab and Backspace by
+# the level, Tab and Shift+Tab on selected lines, and a quote or a bracket
+# typed around what is selected. After each of them, one Ctrl+Z.
+
+# Tab and Backspace at the cursor, on the empty line 11.
+click 11:1
+key tab
+text 01 Tab on an empty line: four spaces, one level of this file
+screenshot screenshots/indent/01-python-tab-one-level.png
+key ctrl+z
+text 02 one Ctrl+Z takes all four
+key ctrl+y
+type if shape == "circle":
+key enter
+type return math.pi * size * size
+key enter
+text 03 Ctrl+Y, then two lines typed and Enter: the new line is two levels in
+key backspace
+text 04 Backspace: one level back, not one space
+screenshot screenshots/indent/02-python-backspace-one-level.png
+key ctrl+z
+text 05 one Ctrl+Z puts the level back
+key ctrl+y
+type # anything else
+
+# Tab and Shift+Tab on selected lines.
+click 18:31
+key enter
+type if shape in KNOWN:
+click 20:1
+key shift+down 2
+text 06 a new `if`, and the two lines that belong under it selected
+key tab
+text 07 Tab: both one level in, still selected
+screenshot screenshots/indent/03-python-lines-indented.png
+key ctrl+z
+text 08 one Ctrl+Z takes both back out
+key ctrl+y
+key tab
+text 09 Ctrl+Y, then Tab again: two levels in
+key shift+tab
+text 10 Shift+Tab: one level back out
+screenshot screenshots/indent/04-python-lines-outdented.png
+click 21:30
+key shift+tab
+text 11 Shift+Tab with only a cursor on a line: that line
+key ctrl+z
+text 12 one Ctrl+Z
+
+# A quote and a bracket around what is selected.
+doubleclick 5:10
+type "
+text 13 a word selected and " typed: quotes around it, the word still selected
+screenshot screenshots/indent/05-python-quotes-around-a-word.png
+key ctrl+z
+text 14 one Ctrl+Z takes both quotes
+key ctrl+y
+doubleclick 5:20
+type "
+click 5:9
+key shift+end
+type [
+text 15 Ctrl+Y, the other word too, then the rest of the line selected and [ typed
+screenshot screenshots/indent/06-python-brackets-around-a-selection.png
+key ctrl+z
+text 16 one Ctrl+Z takes both brackets
+key ctrl+y
+key ctrl+s
+status 17 Ctrl+Y, and saved

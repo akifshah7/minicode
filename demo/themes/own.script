@@ -1,0 +1,10 @@
+# A theme file of the user's, which names a few colours of each theme.
+theme 06 with a theme file
+click 31:1
+key end
+screenshot screenshots/themes/06-own-light.png
+key ctrl+t
+status 07 Ctrl+T
+screenshot screenshots/themes/07-own-dark.png
+key ctrl+tab
+screenshot screenshots/themes/08-own-dark-python.png

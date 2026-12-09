@@ -1,5 +1,7 @@
 mod app;
+mod brackets;
 mod canvas;
+mod colour;
 mod document;
 mod editor;
 mod event;
@@ -9,6 +11,9 @@ mod rope;
 mod script;
 mod sdl;
 mod session;
+mod settings;
+mod syntax;
+mod theme;
 mod tree;
 
 use app::{App, Clipboard};
@@ -18,9 +23,11 @@ use event::Event;
 use script::{Request, Step};
 use sdl::{SystemClipboard, Window};
 use session::Session;
+use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use theme::Source;
 use tree::Tree;
 
 const USAGE: &str = "\
@@ -42,7 +49,19 @@ usage: minicode [FILE...] [options]
                    and a run with --script keeps none
   --no-session     do not bring the last session back, and do not
                    remember this one
-  --timing         print how long loading and drawing took
+  --themes FILE    read the colours of the light and the dark theme from
+                   FILE. Otherwise from minicode/themes under
+                   $XDG_CONFIG_HOME or ~/.config, if it is there, and a
+                   run with --script reads none. Ctrl+T switches theme
+  --print-themes   print the built-in themes as a theme file to start
+                   from, and exit
+  --settings FILE  remember which theme is in use in FILE. Otherwise in
+                   minicode/settings under $XDG_STATE_HOME or
+                   ~/.local/state, and a run with --script remembers
+                   nothing
+  --timing         print how long loading and drawing took, and how much
+                   text the frames read, for syntax colouring and to
+                   find the partner of the bracket at the cursor
   --help           show this text
 ";
 
@@ -55,6 +74,9 @@ struct Options {
     tree: bool,
     session: Option<PathBuf>,
     no_session: bool,
+    themes: Option<PathBuf>,
+    print_themes: bool,
+    settings: Option<PathBuf>,
     timing: bool,
 }
 
@@ -67,6 +89,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         tree: true,
         session: None,
         no_session: false,
+        themes: None,
+        print_themes: false,
+        settings: None,
         timing: false,
     };
     let mut args = args.iter();
@@ -94,6 +119,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--no-tree" => options.tree = false,
             "--session" => options.session = Some(PathBuf::from(value("a file name")?)),
             "--no-session" => options.no_session = true,
+            "--themes" => options.themes = Some(PathBuf::from(value("a file name")?)),
+            "--print-themes" => options.print_themes = true,
+            "--settings" => options.settings = Some(PathBuf::from(value("a file name")?)),
             "--timing" => options.timing = true,
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             file => options.files.push(PathBuf::from(file)),
@@ -102,23 +130,37 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// Frame times, for `--timing`.
+/// Frame times, for `--timing`. The first frame is counted apart: it may
+/// have to read a text from its start to colour a view far down in it,
+/// and would hide what the frames after it cost.
 #[derive(Default)]
 struct Timing {
+    /// All frames drawn, the first among them.
     frames: u32,
+    /// Of the frames after the first.
     total: Duration,
     slowest: Duration,
+    first: Duration,
+    /// Bytes of text read by the first frame, for its colours and for
+    /// the bracket at the cursor, and the most read by any frame after it.
+    first_read: u64,
+    most_read: u64,
 }
 
 /// Draws the window if anything changed and shows it.
 fn frame(app: &mut App, window: &mut Window, timing: &mut Timing) {
     if app.needs_redraw() {
-        let start = Instant::now();
+        let (start, read_before) = (Instant::now(), app.colour_read());
         app.render();
-        let took = start.elapsed();
+        let (took, read) = (start.elapsed(), app.colour_read() - read_before);
         timing.frames += 1;
-        timing.total += took;
-        timing.slowest = timing.slowest.max(took);
+        if timing.frames == 1 {
+            (timing.first, timing.first_read) = (took, read);
+        } else {
+            timing.total += took;
+            timing.slowest = timing.slowest.max(took);
+            timing.most_read = timing.most_read.max(read);
+        }
         window.present(&app.canvas);
     }
     window.set_title(&app.title());
@@ -130,7 +172,14 @@ fn run_interactive(app: &mut App, window: &mut Window, timing: &mut Timing) {
     while !app.quit {
         app.set_time(start.elapsed().as_millis() as u64);
         frame(app, window, timing);
-        let events = window.wait_events(app.wait_ms());
+        // With work left to do there is no sleeping: a look for input,
+        // then the next slice of it.
+        let wait = if app.has_work() {
+            Some(0)
+        } else {
+            app.wait_ms()
+        };
+        let events = window.wait_events(wait);
         app.set_time(start.elapsed().as_millis() as u64);
         for event in events {
             app.handle(event);
@@ -277,6 +326,63 @@ fn session_file(options: &Options) -> Option<PathBuf> {
     }
 }
 
+/// The files a run takes its colours from.
+#[derive(Clone, Debug, Default)]
+struct ThemeFiles {
+    /// The theme file, if this run reads one.
+    themes: Option<PathBuf>,
+    /// The theme file was named on the command line, so it should be
+    /// there.
+    named: bool,
+    /// Where the choice of theme is remembered, if this run remembers it.
+    settings: Option<PathBuf>,
+}
+
+/// As with the session, a script run uses only the files it is told to,
+/// so that it looks the same each time and leaves the user's own alone.
+fn theme_files(options: &Options) -> ThemeFiles {
+    let scripted = options.script.is_some();
+    let env = std::env::var_os;
+    ThemeFiles {
+        themes: match &options.themes {
+            Some(file) => Some(file.clone()),
+            None if scripted => None,
+            None => theme::default_path(env("XDG_CONFIG_HOME"), env("HOME")),
+        },
+        named: options.themes.is_some(),
+        settings: match &options.settings {
+            Some(file) => Some(file.clone()),
+            None if scripted => None,
+            None => settings::default_path(env("XDG_STATE_HOME"), env("HOME")),
+        },
+    }
+}
+
+/// Gives the editor its themes: the theme file, if there is one, and
+/// the theme that was in use last time. Returns what the status line has
+/// to say about files that could not be used.
+fn set_themes(app: &mut App, files: &ThemeFiles) -> Vec<String> {
+    let mut notices = Vec::new();
+    let settings = match files.settings.as_deref().map(Settings::load) {
+        Some(Err(why)) => {
+            notices.push(format!("The settings could not be read: {why}"));
+            Settings::default()
+        }
+        Some(Ok(settings)) => settings,
+        None => Settings::default(),
+    };
+    let wrong = match app.set_themes(files.themes.clone(), settings.theme, files.settings.clone()) {
+        Source::Broken(..) => true,
+        // A theme file that was asked for by name should be there.
+        Source::NoFile(_) => files.named,
+        _ => false,
+    };
+    if wrong {
+        notices.push(app.theme_line());
+    }
+    notices
+}
+
 /// What the window starts with.
 struct Start {
     docs: Vec<Document>,
@@ -353,13 +459,20 @@ fn start(options: &Options, session_file: Option<&Path>) -> Start {
 }
 
 /// Makes the editor that `start` describes, for a window of `size`.
-fn build(start: Start, clipboard: Box<dyn Clipboard>, size: (i32, i32), zoom: i32) -> App {
+fn build(
+    start: Start,
+    clipboard: Box<dyn Clipboard>,
+    size: (i32, i32),
+    zoom: i32,
+    themes: &ThemeFiles,
+) -> App {
     let mut notices = start.notices;
-    // Until here every notice is about something that could not be done.
-    let alarm = !notices.is_empty();
     let mut docs = start.docs.into_iter();
     let first = docs.next().expect("there is always a document");
     let mut app = App::new(Editor::new(first), clipboard, size.0, size.1);
+    notices.extend(set_themes(&mut app, themes));
+    // Until here every notice is about something that could not be done.
+    let alarm = !notices.is_empty();
     for doc in docs {
         app.add_tab(Editor::new(doc));
     }
@@ -399,7 +512,13 @@ fn run(options: Options) -> Result<(), String> {
 
     let bytes: usize = start.docs.iter().map(|doc| doc.text.len()).sum();
     let lines: usize = start.docs.iter().map(|doc| doc.text.line_count()).sum();
-    let mut app = build(start, Box::new(SystemClipboard), options.size, options.zoom);
+    let mut app = build(
+        start,
+        Box::new(SystemClipboard),
+        options.size,
+        options.zoom,
+        &theme_files(&options),
+    );
     let mut window = Window::open(&app.title(), options.size.0, options.size.1)?;
     // The display may not have given the size asked for.
     let (w, h) = window.size();
@@ -424,12 +543,15 @@ fn run(options: Options) -> Result<(), String> {
     if options.timing {
         eprintln!("loaded {bytes} bytes, {lines} lines in {load_time:.1?}");
         eprintln!(
-            "drew {} frames at {}x{}: average {:.2?}, slowest {:.2?}",
-            timing.frames,
-            app.canvas.w,
-            app.canvas.h,
-            timing.total / timing.frames.max(1),
-            timing.slowest
+            "drew the first frame at {}x{} in {:.2?}, reading {} bytes of text for it",
+            app.canvas.w, app.canvas.h, timing.first, timing.first_read
+        );
+        let later = timing.frames.saturating_sub(1);
+        eprintln!(
+            "drew {later} more: average {:.2?}, slowest {:.2?}, at most {} bytes of text read for one",
+            timing.total / later.max(1),
+            timing.slowest,
+            timing.most_read
         );
     }
     result
@@ -448,6 +570,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.print_themes {
+        print!("{}", theme::Themes::built_in().to_text());
+        return ExitCode::SUCCESS;
+    }
     match run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -557,7 +683,12 @@ mod tests {
     /// starts it, in a window of the tests' usual size.
     fn started(options: &Options, state: &Path) -> App {
         let start = start(options, Some(state));
-        let mut app = build(start, Box::new(MemoryClipboard::default()), (640, 424), 1);
+        started_with(start, &ThemeFiles::default())
+    }
+
+    fn started_with(start: Start, themes: &ThemeFiles) -> App {
+        let clipboard = Box::new(MemoryClipboard::default());
+        let mut app = build(start, clipboard, (640, 424), 1, themes);
         app.blink = false;
         app
     }
@@ -859,5 +990,141 @@ mod tests {
         assert!(args("--frobnicate").unwrap_err().contains("unknown option"));
         let o = args("a.txt --zoom 2 b.txt c.txt").unwrap();
         assert_eq!(o.files, ["a.txt", "b.txt", "c.txt"].map(PathBuf::from));
+    }
+
+    // ---- themes --------------------------------------------------------------
+
+    #[test]
+    fn the_theme_in_use_is_remembered_for_the_next_start_whatever_is_opened() {
+        let dir = TestDir::new("main-theme-kept");
+        // The settings are kept outside the folder the file tree shows.
+        std::fs::create_dir(dir.file("project")).unwrap();
+        let file = dir.file("project/notes.txt");
+        std::fs::write(&file, "notes\n").unwrap();
+        let files = ThemeFiles {
+            settings: Some(dir.file("state/minicode/settings")),
+            ..ThemeFiles::default()
+        };
+        let named = options(std::slice::from_ref(&file));
+        let run = |options: &Options| started_with(start(options, None), &files);
+
+        // A first start: the light theme, and nothing to report.
+        let mut app = run(&named);
+        assert_eq!(app.theme_line(), "Light theme, built in");
+        assert_eq!(app.status_line().split("  |  ").next(), Some("notes.txt"));
+        key(&mut app, Key::Char('t'), Mods::CTRL, 1);
+        assert_eq!(app.theme_line(), "Dark theme, built in");
+        let dark = looks(&mut app).0;
+        drop(app);
+
+        // The next start is dark, with a file named and without, and
+        // looks as the window did when it was switched.
+        let mut app = run(&named);
+        assert_eq!(app.theme_line(), "Dark theme, built in");
+        assert!(!app.alarmed());
+        assert_eq!(app.status_line().split("  |  ").next(), Some("notes.txt"));
+        // The note of the switch was in the first picture; its text is
+        // all that differs.
+        let again = looks(&mut app).0;
+        let differing = dark.iter().zip(&again).filter(|(a, b)| a != b).count();
+        assert!(differing > 0 && differing < 2000, "{differing} pixels");
+        let mut app = run(&options(&[]));
+        assert_eq!(app.theme_line(), "Dark theme, built in");
+
+        // Switched back, and that is remembered too.
+        key(&mut app, Key::Char('t'), Mods::CTRL, 1);
+        assert_eq!(run(&named).theme_line(), "Light theme, built in");
+    }
+
+    #[test]
+    fn a_theme_file_or_settings_that_cannot_be_used_are_reported_at_the_start() {
+        let dir = TestDir::new("main-theme-bad");
+        let themes = dir.file("themes");
+        let settings = dir.file("settings");
+        let run = |named: bool| {
+            let files = ThemeFiles {
+                themes: Some(themes.clone()),
+                named,
+                settings: Some(settings.clone()),
+            };
+            started_with(start(&options(&[]), None), &files)
+        };
+        let message = |app: &App| {
+            let status = app.status_line();
+            status.split("  |  ").next().unwrap().to_string()
+        };
+
+        // No theme file where one would be: nothing to say. But one that
+        // was asked for by name is missed.
+        let app = run(false);
+        assert_eq!(message(&app), "untitled");
+        assert!(!app.alarmed());
+        let app = run(true);
+        assert!(app.alarmed());
+        assert_eq!(
+            message(&app),
+            format!(
+                "untitled   Light theme, built in (there is no {})",
+                themes.display()
+            )
+        );
+
+        // A wrong line: the built-in themes, and which line.
+        std::fs::write(&themes, "[light]\nbackground = #FFFFF0\nstring = 12\n").unwrap();
+        let mut app = run(false);
+        assert!(app.alarmed());
+        assert_eq!(
+            message(&app),
+            "untitled   Light theme, built in. Theme file line 3: \"12\" is not a colour \
+             (write it as #RRGGBB)"
+        );
+        app.render();
+        let lay = app.layout();
+        let ground = app
+            .canvas
+            .pixel(lay.text.right() - 30, lay.text.bottom() - 30);
+        assert_eq!(ground, 0xFFFFFF, "not the file's background");
+
+        // The line put right: the file's colours, and nothing to say.
+        std::fs::write(&themes, "[light]\nbackground = #FFFFF0\nstring = #121212\n").unwrap();
+        let mut app = run(true);
+        assert_eq!(message(&app), "untitled");
+        app.render();
+        let ground = app
+            .canvas
+            .pixel(lay.text.right() - 30, lay.text.bottom() - 30);
+        assert_eq!(ground, 0xFFFFF0);
+
+        // Settings that are not settings: the light theme, with a word.
+        std::fs::write(&settings, "theme dark\n").unwrap();
+        let app = run(false);
+        assert!(app.alarmed());
+        assert_eq!(
+            message(&app),
+            "untitled   The settings could not be read: it is not a settings file"
+        );
+        assert!(app.theme_line().starts_with("Light theme, from "));
+    }
+
+    #[test]
+    fn a_script_run_uses_only_the_theme_files_it_is_given() {
+        let files = theme_files(&args("a.txt --script walk.script").unwrap());
+        assert_eq!(
+            (files.themes, files.named, files.settings),
+            (None, false, None)
+        );
+        let given = "a.txt --script walk.script --themes my.themes --settings kept";
+        let files = theme_files(&args(given).unwrap());
+        assert_eq!(files.themes, Some(PathBuf::from("my.themes")));
+        assert!(files.named);
+        assert_eq!(files.settings, Some(PathBuf::from("kept")));
+        assert!(args("--themes").unwrap_err().contains("needs a file name"));
+        assert!(
+            args("--settings")
+                .unwrap_err()
+                .contains("needs a file name")
+        );
+        assert!(args("--print-themes").unwrap().print_themes);
+        assert!(!args("a.txt").unwrap().print_themes);
     }
 }

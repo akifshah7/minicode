@@ -1,0 +1,14 @@
+// Not quite JSON. Comments are not part of it, but many files have
+/* them, also over
+   several lines, */ // so they are read as comments.
+{
+  "tab width": 4,
+  "font": 'built in',
+  "zoom": 01.5,
+  "tree": yes,
+  "title": "a string that is not closed,
+  "path": "C:\dir\file",
+  "name"
+    : "a name with its colon on the next line is not seen as one",
+  "ok": true
+}

@@ -1,0 +1,19 @@
+{
+  "name": "minicode",
+  "version": "0.1.0",
+  "description": "A code editor built from scratch.\nNo crates, \"just\" Rust \u2014 and SDL2.",
+  "private": true,
+  "licence": null,
+  "window": {
+    "width": 1000,
+    "height": 700,
+    "zoom": 1.5,
+    "opacity": 9.5e-1,
+    "offset": -24
+  },
+  "languages": ["Rust", "C", "Python", "JSON", "Markdown"],
+  "tabs": [
+    { "file": "src/main.rs", "line": 64, "unsaved": false },
+    { "file": "notes/to do.md", "line": 3, "unsaved": true }
+  ]
+}

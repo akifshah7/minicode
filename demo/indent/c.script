@@ -1,0 +1,69 @@
+# Indenting in a C file that uses tabs: Tab and Backspace by the level,
+# Tab and Shift+Tab on selected lines, and a quote or a bracket typed
+# around what is selected. After each of them, one Ctrl+Z.
+
+# Tab and Backspace at the cursor, on the empty line 10.
+click 10:1
+key tab
+text 01 Tab on an empty line: one tab, one level of this file
+screenshot screenshots/indent/11-c-tab-one-level.png
+key ctrl+z
+text 02 one Ctrl+Z
+key ctrl+y
+type if (strcmp(shape, "circle") == 0)
+key enter
+key tab
+type return 3.14159 * size * size;
+key enter
+text 03 Ctrl+Y, then two lines typed (the second after a Tab) and Enter
+key backspace
+text 04 Backspace: one tab back
+screenshot screenshots/indent/12-c-backspace-one-level.png
+key ctrl+z
+text 05 one Ctrl+Z puts it back
+key ctrl+y
+type /* anything else */
+
+# Tab and Shift+Tab on selected lines: the body of the `for` was never
+# indented, and its second line is lined up with spaces after the tab.
+click 22:1
+key shift+down 2
+key tab
+text 06 the two lines under the `for` selected and Tab: a tab before each, the spaces kept
+screenshot screenshots/indent/13-c-lines-indented.png
+key ctrl+z
+text 07 one Ctrl+Z takes both back out
+key ctrl+y
+key tab
+key shift+tab
+text 08 Ctrl+Y, Tab and Shift+Tab: one level in again
+click 24:12
+key shift+tab
+text 09 Shift+Tab with only a cursor, on the `return 0;` that was one level too deep
+screenshot screenshots/indent/14-c-line-outdented.png
+key ctrl+z
+text 10 one Ctrl+Z
+key ctrl+y
+
+# A quote and a bracket around what is selected.
+doubleclick 18:31
+type "
+text 11 Ctrl+Y; then a word selected and " typed
+screenshot screenshots/indent/15-c-quotes-around-a-word.png
+key ctrl+z
+text 12 one Ctrl+Z takes both quotes
+key ctrl+y
+doubleclick 18:41
+type "
+doubleclick 18:51
+type "
+click 11:26
+key shift+right 11
+type (
+text 13 Ctrl+Y, the other two words too, then `size * size` selected and ( typed
+screenshot screenshots/indent/16-c-brackets-around-a-selection.png
+key ctrl+z
+text 14 one Ctrl+Z takes both brackets
+key ctrl+y
+key ctrl+s
+status 15 Ctrl+Y, and saved

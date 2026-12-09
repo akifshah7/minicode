@@ -8,6 +8,11 @@
 //! overlapping, so several cursors behave like one cursor applied in several
 //! places.
 
+mod assist;
+
+pub use assist::Pair;
+
+use crate::colour::Colouring;
 use crate::document::Document;
 use crate::rope::Rope;
 use std::collections::VecDeque;
@@ -153,6 +158,12 @@ struct Step {
     before_text: Rope,
     before_version: u64,
     before_sels: Vec<Selection>,
+    /// The closing brackets that could be typed over before the step
+    /// (see `Editor::pairs`), and after it. They go back with the text,
+    /// so that a block opened, undone and opened again is still closed
+    /// once.
+    before_pairs: Vec<(usize, usize)>,
+    after_pairs: Vec<(usize, usize)>,
     /// The text after the step, held only while the step is undone and
     /// waiting to be redone. Otherwise it is the text that came next.
     after_text: Option<Rope>,
@@ -160,6 +171,26 @@ struct Step {
     after_sels: Vec<Selection>,
     /// When the last edit in the step was made, on the editor's clock.
     at_ms: u64,
+}
+
+/// One replacement of a stretch of the text, as an editing command asks
+/// for it.
+struct Edit {
+    range: Range<usize>,
+    text: String,
+    /// How many bytes before the end of `text` the cursor is left; 0 for
+    /// after all of it.
+    back: usize,
+}
+
+impl Edit {
+    fn new(range: Range<usize>, text: String) -> Edit {
+        Edit {
+            range,
+            text,
+            back: 0,
+        }
+    }
 }
 
 /// How many steps can be taken back. Past this the oldest is forgotten.
@@ -171,6 +202,8 @@ pub const UNDO_PAUSE_MS: u64 = 1000;
 
 pub struct Editor {
     pub doc: Document,
+    /// The syntax colours of `doc`, which follow its text by themselves.
+    pub colours: Colouring,
     /// Sorted by position and never overlapping. There is always at least one.
     pub sels: Vec<Selection>,
     /// First line shown.
@@ -195,12 +228,21 @@ pub struct Editor {
     /// something was selected, or something else came between it and
     /// whatever is edited next.
     sealed: bool,
+    /// The closing brackets and quotes that were put in for the user and
+    /// can still be typed over, each with the opening one it belongs to,
+    /// as places in the text. One stays here while a cursor is between
+    /// the two; see `assist.rs`.
+    pairs: Vec<(usize, usize)>,
+    /// The bracket pair last found at the cursor, with the text, the
+    /// cursor and the language it was found for.
+    shown_pair: Option<(assist::PairKey, Option<Pair>)>,
 }
 
 impl Editor {
     pub fn new(doc: Document) -> Editor {
         Editor {
             doc,
+            colours: Colouring::new(),
             sels: vec![Selection::caret(0)],
             top: 0,
             left: 0,
@@ -212,6 +254,8 @@ impl Editor {
             undo: VecDeque::new(),
             redo: Vec::new(),
             sealed: false,
+            pairs: Vec::new(),
+            shown_pair: None,
         }
     }
 
@@ -484,6 +528,7 @@ impl Editor {
         }
         self.sels = sels;
         self.normalize();
+        self.keep_pairs();
         match motion {
             Motion::PageUp => self.scroll_by(-page, 0),
             Motion::PageDown => self.scroll_by(page, 0),
@@ -496,6 +541,7 @@ impl Editor {
     pub fn select(&mut self, anchor: usize, head: usize) {
         self.sealed = true;
         self.sels = vec![Selection::new(anchor, head)];
+        self.keep_pairs();
     }
 
     pub fn select_all(&mut self) {
@@ -510,6 +556,7 @@ impl Editor {
             sel.anchor = sel.head;
         }
         self.normalize();
+        self.keep_pairs();
     }
 
     /// Restores the order and no-overlap rule after cursors have moved.
@@ -567,9 +614,11 @@ impl Editor {
         if self.continues(kind) {
             change(self);
             let (version, sels, now) = (self.doc.version(), self.sels.clone(), self.now_ms);
+            let pairs = self.pairs.clone();
             if let Some(last) = self.undo.back_mut() {
                 last.after_version = version;
                 last.after_sels = sels;
+                last.after_pairs = pairs;
                 last.at_ms = now;
             }
             return;
@@ -577,6 +626,7 @@ impl Editor {
         let before_text = self.doc.text.clone();
         let before_version = self.doc.version();
         let before_sels = self.sels.clone();
+        let before_pairs = self.pairs.clone();
         change(self);
         if self.doc.version() == before_version {
             // Nothing changed, such as a Backspace at the very start.
@@ -592,6 +642,8 @@ impl Editor {
             before_text,
             before_version,
             before_sels,
+            before_pairs,
+            after_pairs: self.pairs.clone(),
             after_text: None,
             after_version: self.doc.version(),
             after_sels: self.sels.clone(),
@@ -609,6 +661,7 @@ impl Editor {
         self.doc
             .restore(step.before_text.clone(), step.before_version);
         self.sels = step.before_sels.clone();
+        self.pairs = step.before_pairs.clone();
         self.redo.push(step);
         self.sealed = true;
         self.reveal_cursor();
@@ -626,6 +679,7 @@ impl Editor {
         };
         self.doc.restore(text, step.after_version);
         self.sels = step.after_sels.clone();
+        self.pairs = step.after_pairs.clone();
         self.undo.push_back(step);
         self.sealed = true;
         self.reveal_cursor();
@@ -659,36 +713,58 @@ impl Editor {
     /// Applies one replacement per selection, given in selection order, and
     /// leaves a cursor after each piece of new text.
     fn apply(&mut self, edits: Vec<(Range<usize>, String)>) {
+        let edits = edits
+            .into_iter()
+            .map(|(range, text)| Edit::new(range, text))
+            .collect();
+        self.apply_edits(edits);
+    }
+
+    /// The same for edits that may leave the cursor short of the end of
+    /// their text. Returns where the cursor of each edit went; fewer than
+    /// there were edits when some of them ran into each other.
+    fn apply_edits(&mut self, edits: Vec<Edit>) -> Vec<usize> {
         // Ranges from neighbouring cursors can run into each other (two
         // cursors deleting the same word); such edits become one.
-        let mut merged: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
-        for (range, text) in edits {
+        let mut merged: Vec<Edit> = Vec::with_capacity(edits.len());
+        for edit in edits {
             match merged.last_mut() {
-                Some((last, last_text)) if range.start < last.end => {
-                    last.end = last.end.max(range.end);
-                    last_text.push_str(&text);
+                Some(last) if edit.range.start < last.range.end => {
+                    last.range.end = last.range.end.max(edit.range.end);
+                    last.text.push_str(&edit.text);
+                    last.back = edit.back;
                 }
-                _ => merged.push((range, text)),
+                _ => merged.push(edit),
             }
         }
         // Last first, so earlier offsets stay valid while applying.
-        for (range, text) in merged.iter().rev() {
-            self.doc.replace(range.clone(), text);
+        for edit in merged.iter().rev() {
+            self.doc.replace(edit.range.clone(), &edit.text);
+            self.shift_pairs(&edit.range, edit.text.len());
         }
         let mut shift = 0isize;
-        self.sels.clear();
-        for (range, text) in &merged {
-            let at = (range.start as isize + shift) as usize + text.len();
-            self.sels.push(Selection::caret(at));
-            shift += text.len() as isize - range.len() as isize;
+        let mut carets = Vec::with_capacity(merged.len());
+        for edit in &merged {
+            let end = (edit.range.start as isize + shift) as usize + edit.text.len();
+            carets.push(end - edit.back);
+            shift += edit.text.len() as isize - edit.range.len() as isize;
         }
+        self.sels = carets.iter().map(|&at| Selection::caret(at)).collect();
         self.normalize();
         self.reveal_cursor();
+        carets
     }
 
     /// Types `text` at every cursor, replacing what is selected. Typing
-    /// is undone a run at a time; see `continues`.
+    /// is undone a run at a time; see `continues`. A bracket or a quote
+    /// typed by itself gets the help of `assist.rs`.
     pub fn type_text(&mut self, text: &str) {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && assist::is_helped(ch)
+        {
+            return self.type_helped(ch);
+        }
         let kind = if text.contains(['\n', '\r']) {
             EditKind::Other
         } else {
@@ -713,30 +789,11 @@ impl Editor {
         self.apply(edits);
     }
 
-    /// Starts a new line that keeps the indentation of the current one.
+    /// Starts a new line that keeps the indentation of the current one,
+    /// or goes one level deeper after an opening bracket; see
+    /// `assist.rs`.
     pub fn newline(&mut self) {
         self.record(EditKind::Other, Editor::break_line);
-    }
-
-    fn break_line(&mut self) {
-        let edits = self
-            .sels
-            .iter()
-            .map(|s| {
-                let start = self.line_start(s.start());
-                let mut text = String::from("\n");
-                let mut at = start;
-                while at < s.start() {
-                    match self.text().char_at(at) {
-                        Some(c @ (' ' | '\t')) => text.push(c),
-                        _ => break,
-                    }
-                    at += 1;
-                }
-                (s.range(), text)
-            })
-            .collect();
-        self.apply(edits);
     }
 
     /// Deletes each selection, or for a bare cursor the range `reach` gives.
@@ -762,7 +819,21 @@ impl Editor {
 
     pub fn backspace(&mut self) {
         let kind = self.one_character(EditKind::Backspace, Rope::char_before);
-        self.delete_with(kind, |ed, at| ed.prev(at)..at);
+        // What a level of indentation is here, found out once if at all.
+        let unit = std::cell::OnceCell::new();
+        self.delete_with(kind, |ed, at| {
+            let before = ed.prev(at);
+            // A bracket or quote that was closed for the user and has
+            // nothing in it yet goes together with what closes it.
+            if ed.pairs.contains(&(before, at)) {
+                return before..at + 1;
+            }
+            // In the indentation of a line, a whole level goes.
+            let level = ed.level_before(at, |line| {
+                unit.get_or_init(|| ed.unit_for_cursor(line)).clone()
+            });
+            level.unwrap_or(before)..at
+        });
     }
 
     pub fn delete_forward(&mut self) {
@@ -874,6 +945,7 @@ impl Editor {
             let above = lines.iter().filter(|span| span.start <= sel.head).count();
             *sel = Selection::caret(sel.head + above * text.len());
         }
+        self.pairs.clear();
         self.reveal_cursor();
     }
 
@@ -1011,7 +1083,7 @@ mod tests {
     }
 
     /// The text with `|` at each cursor and `[`..`]` around each selection.
-    fn marked(ed: &Editor) -> String {
+    pub(super) fn marked(ed: &Editor) -> String {
         let mut out = text(ed);
         for sel in ed.sels.iter().rev() {
             if sel.is_empty() {

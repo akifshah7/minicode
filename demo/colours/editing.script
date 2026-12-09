@@ -1,0 +1,33 @@
+# Edits that change what the lines below them are, on a copy of
+# demo/colours/plates.rs; demo/colours.sh runs this. Everything is taken
+# back with undo, so the file is left as it was.
+
+# --- A comment opened on line 3. Rust's comments nest, so the comment
+# --- that ends on line 7 no longer ends this one: all that follows is
+# --- comment, to the end of the file.
+click 3:1
+type /* 
+status 07 typed "/* " at the start of line 3
+screenshot screenshots/colours/07-comment-opened.png
+
+# --- Closed again at the end of the same line.
+key end
+type  */
+status 08 typed " */" at the end of line 3
+screenshot screenshots/colours/08-comment-closed.png
+
+# --- The quote that ends the string on line 26 removed: the string runs
+# --- on to the next quote, and from there on code and strings have
+# --- changed places.
+click 26:41
+key backspace
+status 09 Backspace over the closing quote on line 26
+screenshot screenshots/colours/09-string-left-open.png
+
+# --- Undo, three times: the quote, the closing of the comment, its opening.
+key ctrl+z
+key ctrl+z
+status 10 Ctrl+Z twice: the comment is open again
+key ctrl+z
+status 11 Ctrl+Z: the file as it was
+screenshot screenshots/colours/11-undone.png

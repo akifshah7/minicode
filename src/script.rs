@@ -26,6 +26,18 @@
 //!                           a closed folder, `v` before an open one
 //! text [LABEL]              print the lines of text in view, with `|` at the
 //!                           cursor and `[` `]` around what is selected
+//! colours [LABEL]           print the lines of text in view, each with a line
+//!                           under it that has a letter below every coloured
+//!                           character: c comment, s string, e escape,
+//!                           n number, v named value, k keyword, t type,
+//!                           f function, m attribute or macro, l lifetime,
+//!                           y JSON name, x error; in Markdown h heading,
+//!                           b strong, i emphasis, d code, a link, u address,
+//!                           r list or quote sign, q quoted text
+//! bracket [LABEL]           print which bracket at the cursor is picked out,
+//!                           and where its partner is
+//! theme [LABEL]             print which theme is in use and where it comes
+//!                           from
 //! wait MILLISECONDS         pause for real; the editor's own clock, which
 //!                           only `hold` moves, stands still
 //! quit                      stop here
@@ -67,6 +79,9 @@ pub enum Command {
     Tabs(String),
     Tree(String),
     Text(String),
+    Colours(String),
+    Bracket(String),
+    Theme(String),
     Wait(u64),
     Quit,
 }
@@ -210,6 +225,18 @@ fn parse_line(line: &str) -> Result<Command, String> {
         "text" => {
             words.clear();
             Command::Text(rest.trim().to_string())
+        }
+        "colours" => {
+            words.clear();
+            Command::Colours(rest.trim().to_string())
+        }
+        "bracket" => {
+            words.clear();
+            Command::Bracket(rest.trim().to_string())
+        }
+        "theme" => {
+            words.clear();
+            Command::Theme(rest.trim().to_string())
         }
         "wait" => Command::Wait(number(take(&mut words, "a time in milliseconds")?)?),
         "quit" => Command::Quit,
@@ -474,6 +501,35 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
                 lines.insert(0, format!("{label}:"));
             }
             return Ok(Request::Print(lines.join("\n")));
+        }
+        Command::Colours(label) => {
+            let mut lines: Vec<String> = app
+                .colour_lines()
+                .iter()
+                .map(|line| format!("    {line}").trim_end().to_string())
+                .collect();
+            if !label.is_empty() {
+                lines.insert(0, format!("{label}:"));
+            }
+            return Ok(Request::Print(lines.join("\n")));
+        }
+        Command::Bracket(label) => {
+            let found = app.bracket_line();
+            let line = if label.is_empty() {
+                found
+            } else {
+                format!("{label}: {found}")
+            };
+            return Ok(Request::Print(line));
+        }
+        Command::Theme(label) => {
+            let theme = app.theme_line();
+            let line = if label.is_empty() {
+                theme
+            } else {
+                format!("{label}: {theme}")
+            };
+            return Ok(Request::Print(line));
         }
         Command::Wait(ms) => return Ok(Request::Wait(*ms)),
         Command::Quit => return Ok(Request::Quit),
@@ -884,6 +940,90 @@ mod tests {
                 "    one two[first\n    second]",
             ],
             "typed as single keys; only the time that `hold` lets pass ends a step of undo"
+        );
+    }
+
+    #[test]
+    fn a_script_prints_the_colours_of_the_lines_in_view() {
+        assert_eq!(
+            commands("colours\ncolours after the edit "),
+            [
+                Command::Colours(String::new()),
+                Command::Colours("after the edit".to_string())
+            ]
+        );
+        let mut doc = Document::from_bytes(b"int a; /* one\ntwo */ return 2;\n".to_vec());
+        doc.path = Some(std::path::PathBuf::from("a.c"));
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        let mut printed = Vec::new();
+        let source = "colours\nkey ctrl+end\ntype // \"x\"\ncolours typed\nkey ctrl+z\ncolours";
+        for step in parse(source).unwrap() {
+            if let Request::Print(text) = run(&mut app, &step.command).unwrap() {
+                printed.push(text);
+            }
+        }
+        let before =
+            "    int a; /* one\n    ttt    cccccc\n    two */ return 2;\n    cccccc kkkkkk n\n\n";
+        assert_eq!(
+            printed,
+            [
+                before,
+                "typed:\n    int a; /* one\n    ttt    cccccc\n    two */ return 2;\n    \
+                 cccccc kkkkkk n\n    // \"x\"\n    cccccc",
+                before,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_script_types_with_help_and_prints_the_bracket_at_the_cursor() {
+        assert_eq!(
+            commands("theme\ntheme now \nbracket\nbracket at the end \nkey ctrl+/"),
+            [
+                Command::Theme(String::new()),
+                Command::Theme("now".to_string()),
+                Command::Bracket(String::new()),
+                Command::Bracket("at the end".to_string()),
+                Command::Key {
+                    key: Key::Char('/'),
+                    mods: Mods::CTRL,
+                    count: 1
+                },
+            ]
+        );
+        let mut doc = Document::from_bytes(Vec::new());
+        doc.path = Some(std::path::PathBuf::from("a.rs"));
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        let mut printed = Vec::new();
+        let source = "bracket\ntype fn f() {\nkey enter\ntype g(1);\ntext typed\n\
+                      bracket\nkey ctrl+/\ntext comment\nkey ctrl+z\nkey down\nbracket below\n\
+                      theme\nkey ctrl+t\ntheme switched";
+        for step in parse(source).unwrap() {
+            if let Request::Print(text) = run(&mut app, &step.command).unwrap() {
+                printed.push(text);
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "no bracket is picked out",
+                "typed:\n    fn f() {\n        g(1);|\n    }",
+                "no bracket is picked out",
+                "comment:\n    fn f() {\n        // g(1);|\n    }",
+                "below: } at 3:1 pairs with { at 1:8",
+                "Light theme, built in",
+                "switched: Dark theme, built in",
+            ]
         );
     }
 }

@@ -1,0 +1,7 @@
+# The same theme file with two lines made wrong.
+status 09 at the start
+theme 09
+screenshot screenshots/themes/09-broken-theme-file-light.png
+key ctrl+t
+status 10 Ctrl+T
+screenshot screenshots/themes/10-broken-theme-file-dark.png

@@ -1,0 +1,92 @@
+# Typing help in a Rust file: closing brackets that go back to where their
+# block began, brackets and quotes closed as they are typed, a new line
+# that is indented, the bracket at the cursor and its partner, and Ctrl+/.
+# After each of them, one Ctrl+Z.
+
+# main() was left unfinished: its `if` and the fn itself are still open.
+key ctrl+end
+key up
+key end
+key enter
+text 01 Enter after the last line of main keeps its indentation
+type }
+text 02 } typed: it goes back to the indentation of the `if`
+bracket 02
+screenshot screenshots/typing-help/01-rust-closing-brace-backs-out.png
+key ctrl+z
+text 03 one Ctrl+Z takes the } away and puts the indentation back
+key ctrl+y
+key enter
+type }
+text 04 Ctrl+Y, then Enter and } once more: back to the `fn`
+bracket 04
+
+# A new function, typed a key at a time.
+key enter 2
+type fn report
+hold 1500
+type (
+text 05 ( typed, after a pause: the ) is put in and the cursor is between
+bracket 05
+screenshot screenshots/typing-help/02-rust-bracket-closed.png
+key ctrl+z
+text 06 one Ctrl+Z takes both
+key ctrl+y
+type seen: &HashMap<&str, usize>) {
+text 07 Ctrl+Y, then the rest of the line: the ) was typed over, the { is closed
+key enter
+text 08 Enter between the braces: one level in, the } on a line of its own
+screenshot screenshots/typing-help/03-rust-enter-between-braces.png
+key ctrl+z
+text 09 one Ctrl+Z takes the line break and both indentations
+key ctrl+y
+type let mut words: Vec<_> = seen.iter().collect();
+key enter
+type words.sort();
+key enter
+type for (word, count) in words {
+key enter
+type println!("{word}: {count} of {}", seen.len());
+text 10 the body, as typed: every ) typed over, and nothing closed inside the string
+screenshot screenshots/typing-help/04-rust-nothing-closed-in-a-string.png
+key enter
+type }
+text 11 Enter and }: the } that was put in for the `for` is the one typed
+key enter
+type }
+text 12 and again for the fn: each block is closed once
+screenshot screenshots/typing-help/05-rust-function-typed.png
+
+# The bracket at the cursor and its partner.
+key ctrl+home
+key down 4
+key end
+bracket 13 after the { of tally, past the } in a string and the } in a comment
+screenshot screenshots/typing-help/06-rust-matching-brace.png
+click 10:41
+bracket 14 after or_insert(
+click 7:19
+bracket 15 after the } inside the string
+click 10:48
+type ]
+bracket 16 a ] typed where none belongs
+screenshot screenshots/typing-help/07-rust-bracket-without-partner.png
+key ctrl+z
+
+# Ctrl+/.
+click 9:1
+key shift+down 3
+key ctrl+/
+text 17 Ctrl+/ with three lines selected
+screenshot screenshots/typing-help/08-rust-lines-commented.png
+key ctrl+z
+text 18 one Ctrl+Z
+key ctrl+y
+key ctrl+/
+text 19 Ctrl+Y, then Ctrl+/ again: code again
+click 6:20
+key ctrl+/
+text 20 Ctrl+/ with the cursor on a line
+key ctrl+/
+key ctrl+s
+status 21 Ctrl+/ again, and saved

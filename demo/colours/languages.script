@@ -1,0 +1,21 @@
+# One file of each language, each in its own tab: demo/colours.sh opens
+# them and runs this. A picture of each, and the status line, which names
+# the language at its right end.
+
+status 01
+screenshot screenshots/colours/01-rust.png
+key ctrl+tab
+status 02
+screenshot screenshots/colours/02-c.png
+key ctrl+tab
+status 03
+screenshot screenshots/colours/03-python.png
+key ctrl+tab
+status 04
+screenshot screenshots/colours/04-json.png
+key ctrl+tab
+status 05
+screenshot screenshots/colours/05-json-not-quite.png
+key ctrl+tab
+status 06
+screenshot screenshots/colours/06-markdown.png

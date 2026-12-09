@@ -1,0 +1,21 @@
+# The most a single key can cost: in a file of 30 MB, opened in its middle,
+# a comment is opened and the end of the file is looked at straight away,
+# before anything could be done in the background. demo/colours.sh makes
+# the file and runs this with --timing.
+
+status 15 opened by the session
+type /* 
+status 16 typed "/* "
+screenshot screenshots/colours/15-comment-opened-in-a-big-file.png
+
+# Everything from here to the end is comment now, and is read to draw this.
+key ctrl+end
+status 17 Ctrl+End
+screenshot screenshots/colours/16-the-end-is-comment.png
+
+# Undo goes back to where the edit was. The end is code again.
+key ctrl+z
+status 18 Ctrl+Z
+key ctrl+end
+status 19 Ctrl+End
+screenshot screenshots/colours/17-the-end-is-code-again.png

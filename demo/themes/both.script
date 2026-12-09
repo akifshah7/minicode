@@ -1,0 +1,22 @@
+# The Rust file and the Python file of demo/colours/ in the light theme and,
+# after Ctrl+T, in the dark one. In the Rust file the cursor is put next to
+# a bracket and in the Python file two lines are selected, so that those
+# colours are in the pictures too.
+theme 01 a first start
+click 31:1
+key end
+bracket 01
+screenshot screenshots/themes/01-rust-light.png
+key ctrl+tab
+click 19:5
+key shift+down 2
+screenshot screenshots/themes/02-python-light.png
+key ctrl+t
+status 02 Ctrl+T
+screenshot screenshots/themes/03-python-dark.png
+key ctrl+shift+tab
+screenshot screenshots/themes/04-rust-dark.png
+key ctrl+t
+status 03 Ctrl+T again
+key ctrl+t
+theme 04 and once more, to quit in the dark theme
