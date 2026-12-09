@@ -17,6 +17,10 @@
 - [x] Close a tab with Ctrl+W, its cross or the middle mouse button. A tab
   with unsaved changes is brought to the front and asks first; neither a
   held key nor a double click counts as the answer
+- [x] What that question and the one before quitting say fits the status
+  line at zoom 2 in the window as it opens, 1000 pixels wide: what to
+  press comes first and the file's name last, so a name too long for the
+  line loses its end and the keys are still all there
 - [x] More tabs than fit: the row follows the active tab, and the wheel over
   the tab bar moves it
 - [x] File tree: a panel on the left listing the folder of the first file
@@ -49,6 +53,10 @@
   Shift+click, double-click a word, triple-click a line, click a line number
 - [x] Dragging past the top, bottom or either side keeps scrolling and
   extending while the button is held, faster the further out the mouse is
+- [x] A button held where it went down is a click however long it is
+  held, also at the right edge of the text and on the line cut off at the
+  bottom: it selects nothing and scrolls nothing until the mouse leaves
+  the half character it was pressed on
 - [x] Typing, Backspace, Delete, Ctrl+Backspace/Delete by word, Enter (keeps
   the indentation; see below for more), Tab and Shift+Tab (see below)
 - [x] Selection with Shift plus any movement, Ctrl+A; typing or pasting
@@ -60,6 +68,10 @@
   puts it back as a whole line above the cursor's line
 - [x] Undo and redo, per tab: Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z. The text,
   the cursor and the selection all go back to what they were
+- [x] So does the view: undo shows the lines and columns that were in
+  view before the step, and redo those that were in view after it,
+  wherever the view has been moved to since. If the cursor was out of
+  view then, the view goes to the cursor instead
 - [x] A run of typing is undone in one go, and so is a run of Backspaces or
   of Deletes; every paste, cut and line break is a step of its own. A pause
   of a second, moving the cursor, saving or changing tab ends a run
@@ -449,7 +461,7 @@
 
 ## Found along the way, not fixed yet
 
-Gaps that showed up while building the above. The three under "Do first"
+Gaps that showed up while building the above. The two under "Do first"
 are the ones to do before anything else; the two under "Found while
 find was built" are the ones that were put off in that round.
 
@@ -457,8 +469,6 @@ find was built" are the ones that were put off in that round.
 
 - [ ] A tab closed without saving cannot be brought back, and its undo
   history goes with it
-- [ ] Undo does not put the scroll position back, only the cursor, which is
-  brought into view
 - [ ] No Open inside the editor. A file comes in through the tree or the
   command line, so one outside the tree's folder can only be named on the
   command line
@@ -492,6 +502,22 @@ reading more than 2 MB for colours.
   folders look alike, and so do several unnamed texts (all "untitled")
 - [ ] No Save All. With unsaved changes in several tabs, each is saved in
   turn; quitting discards all of them or none
+- [ ] The question before a tab with unsaved changes is closed takes only
+  Ctrl+W, the cross or Ctrl+S for an answer. Esc and a click on the
+  question withdraw it without a word, and `n` or Enter withdraw it and
+  are typed into the text
+- [ ] Clicks on the cross of an unsaved tab that follow each other fast
+  never close it, however many: each one after the first is part of a
+  double click and only asks again. A click after a pause closes it
+- [ ] That question is still cut off before its end at zoom 3 and 4, and
+  at zoom 2 in a window under some 800 pixels wide
+- [ ] A save does not look at the file on disk first, and nothing
+  notices that a file changed there. Lines another program added to a
+  file since it was opened, as to a log that is still being written,
+  are gone after Ctrl+S: the file is replaced by the text in the tab
+  (`Saved app.log (15 bytes)` over a file that had grown to 49), without
+  a question or a word. There is no reload either: the lines that were
+  added are seen only when the tab is closed and the file opened again
 - [ ] The file name prompt is a bare line: no completion of names, no list
   of files, no selecting within it, no undo
 - [ ] A writable file in a folder that allows no new files cannot be saved,
@@ -682,6 +708,12 @@ reading more than 2 MB for colours.
 - [ ] A file open in a tab is searched only if it is below the folder,
   and a text without a file not at all. A file reached through two
   links is listed twice
+- [ ] A file open in a tab that is also in the folder under a link with
+  another name (`current.log` for `real.log`) is searched under that
+  name as it is on disk, not as it is in the tab: only a name that some
+  tab has is followed to its file. With unsaved changes the two lists
+  of its hits differ, and the lines under the link's name are the old
+  ones. A link with the file's own name is searched as the tab has it
 - [ ] The panel cannot be made higher or lower, a line too long for it
   is cut at its edge, and its results, like its search box and its
   options, are forgotten when minicode quits
@@ -817,8 +849,8 @@ reading more than 2 MB for colours.
 - [ ] Text that was deleted and that undo brings back has the other
   pane back in it only if that pane is still as the step left it. A
   cursor put on that spot since stays outside what comes back
-- [ ] Ctrl+Z in a pane brings that pane's own cursor to the step it
-  takes back, also when the other pane made the step
+- [ ] Ctrl+Z in a pane brings that pane's own cursor and view to the
+  step it takes back, also when the other pane made the step
 - [ ] A step of undo keeps 24 bytes for every place it changed: 11.5 MB
   for 480,000 hits replaced at once
 - [ ] The bracket at the cursor is picked out in the pane that has the
@@ -921,6 +953,13 @@ reading more than 2 MB for colours.
 - [ ] A file that is not UTF-8 is always read as Latin-1. One written on
   Windows (Windows-1252) keeps every byte, but its euro sign, curly
   quotes and dashes, the bytes 80 to 9F, are boxes on screen
+- [ ] That goes for a UTF-8 file that ends in half a character too, as
+  a log does when it is opened while a character is being written to
+  it: one byte missing at the very end and the whole file is Latin-1,
+  with two wrong characters for every accented letter (`Ã¼` for `ü`)
+  and `Latin-1` in the status line. It stays so until the tab is closed
+  and the file opened again. A save writes the same bytes back, but a
+  character typed meanwhile that Latin-1 has no byte for is saved as `?`
 - [ ] UTF-16 without a byte order mark is refused as a binary file, and
   so is UTF-32, by name. A UTF-16 file with one broken character (half
   of a pair of two, or half a character at the end) is refused whole:
@@ -940,6 +979,12 @@ reading more than 2 MB for colours.
   in `document.rs` failed once while the two panes were built and never
   again: not in seven runs of all the tests in a row afterwards. Why was
   not found. It counts on process number 1 being listed under `/proc`
+- [ ] A click on the right half of the last whole column, or on the part
+  of a column between it and the minimap, moves the view one column to the
+  left of where it was: the cursor is put after that column, which counts
+  as out of view. A second click on the same pixel is one character on
+- [ ] A click on the line cut off at the bottom of the text puts the
+  cursor on the line above it, the last whole one
 - [ ] `cargo clippy` has two remarks on style, both in code older than
   the panes: an `if` in a `match` arm of `app.rs` and a `let ... else`
   in `tree.rs`
@@ -995,6 +1040,23 @@ Asked for since:
   smoothly
 - [ ] Big files: the same shown with a file of that size on a disk,
   not only through a pipe
+
+Went wrong in use, a round of bugs only:
+
+- [x] A click at the right edge of the text, or on the line cut off at
+  the bottom, selects nothing, so the next letter typed takes no
+  character out
+- [ ] That click still moves the view a column to the left, and on the
+  line cut off at the bottom puts the cursor a line too high (left for
+  now)
+- [x] The question before a tab with unsaved changes is closed can be
+  read to its end at zoom 2
+- [ ] Esc, `n` and Enter as answers to it, and fast clicks on the cross
+  (left for now)
+- [x] Undo and redo put the view back, sideways too
+- [ ] A save that looks whether the file grew on disk, a file caught
+  with half a character at its end, and a file searched under a link's
+  name (found on the way, not asked for; no reload this round)
 
 Needed before it can replace an everyday editor, besides the gaps above (my
 suggestions, in the order I would do them):

@@ -19,7 +19,11 @@ A minimap down the right edge of the text. Line ends kept as each line
 has them, also in a file with both kinds, and converted by a click on
 the status line. Accented letters drawn, and UTF-16 files opened and
 saved as UTF-16. Big files open right away and are read while the
-window is in use.
+window is in use. Then a round with nothing new in it, only what went
+wrong while minicode was used on real files: a click at the right edge
+of the text that took a character out, a question before closing a tab
+that was cut off at zoom 2, and an undo that left the view a column to
+the side.
 
 ### Added
 
@@ -758,6 +762,46 @@ window is in use.
   also ends in half a character is now "a binary file", not one that
   "ends in half a character".
 
+### Fixed
+
+Three faults met while minicode was used on real files: a log, a
+configuration file and its own source, all at zoom 2. Each was made to
+happen again before anything was changed, and each has tests. What else that round turned up and is
+not fixed is under "Known gaps" and, in full, in `FEATURES.md`.
+
+- A click at the right edge of the text no longer takes characters out.
+  A button that went down on the right half of the last whole column, or
+  on the part of a column between it and the minimap, selected the next
+  character when it was held for 50 ms or let go a pixel from where it
+  went down, and one more for every 50 ms after that; on the line cut
+  off at the bottom it selected a line every 50 ms. What was typed next
+  took the place of what was selected. It was found in a log with
+  Chinese text at zoom 2, where a character went missing beside the
+  letter typed. A press is now a click until the mouse leaves the half
+  character it went down on. Drags are as they were: what the demos
+  print and their pictures did not change.
+- The question before a tab with unsaved changes is closed, and the one
+  before quitting, are shorter and say what to press first: `Ctrl+W again
+  closes without saving, Ctrl+S saves app.ini` where it was `Unsaved
+  changes in app.ini: Ctrl+S saves, Ctrl+W again closes it without
+  saving`, and `Ctrl+Q again quits without saving, Ctrl+S saves`. At zoom
+  2, in the window as it opens, the old one was cut off at `Ctrl+W again
+  cl...`. The keys are the same. Two pictures of `demo/tabs.sh` were taken
+  again (`tabs/11` and `13`); the status lines it prints at those two
+  stops have the new words.
+- Undo and redo put the view back: Ctrl+Z shows the lines and columns
+  that were in view before the step, Ctrl+Y those that were in view
+  after it. Before, they only brought the cursor into view by the
+  smallest move, so a step that had moved the view sideways left it
+  there. It was found after a replace all in a Rust file at zoom 2: the
+  longer word took the view one column to the right, and after Ctrl+Z a
+  `}` at the start of a line was not drawn, though the text was whole.
+  A step made while the view was away from the cursor is still shown at
+  the cursor. What four demos print at stops after an undo names other
+  lines in view (`replace.sh`, `split.sh`, `minimap.sh` and
+  `typing-help.sh`), and seven pictures were taken again (`replace/04`
+  to `07`, `11` and `12`, `split/12`).
+
 ### Known gaps
 
 `FEATURES.md` has the full list. The ones that matter most:
@@ -791,14 +835,26 @@ window is in use.
 
 - **Files.** No Open inside the editor: a file outside the tree's folder
   can only be named on the command line. No Save All, and no way to bring
-  back a tab closed without saving.
+  back a tab closed without saving. Nothing notices that a file changed
+  on disk, and a save does not look first: lines another program added
+  to an open log since it was opened are gone after Ctrl+S, without a
+  word. A UTF-8 file caught with half a character at its end, as a log
+  can be while it is written, is read as Latin-1 and stays so until it
+  is opened again.
 - **Tabs.** They cannot be reordered. Two files of the same name, or
-  several unnamed texts, cannot be told apart by their tabs.
+  several unnamed texts, cannot be told apart by their tabs. The
+  question before an unsaved tab is closed takes Ctrl+W, the cross or
+  Ctrl+S: Esc only withdraws it, `n` and Enter are typed into the text,
+  and fast clicks on the cross never close the tab. At zoom 3 and 4,
+  and at zoom 2 in a window under some 800 pixels wide, it is still cut
+  off before its end.
+- **Mouse.** A click on the right half of the last whole column moves
+  the view one column to the left, and a click on the line cut off at
+  the bottom puts the cursor on the line above.
 - **File tree.** It does not watch the disk (Ctrl+B twice reads it again),
   has no keyboard control, and cannot be widened or pointed at another
   folder: `minicode some-folder` is still refused.
-- **Undo.** It brings the cursor back into view but does not put the scroll
-  position back. The history goes when a tab is closed and is not kept
+- **Undo.** The history goes when a tab is closed and is not kept
   between runs.
 - **Session.** It is written only on an ordinary quit, there is one for the
   user and not one per folder, and it does not hold unsaved changes, texts
@@ -836,8 +892,10 @@ window is in use.
   At most 1,000 lines of a file are listed, and the search stops at
   20,000 lines in all. A file is read whole, and one over 256 MB is left
   out. A pattern that does not come to an end on one line of megabytes
-  (see above) holds up the files after it. The panel cannot be resized
-  and is not part of the session.
+  (see above) holds up the files after it. A file with unsaved changes
+  that is also in the folder under a link with another name is searched
+  under that name as it is on disk. The panel cannot be resized and is
+  not part of the session.
 - **Quick opener.** Every key looks through all the files again on the
   window's thread: 1 to 14 ms with 20,000 files, 17 to 57 ms with
   200,000. What it leaves out comes from git's files only and cannot be

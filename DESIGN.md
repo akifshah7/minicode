@@ -293,6 +293,21 @@ never existed. The copy shares all of the rope the step did not touch, so
 a step costs a few kilobytes (measured below), and no text is copied aside
 to remember it, however much the step removed.
 
+The view goes back with them. A step remembers the first line and the
+first column shown before it and after it (`Step::before_scroll`,
+`after_scroll`), and undo and redo scroll there (`Editor::return_view`)
+before anything else is asked about the cursor. Only when the cursor is
+not in view there, because the view had been moved away from it when the
+step was made, is the cursor brought into view as after any other move.
+(Before, undo only brought the cursor into view, by the smallest move from
+wherever the view was. A step that had moved the view sideways left it
+there: replace all with a longer word at zoom 2, where 20 columns fit,
+moved it one column, and after Ctrl+Z every line was drawn without its
+first character, which showed as a `}` gone from a line that had nothing
+else.) A cursor that is in view is left where it is, also within four
+columns of an edge, where a click may have put it: the view is what it
+was, not what the keyboard would make of it.
+
 **Where one step ends and the next begins.** Every editing command is a step
 of its own, except that it is added to the step before it when all of these
 hold:
@@ -403,6 +418,20 @@ lines or columns each tick covers; held still it carries on to the end of the
 text or line. Leftwards it goes column by column, without the return to
 column 0 that Home makes.
 
+A press is no drag until the mouse has moved. The drag keeps which half
+of which cell the button went down on (`Drag::Text::still`,
+`App::half_cell`), and until the mouse is somewhere else neither a move
+nor a tick does anything: within one half of a cell the mouse points at
+the same gap and the same character, so nothing is lost by it. It
+matters where the press itself moves the view or is outside the whole
+lines and columns: on the right half of the last whole column, on the
+part of a column between that and the minimap, and on the line cut off
+at the bottom. (Before, a button held there for one tick, or let go a
+pixel from where it went down, selected the next character, and one
+more for every 50 ms it was held; on the cut-off line, a line each
+tick. The next key typed took the place of what was selected. A click
+in a script has no tick in it, so no script showed it.)
+
 Copy and cut with nothing selected take the cursor's whole line with its line
 break (the last line of the file gets one). The editor remembers that its
 last copy was such a line; while the clipboard still holds that same text,
@@ -457,6 +486,15 @@ Two things that look like a second request are not one: the repeats of a
 held Ctrl+W or Ctrl+Q are dropped in `sdl.rs`, and the second click of a
 double click on a cross only asks again. Quitting asks about unsaved changes
 in any tab and names the tabs.
+
+Both questions say what to press first and name the file last: `Ctrl+W
+again closes without saving, Ctrl+S saves app.ini`, `Ctrl+Q again quits
+without saving b.txt, c.txt`. The status line cuts a note that is too long
+at its end, and at zoom 2 the window as it opens has 60 cells for one. (The
+question used to start with `Unsaved changes in app.ini:` and was 80
+characters long: at zoom 2 it ended in `Ctrl+W again cl...`, which left the
+user to guess, and the `n` that was guessed went into the file.) Now 49
+characters come before the name, and a name that is too long loses its end.
 
 A file is open in at most one tab. Two tabs on one file would each hold a
 copy and the later save would wipe out the earlier one, so a file named
@@ -2449,6 +2487,11 @@ Ctrl held: a second and a third cursor with typing, Backspace, Delete,
 Enter and undo at all of them and both bars counted in the picture; a
 word, a line and a dragged selection added, the last grown into its
 neighbours and back; the mouse moved a pixel between press and release;
+a button held, and moved a pixel, on the part of a column at the right
+edge, on the last whole column and on the line cut off at the bottom,
+after which nothing may be selected or scrolled and a letter typed must
+go in without taking the place of another, and a drag begun in that
+part of a column, which must scroll as soon as the mouse has moved;
 a cursor put over 100 lines from the first, in either order, where the view
 must stay through typing, undo and redo; two cursors either side of a
 line break brought together by Backspace, by Delete and by Home, after
@@ -2459,7 +2502,11 @@ triple clicks, and a selection dragged up to another, each of which
 must be one selection from the moment the two touch; Esc; and a drag in a text that was edited under it, which must
 select nothing. In the editor, which
 selection the view follows is checked through moves, typing, selections
-that become one, edits that run into each other, undo and redo. For
+that become one, edits that run into each other, undo and redo; and
+that undo and redo put the view back: sideways after typing near the
+right edge, up after a paste of 30 lines, from wherever the view was
+moved to since, with a cursor that is near an edge left there, and to
+the cursor when the view was away from it before the step. For
 Ctrl+D: text that lies across itself, selected at the start, in the
 middle and at the end of runs of `a` of several lengths, where the places
 that run into a selection or touch one must be passed over; a cursor in
@@ -2644,7 +2691,9 @@ with changes few and many, in trees up to three nodes high, for what it
 shares with the old text and for the shape of its tree. The app is
 driven through replacing by keys and clicks: one hit and all of them,
 undo and redo from the bar, groups, empty hits, a pattern that cannot be
-read, and a text of 1.4 MB in which replacing is stopped by a key and
+read, a first hit near the right edge at zoom 2 replaced by a longer
+word, where undo must leave the lines starting at their first column,
+and a text of 1.4 MB in which replacing is stopped by a key and
 then left to finish. For find in the whole folder, the thread is run on
 real folders and left to finish: the order of the files, the options, a
 program, a picture, a UTF-16 file, which is searched, and one cut off

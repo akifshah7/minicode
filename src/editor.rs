@@ -205,6 +205,11 @@ struct Step {
     log: Vec<pane::Change>,
     before_panes: Option<Box<[pane::View; 2]>>,
     after_panes: Option<Box<[pane::View; 2]>>,
+    /// The first line and the first column shown, in the pane that had
+    /// the keys, before the step and after it: undo and redo put the
+    /// view back there, so that what was in view is in view again.
+    before_scroll: (usize, usize),
+    after_scroll: (usize, usize),
     /// When the last edit in the step was made, on the editor's clock.
     at_ms: u64,
 }
@@ -975,6 +980,7 @@ impl Editor {
                 pane::join(&mut last.log, log);
                 last.log.shrink_to_fit();
                 last.after_panes = panes;
+                last.after_scroll = (self.top, self.left);
                 last.after_version = version;
                 last.after_sels = sels;
                 last.after_main = main;
@@ -990,6 +996,7 @@ impl Editor {
         let before_main = self.main;
         let before_pairs = self.pairs.clone();
         let before_panes = self.views();
+        let before_scroll = (self.top, self.left);
         change(self);
         let mut log = std::mem::take(&mut self.log);
         log.shrink_to_fit();
@@ -1019,12 +1026,15 @@ impl Editor {
             log,
             before_panes,
             after_panes: self.views(),
+            before_scroll,
+            after_scroll: (self.top, self.left),
             at_ms: self.now_ms,
         });
     }
 
-    /// Takes back the last step: the text and the selections are again
-    /// what they were before it. False when there is nothing to take back.
+    /// Takes back the last step: the text, the selections and the view
+    /// are again what they were before it. False when there is nothing
+    /// to take back.
     pub fn undo(&mut self) -> bool {
         let Some(mut step) = self.undo.pop_back() else {
             return false;
@@ -1042,7 +1052,7 @@ impl Editor {
         self.main = step.before_main;
         self.pairs = step.before_pairs.clone();
         self.sealed = true;
-        self.reveal_cursor();
+        self.return_view(step.before_scroll);
         // The panes as they were when the step was taken back, for when
         // it is done again, and as taking it back has left them.
         step.after_panes = panes;
@@ -1073,11 +1083,25 @@ impl Editor {
         self.main = step.after_main;
         self.pairs = step.after_pairs.clone();
         self.sealed = true;
-        self.reveal_cursor();
+        self.return_view(step.after_scroll);
         step.before_panes = panes;
         step.after_panes = self.views();
         self.undo.push_back(step);
         true
+    }
+
+    /// Puts the view where a step of undo found it or left it. Had the
+    /// view been moved away from the cursor then, the cursor is brought
+    /// into view as well: what was taken back or done again is to be
+    /// seen.
+    fn return_view(&mut self, (top, left): (usize, usize)) {
+        self.scroll_to(top, left);
+        let (line, col) = self.line_col(self.cursor().head);
+        let lines = self.top..self.top + self.rows.max(1);
+        let columns = self.left..self.left + self.cols.max(1);
+        if !lines.contains(&line) || !columns.contains(&col) {
+            self.reveal_cursor();
+        }
     }
 
     /// Makes every line end of the file CR LF, or every one LF, as one
@@ -4051,6 +4075,66 @@ mod tests {
         ed.scroll_to(0, 0);
         ed.redo();
         assert_eq!(ed.top, 91);
+    }
+
+    #[test]
+    fn undo_and_redo_put_the_view_back_where_it_was() {
+        // 100 lines of 60 characters, in a view of 10 lines and 40 columns.
+        let lines: String = (0..100)
+            .map(|n| format!("line {n:02} {}\n", "x".repeat(52)))
+            .collect();
+        let mut ed = editor(&lines);
+        let at = |line: usize, col: usize| line * 61 + col;
+
+        // Sideways: typing near the right edge takes the view along.
+        ed.scroll_to(20, 0);
+        ed.select(at(25, 30), at(25, 30));
+        keys(&mut ed, "0123456789");
+        assert_eq!((ed.top, ed.left), (20, 5));
+        ed.undo();
+        assert_eq!((ed.top, ed.left), (20, 0), "as before the typing");
+        assert_eq!(ed.cursor().head, at(25, 30));
+        ed.redo();
+        assert_eq!((ed.top, ed.left), (20, 5), "as after it");
+        ed.undo();
+
+        // Up and down: a paste of 30 lines takes the view down.
+        ed.select(at(22, 0), at(22, 0));
+        ed.insert(&"new\n".repeat(30));
+        assert_eq!((ed.top, ed.left), (43, 0));
+        // From wherever the view has been moved to since.
+        ed.scroll_to(90, 10);
+        ed.undo();
+        assert_eq!((ed.top, ed.left), (20, 0));
+        ed.scroll_to(0, 0);
+        ed.redo();
+        assert_eq!((ed.top, ed.left), (43, 0));
+        ed.undo();
+
+        // A cursor in view near an edge, where a click put it, stays
+        // there: the view does not move to keep columns clear of it.
+        ed.scroll_to(20, 3);
+        ed.select(at(25, 41), at(25, 41));
+        keys(&mut ed, "y");
+        assert_eq!((ed.top, ed.left), (20, 7));
+        ed.undo();
+        assert_eq!((ed.top, ed.left), (20, 3));
+    }
+
+    #[test]
+    fn undo_shows_the_cursor_when_the_view_was_somewhere_else_before_the_step() {
+        let lines: String = (0..100).map(|n| format!("line {n}\n")).collect();
+        let mut ed = editor(&lines);
+        // The cursor is on line 5 and the view was moved away from it:
+        // what is typed brings the view to the cursor.
+        ed.select(40, 40);
+        ed.scroll_to(60, 0);
+        keys(&mut ed, "x");
+        assert_eq!(ed.top, 5);
+        ed.scroll_to(80, 0);
+        ed.undo();
+        assert_eq!(ed.line_col(ed.cursor().head).0, 5);
+        assert_eq!(ed.top, 5, "not at line 60, where line 5 cannot be seen");
     }
 
     /// Not part of the normal run: how long it takes to put a view back.

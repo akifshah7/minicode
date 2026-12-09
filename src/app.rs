@@ -120,12 +120,15 @@ enum Drag {
     /// `kept` is what was selected before and stays beside it: every
     /// selection there was for a Ctrl+click, none for any other. All of
     /// these are places in the text numbered `version`; once the text
-    /// is another, the drag is over.
+    /// is another, the drag is over. `still` is the half of a cell the
+    /// button went down on, until the mouse leaves it: so long the press
+    /// is a click, which selects no more and scrolls nothing.
     Text {
         origin: Range<usize>,
         unit: Unit,
         kept: Vec<Selection>,
         version: u64,
+        still: Option<(i32, i32)>,
     },
     /// Dragging a scroll bar thumb, held `grab` pixels from its start.
     VBar {
@@ -1590,9 +1593,21 @@ impl App {
         !self.blink || (self.now_ms.saturating_sub(self.last_input_ms) / BLINK_MS).is_multiple_of(2)
     }
 
+    /// Which half of which cell of the text area a pixel is in, counted
+    /// from the top left of the area: a mouse that stays in one points
+    /// at the same gap between characters and at the same character.
+    fn half_cell(&self, x: i32, y: i32) -> (i32, i32) {
+        let lay = self.layout();
+        (
+            (2 * (x - lay.text_x)).div_euclid(self.cell_w()),
+            (y - lay.text.y).div_euclid(self.line_h()),
+        )
+    }
+
     /// A text selection is being dragged with the mouse outside the whole
     /// lines and columns in view. A line cut off by the bottom edge counts
-    /// as outside, so that dragging onto it brings it in.
+    /// as outside, so that dragging onto it brings it in. A button that
+    /// went down out there is no drag until the mouse has moved.
     fn autoscrolling(&self) -> bool {
         let lay = self.layout();
         let ed = self.editor();
@@ -1602,7 +1617,8 @@ impl App {
             ed.cols as i32 * self.cell_w(),
             ed.rows as i32 * self.line_h(),
         );
-        matches!(self.drag, Drag::Text { .. }) && !whole.contains(self.mouse.0, self.mouse.1)
+        matches!(self.drag, Drag::Text { still: None, .. })
+            && !whole.contains(self.mouse.0, self.mouse.1)
     }
 
     // ---- input ------------------------------------------------------------
@@ -2215,8 +2231,11 @@ impl App {
         if self.tabs[index].doc.modified && !(armed && index == self.active) {
             self.switch_to(index);
             self.close_armed = true;
+            // What to press comes first and the name last: the window as
+            // it opens has 60 cells for this at zoom 2, and a line that
+            // is too long is cut at its end.
             self.warn(format!(
-                "Unsaved changes in {}: Ctrl+S saves, Ctrl+W again closes it without saving",
+                "Ctrl+W again closes without saving, Ctrl+S saves {}",
                 self.tabs[index].doc.name()
             ));
             return;
@@ -3230,7 +3249,7 @@ impl App {
         }
         self.quit_armed = true;
         if unsaved == [self.active] {
-            self.warn("Unsaved changes: Ctrl+S saves, Ctrl+Q again quits without saving");
+            self.warn("Ctrl+Q again quits without saving, Ctrl+S saves");
             return;
         }
         // Ctrl+S would save only the tab in front, so the others are named.
@@ -3243,7 +3262,7 @@ impl App {
             names.push(format!("{} more", unsaved.len() - 3));
         }
         self.warn(format!(
-            "Unsaved changes in {}: Ctrl+Q again quits without saving",
+            "Ctrl+Q again quits without saving {}",
             names.join(", ")
         ));
     }
@@ -3368,6 +3387,7 @@ impl App {
                 unit,
                 kept,
                 version: self.editor().doc.version(),
+                still: Some(self.half_cell(x, y)),
             };
             self.select_towards(at);
             self.editor_mut().reveal_cursor_at_mouse(false);
@@ -3382,7 +3402,16 @@ impl App {
         let lay = self.layout();
         match self.drag {
             Drag::None => {}
-            Drag::Text { unit, .. } => {
+            Drag::Text { unit, still, .. } => {
+                // The press may have moved the view, and then the mouse
+                // is over other text than it went down on without
+                // having moved.
+                if still == Some(self.half_cell(x, y)) {
+                    return;
+                }
+                if let Drag::Text { still, .. } = &mut self.drag {
+                    *still = None;
+                }
                 let at = self.offset_at_pixel(x, y, unit != Unit::Char, within_view);
                 self.select_towards(at);
                 self.editor_mut().reveal_cursor_at_mouse(!within_view);
@@ -3431,6 +3460,7 @@ impl App {
             unit,
             kept,
             version,
+            ..
         } = &self.drag
         else {
             return;
@@ -5582,7 +5612,7 @@ mod tests {
         typed(&mut app, "x");
         key(&mut app, Key::Char('q'), CTRL);
         assert!(!app.quit);
-        assert!(app.message.starts_with("Unsaved changes"));
+        assert!(app.message.starts_with("Ctrl+Q again quits without saving"));
         key(&mut app, Key::Left, NONE);
         assert!(app.message.is_empty());
         app.handle(Event::CloseRequest);
@@ -7037,6 +7067,83 @@ mod tests {
     }
 
     #[test]
+    fn a_click_held_at_the_right_edge_is_not_a_drag() {
+        let lay = app(&long_text()).layout();
+        // Line 19 is 198 characters long, 62 whole columns of it in view.
+        let whole = lay.text_x + 62 * 8;
+        assert!(whole < lay.text.right(), "part of a column is in view");
+        // In that part of a column, and on the right half of the last
+        // whole one: held still, and let go a pixel from the press.
+        for x in [whole + 1, whole - 3] {
+            for jitter in [0, 1] {
+                let mut app = app(&long_text());
+                let (_, y) = app.cell_to_pixel(19, 3).unwrap();
+                press_at(&mut app, (x, y));
+                let (at, left) = (where_is(&app), app.editor().left);
+                assert_eq!(at, (19, 63), "after the last whole column");
+                assert_eq!(app.wait_ms(), None, "at {x}: nothing to scroll for");
+                hold(&mut app, 5);
+                app.handle(Event::MouseMove {
+                    x: x + jitter,
+                    y: y + jitter,
+                });
+                hold(&mut app, 5);
+                assert_eq!(selection(&app), "", "at {x}, moved by {jitter}");
+                assert_eq!((where_is(&app), app.editor().left), (at, left));
+                release(&mut app);
+                typed(&mut app, "X");
+                let line = text(&app).lines().nth(18).unwrap().to_string();
+                assert_eq!(line.len(), 199, "nothing was typed over");
+                assert_eq!(line.find('X'), Some(62));
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_held_on_the_line_cut_off_at_the_bottom_is_not_a_drag() {
+        let mut app = app(&long_text());
+        let lay = app.layout();
+        let rows = app.editor().rows;
+        let y = lay.text.y + rows as i32 * 16 + 4;
+        assert!(y < lay.text.bottom(), "part of a line is in view");
+        press_at(&mut app, (100, y));
+        let at = where_is(&app);
+        assert_eq!(app.wait_ms(), None);
+        hold(&mut app, 5);
+        app.handle(Event::MouseMove { x: 101, y: y + 1 });
+        hold(&mut app, 5);
+        assert_eq!(selection(&app), "");
+        assert_eq!((where_is(&app), app.editor().top), (at, 0));
+        release(&mut app);
+        let before = text(&app).len();
+        typed(&mut app, "X");
+        assert_eq!(text(&app).len(), before + 1, "nothing was typed over");
+    }
+
+    #[test]
+    fn a_drag_begun_at_the_edge_scrolls_once_the_mouse_has_moved() {
+        let mut app = app(&long_text());
+        let lay = app.layout();
+        let x = lay.text_x + 62 * 8 + 1;
+        let (_, y) = app.cell_to_pixel(19, 3).unwrap();
+        press_at(&mut app, (x, y));
+        let left = app.editor().left;
+        // Down the same part of a column to the next line, which is 8
+        // characters long.
+        app.handle(Event::MouseMove { x, y: y + 16 });
+        assert_eq!(app.wait_ms(), Some(AUTOSCROLL_MS));
+        assert_eq!(where_is(&app), (20, 9));
+        assert_eq!(selection(&app).len(), 198 - 62 + 1 + 8);
+        // And back: the line goes on past the edge, and so does the drag.
+        app.handle(Event::MouseMove { x, y });
+        hold(&mut app, 3);
+        assert!(app.editor().left > left, "left is {}", app.editor().left);
+        assert!(!selection(&app).is_empty());
+        release(&mut app);
+        assert_eq!(app.wait_ms(), None);
+    }
+
+    #[test]
     fn resizing_keeps_everything_in_range() {
         let mut app = app(&long_text());
         key(&mut app, Key::End, CTRL);
@@ -7423,7 +7530,7 @@ mod tests {
         assert_eq!(app.tab_line(), "[a.txt *]  b.txt  c.txt");
         assert_eq!(
             app.message,
-            "Unsaved changes in a.txt: Ctrl+S saves, Ctrl+W again closes it without saving"
+            "Ctrl+W again closes without saving, Ctrl+S saves a.txt"
         );
         assert!(app.alarm);
         // Anything else in between cancels the request.
@@ -7447,7 +7554,7 @@ mod tests {
         click_tab(&mut app, 1);
         click_close(&mut app, 2);
         assert_eq!(app.tab_line(), "b.txt  [c.txt *]");
-        assert!(app.message.starts_with("Unsaved changes in c.txt"));
+        assert!(app.message.ends_with("Ctrl+S saves c.txt"));
         // A request for one tab does not confirm closing another.
         click_close(&mut app, 1);
         assert_eq!(app.tab_line(), "[c.txt *]");
@@ -7475,7 +7582,7 @@ mod tests {
             });
         }
         assert_eq!(app.tab_line(), "[a.txt *]  b.txt");
-        assert!(app.message.starts_with("Unsaved changes in a.txt"));
+        assert!(app.message.ends_with("Ctrl+S saves a.txt"));
         click_close(&mut app, 1);
         assert_eq!(app.tab_line(), "[b.txt]");
 
@@ -7492,6 +7599,47 @@ mod tests {
     }
 
     #[test]
+    fn what_to_press_about_unsaved_changes_fits_the_status_line_at_zoom_2() {
+        // The window as it opens, 1000 pixels wide: at zoom 2 the status
+        // line has 62 cells and keeps one free at either end.
+        let shown = |app: &App| {
+            let room = (app.layout().status.w / app.cell_w()) as usize - 2;
+            assert_eq!(room, 60);
+            cut_to(&app.message, room)
+        };
+        let mut app = app_with(&["app.ini", "b.txt", "a-long-name-for-a-config-file.toml"]);
+        app.handle(Event::Resize { w: 1000, h: 700 });
+        app.set_scale(2);
+        typed(&mut app, "x");
+        key(&mut app, Key::Char('w'), CTRL);
+        assert_eq!(
+            shown(&app),
+            "Ctrl+W again closes without saving, Ctrl+S saves app.ini"
+        );
+        key(&mut app, Key::Char('q'), CTRL);
+        assert_eq!(
+            shown(&app),
+            "Ctrl+Q again quits without saving, Ctrl+S saves"
+        );
+        // A name too long for the line loses its end, not what to press.
+        key(&mut app, Key::Tab, CTRL_SHIFT);
+        typed(&mut app, "x");
+        key(&mut app, Key::Char('w'), CTRL);
+        assert_eq!(
+            shown(&app),
+            "Ctrl+W again closes without saving, Ctrl+S saves a-long-n..."
+        );
+        // And so do the names of the tabs that a quit would lose.
+        key(&mut app, Key::Tab, CTRL);
+        key(&mut app, Key::Tab, CTRL);
+        key(&mut app, Key::Char('q'), CTRL);
+        assert_eq!(
+            shown(&app),
+            "Ctrl+Q again quits without saving app.ini, a-long-name-fo..."
+        );
+    }
+
+    #[test]
     fn quitting_asks_about_unsaved_changes_in_any_tab() {
         let mut app = app_with(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
         key(&mut app, Key::Tab, CTRL);
@@ -7499,10 +7647,7 @@ mod tests {
         key(&mut app, Key::Tab, CTRL);
         key(&mut app, Key::Char('q'), CTRL);
         assert!(!app.quit, "the unsaved tab is not the one in front");
-        assert_eq!(
-            app.message,
-            "Unsaved changes in b.txt: Ctrl+Q again quits without saving"
-        );
+        assert_eq!(app.message, "Ctrl+Q again quits without saving b.txt");
         for _ in 0..3 {
             typed(&mut app, "x");
             key(&mut app, Key::Tab, CTRL);
@@ -7510,7 +7655,7 @@ mod tests {
         key(&mut app, Key::Char('q'), CTRL);
         assert_eq!(
             app.message,
-            "Unsaved changes in b.txt, c.txt, d.txt, 1 more: Ctrl+Q again quits without saving"
+            "Ctrl+Q again quits without saving b.txt, c.txt, d.txt, 1 more"
         );
         key(&mut app, Key::Char('q'), CTRL);
         assert!(app.quit);
@@ -7707,7 +7852,7 @@ mod tests {
         key(&mut app, Key::Char('s'), CTRL);
         app.handle(Event::CloseRequest);
         assert!(!app.quit && app.prompt.is_none());
-        assert!(app.message.starts_with("Unsaved changes"));
+        assert!(app.message.starts_with("Ctrl+Q again quits without saving"));
     }
 
     #[test]
@@ -10125,6 +10270,35 @@ mod tests {
         let before = text(&app);
         key(&mut app, Key::Enter, SHIFT);
         assert_eq!(text(&app), before);
+    }
+
+    #[test]
+    fn undoing_a_replace_all_puts_the_view_back_sideways() {
+        // At zoom 2 few columns fit. The first hit is near the right
+        // edge, and what replaces it is longer: the cursor after it is
+        // too near the edge, and the view goes two columns to the right.
+        let mut app = app("");
+        app.set_scale(2);
+        let cols = app.editor().cols;
+        let text = format!("{}lay = 1;\n}}\nlay\n", "#".repeat(cols - 8));
+        let mut app = self::app(&text);
+        app.set_scale(2);
+        replacing(&mut app, "lay", "frame");
+        assert_eq!((selection(&app).as_str(), app.editor().left), ("lay", 0));
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert!(text_of_line(&app, 0).ends_with("frame = 1;"));
+        assert_eq!(app.editor().left, 2);
+        // Taken back, the lines start where they started: the `}` of
+        // the second line is in view again.
+        press_key(&mut app, UNDO);
+        assert_eq!(self::text(&app), text);
+        assert_eq!((selection(&app).as_str(), app.editor().left), ("lay", 0));
+        press_key(&mut app, REDO);
+        assert_eq!(app.editor().left, 2);
+    }
+
+    fn text_of_line(app: &App, line: usize) -> String {
+        text(app).lines().nth(line).unwrap().to_string()
     }
 
     #[test]
