@@ -11,11 +11,13 @@ the clipboard; zlib compresses screenshots. Everything else is in `src/`.
 | `document.rs` | A file: its text, path, encoding and line ends; loading and saving. |
 | `editor.rs` | A document plus cursors and scroll position; every editing and moving command, and the undo history. One per tab. |
 | `editor/assist.rs` | The typing help, as more commands of the editor: brackets and quotes closed and typed over or put around a selection, the indentation of a new line and of a closing bracket, Tab, Shift+Tab and Backspace by the level, Ctrl+/, the bracket pair at the cursor. |
+| `editor/pane.rs` | The second view of a text, for a window split in two panes: the cursors and the scroll position of the pane that does not have the keys, kept on their text while it is edited from the other one, and what a change of the text says about itself so that they can be. |
 | `brackets.rs` | What the typing help asks about the text: where a bracket's partner is, whether a place is code, comment or string, how each language writes a comment. |
 | `tree.rs` | The file tree: a folder's entries as the rows the side panel lists; reading folders as they are opened. |
 | `session.rs` | What is remembered between runs: the session file, written and read, and the files of a session opened again. |
 | `syntax.rs`, `syntax/` | Syntax colouring, the reading: which language a file is in, and one scanner per language (`rust.rs`, `c.rs`, `python.rs`, `json.rs`, `markdown.rs`) that says what each part of a line is. |
 | `colour.rs` | Syntax colouring, the keeping up: the colours of the lines in view after any edit, without reading the whole text again. One per tab. |
+| `minimap.rs` | The minimap: how the lines of a text of any length fit into a column of pixels, where the part on screen is in it, and the picture of the whole text made small, kept from frame to frame and made again a part at a time. One per pane. |
 | `find.rs` | Find and replace in a file: where a piece of text, or what fits a pattern, occurs in a text, searched a slice at a time and kept right through edits; and the text with every such place replaced, made a slice at a time. One per tab. |
 | `regex.rs` | Patterns for the find bar: a pattern read into a program, and the machine that runs the program over a text without ever going back in it. |
 | `folder.rs` | Find in the whole folder, the searching: a thread that goes through the files below a folder, reads each as a tab would, searches it as the find bar would, and sends back the lines that have a hit. |
@@ -25,11 +27,11 @@ the clipboard; zlib compresses screenshots. Everything else is in `src/`.
 | `fuzzy.rs` | The quick opener, the matching: whether a path has the letters that were typed, in order; how good a match it is; and which of its letters they are. |
 | `theme.rs` | The colours of the window: the built-in light and dark themes, and the theme file that changes them. |
 | `settings.rs` | The choices remembered from run to run whatever is opened: which theme is in use, and what the files box of find in the whole folder last searched with. |
-| `app.rs` | The window's contents: the tabs, the tree panel, turning input into editor commands, the file name prompt, the find bar, and drawing everything. |
+| `app.rs` | The window's contents: the tabs, the tree panel, the one or two panes of text, turning input into editor commands, the file name prompt, the find bar, and drawing everything. |
 | `app/results.rs` | Find in the whole folder, in the window: the results panel with its two boxes and four options, its keys and clicks, and opening a line that was found. |
 | `app/opener.rs` | The quick opener and go to line, in the window: the box over the text, the list under it, its keys and clicks, opening a file and going to a line. |
 | `event.rs` | Input as the editor sees it (keys, text, mouse, resize). |
-| `canvas.rs` | A block of pixels with fill and glyph drawing. |
+| `canvas.rs` | A block of pixels with fill and glyph drawing, and a picture copied in or laid over what is there. |
 | `font.rs`, `glyphs.txt` | The built-in 8x16 font, drawn by hand as text art. |
 | `sdl.rs` | The only file that talks to SDL2: window, events, clipboard. |
 | `script.rs` | Script mode: parses commands and feeds them in as events. |
@@ -342,10 +344,17 @@ Replacing every hit of a search (see Find) is one step, whatever the
 number of hits: the step keeps the text from before, as every step does,
 and the new text shares with it whatever no hit was in.
 
+A step also keeps which stretches of the text it replaced, 24 bytes for
+each, and in a split window both panes as they were before and after it.
+Undo and redo do not need them for the text or for the cursors of the
+pane they are pressed in; the other pane of a split window goes by them
+(see Two panes).
+
 The history holds 10,000 steps per tab; past that the oldest are forgotten.
 Measured with every step in a different part of a 5 MB text, which is the
-worst case: 7.7 KB a step, 77 MB for a full history, about 9 µs to make a
-step and 3 µs to undo one. Closing a tab drops its history.
+worst case: 7.9 KB a step, 79 MB for a full history, about 8 µs to make a
+step and 3 µs to undo one; 0.1 KB of a step is the note of what it
+replaced. Closing a tab drops its history.
 
 ## Mouse and clipboard
 
@@ -444,6 +453,360 @@ copy and the later save would wipe out the earlier one, so a file named
 twice on the command line opens once and Save As refuses the name of a file
 that is open in another tab. Paths are compared after resolving symlinks and
 `..`, also for files that do not exist yet.
+
+## Two panes
+
+Ctrl+\ splits the window into two panes side by side, and Ctrl+\ again
+makes it whole. Each pane shows the text of a tab: at first both the
+one that was in front, one file seen twice, and from then on each the
+one that was last picked in it. Each pane has its own row of tabs, its
+own cursors and selections, its own scroll position both ways, its own
+line numbers and scroll bars. The find bar, the results panel and the
+status line below them belong to the window and run across both; the
+quick opener hangs in the middle of both. Each pane has half the width
+that the file tree leaves, with a line of one pixel between them, from
+the top of the tabs down.
+
+One pane has the keys. Its cursor line is picked out, in the text and
+among the line numbers, and its cursors are the cursor's colour and
+blink. The other pane's cursors are in the colour of the line numbers
+and stand still, and its cursor line is not picked out, so a look
+tells which pane a key will go to. F6 gives the other pane the keys.
+So does a click in it, which is then a click like any other, on the
+text, a line number or a scroll bar of that pane. The wheel moves the
+pane the mouse is over and leaves the keys where they are.
+
+**One editor, two views.** An `Editor` is a document with its cursors
+and its scroll position, and every command, 4,000 lines of them, is
+written for those. That stays as it is. The editor's own `sels`, `top`
+and `left` are those of the pane that has the keys; those of the other
+pane wait beside them in a `View` (`editor/pane.rs`), and
+`Editor::flip` makes the two change places. No command knows of panes,
+and the text, the undo history, the colouring and the find bar's hits,
+which belong to the text and not to a view of it, are there once. Two
+editors on one shared document would have had to share all of those,
+and every command would have had to say which of two views it meant.
+
+The window does the same. `App::layout` gives the parts of the pane
+that has the keys where the one text area used to be, so that clicks,
+drags, dragging past an edge and the places a script names go on as
+they were written; the other pane is one more rectangle
+(`Layout::beside`). To draw the other pane, or to turn the wheel over
+it, the app lets the two change places, does what it does for the pane
+that has the keys, and changes them back (`App::in_other_pane`): the
+text of a pane is drawn by one piece of code (`draw_pane`), twice.
+
+Which pane an editor's own cursors are those of is kept in the editor,
+and `App::sync_view`, which runs before every event and every drawing
+anyway, flips a tab that comes to the front with the other pane's view
+in its hands. So every tab has its two views, each on its side,
+whatever was done in other tabs meanwhile. A tab that was never in two
+panes gets its second view when it is first needed, as a copy of the
+first.
+
+**A tab for each pane.** The tabs are one list, the open files, and
+both rows show all of it; what a pane has of its own is which of them
+it shows and how far its row is moved. `App::active` and
+`App::tab_scroll` are those of the pane that has the keys, as they
+were the window's, and those of the other pane wait in `App::aside`.
+When the keys change panes, or the other pane is drawn, the two sets
+change places (`swap_panes`), and everything written for "the active
+tab" is then about that pane's: switching tabs, opening a file,
+closing, saving, the tree's mark, the status line. So a tab switch
+changes one pane because it never knew of two. A click in the other
+pane's row gives that pane the keys first and is then a click on a
+tab like any other.
+
+Separate lists of tabs, one for each pane, would have let a file be
+closed in one pane and stay open in the other. They would also have
+needed a second list wherever tabs are counted, saved in the session
+or named by a script, for something that was not asked for: with one
+list, Ctrl+W closes the file, in both panes, and a pane that showed it
+goes to the tab that takes its place.
+
+A tab that both panes have shown has its two views, each on its side,
+whatever was shown since: a pane that comes back to it finds its own
+place. A tab that only one pane has shown has one view and no second
+(`Editor::show_in`): it is where it was left, in whichever pane it is
+shown next, and the second view is made, as a copy, when both panes
+show it at once. Without that rule a file opened in the right pane
+would have had a view for the left one that nobody ever saw, at its
+first line, and making the window whole from the left would have gone
+back to it.
+
+**Split and whole.** The new pane is the right one, starts as the pane
+it was split from, on the same tab, and gets the keys. Making the
+window whole keeps the pane that has the keys and the tab it shows, in
+every tab with two views the view of that side, and forgets the
+others; split again, both panes start from what is there.
+
+**The waiting view stays on its text.** Its cursors are places in the
+text, and the text changes under them. Nothing changes the text without
+saying what exactly it did, as a `Change` (`editor/pane.rs`): the
+stretches that were replaced, each with where it was, how much went
+and how much came (`Put`), or lines that changed places (`Swap`). The
+waiting view goes by that. A place before a stretch stays, a place
+after it moves by as much as the text grew. A cursor goes with the
+character after it, so that a line break typed at the start of its
+line takes it down with the line; what is selected does not grow by
+what is typed at either end of it. A place inside a stretch that was
+replaced has lost its text, and keeps its line and its column as far
+as what took the stretch's place has them. The first line shown is
+kept as the place where that line starts and moved in the same way, so
+that lines put in above a pane change its line numbers and not what it
+shows. Cursors that a change brings to one place become one at once.
+
+The commands say what they do in their own terms. Typing, pasting and
+deleting at several cursors is one change of as many stretches
+(`Editor::change_all`). Tab, Shift+Tab and Ctrl+/ write their lines
+anew in one piece and give the few bytes that came or went in each
+(`change_by`), so a cursor in such a line stays with its character.
+Replacing every hit puts a whole new text in place and gives every hit
+as a stretch (`change_whole`); the search makes that list as it makes
+the text. Ctrl+Shift+D gives each copy as put in above the line after
+its block, so that the block stays the one it was, and under a last
+line without a line break as put in after every place at the end of
+that line (`Change::Under`). Alt+Up and Alt+Down give two stretches of
+lines that changed places (`Editor::swap`): a place in either goes
+with its line, and a selection that ends at the start of a line goes
+with the line break before it.
+
+An earlier version compared the text before and after wherever a whole
+text was put in place (undo, redo, every hit replaced, copied lines)
+and took what the two did not share as one stretch. Among lines that
+are the same that is a guess: a line pasted above four equal lines and
+taken back was, for the comparison, the last of them going, and a
+cursor in that last one came to stand in the line after it. Nothing is
+compared any more.
+
+**Undo and redo** put a whole text back. Every step of undo keeps its
+changes, in order (`Step::log`), and the waiting view is taken back
+over them, last first and each the other way round (`Change::undone`),
+or forth over them for redo. A run of typing is one change in the log,
+not one for every letter (`pane::join`). The log costs 24 bytes for
+every place a step changed, which for a step that replaced 480,000
+hits in 30 MB is 11.5 MB beside the text the step keeps anyway.
+
+That is exact for whatever a step left in the text. What it took away,
+it took to one spot: the cursors that were in deleted lines all stand
+where the lines were, and when undo brings the lines back, no change
+says which of them was where. So a step also keeps both panes as it
+found them and as it left them (`before_panes`, `after_panes`), and
+undo asks of the waiting pane whether it is still as the step left it.
+If it is, it is again as the step found it, with its cursors, its
+selections and its scroll position, which is right whatever the step
+did. If it was moved since, it goes by the changes. The cursors and
+the scroll position are asked about apart, so that a pane that was
+only scrolled since has its cursors back. Undo then notes how it found
+the panes and how it leaves them, and redo does all of this the other
+way round.
+
+The history is the tab's, one for both panes. Ctrl+Z in either pane
+takes back the last step, whichever pane made it; the cursors of the
+pane it is pressed in go to where the step was, as they always did.
+Going to the other pane ends a run of typing.
+
+**What belongs to the text shows in both.** The colours and the marks
+of the find bar are drawn in both panes when both show the file;
+Enter and F3 step in the pane that has the keys, and the status line
+gives the place of its cursor. The bracket at the cursor is picked out
+there only. The find bar searches one file, that of the pane with the
+keys: going to a pane that shows another file is a tab switch to the
+search, which forgets the hits of the file it leaves and starts on the
+other from its top. The colours of both files are read ahead at every
+tick.
+
+**Measured**, release build, `demo/split.sh` run five times: in a
+30 MB Rust file in a window of 1000x700, one pane at line 10 and the
+other at the last of 1.2 million lines, a line typed a key at a time
+into each. A frame with both panes took 0.5 to 0.85 ms on average
+and 0.8 to 1.7 ms at most, and read at most 3.8 KB of text; with one
+pane a frame takes 0.3 to 0.5 ms (see Syntax colouring). The three
+undos of that run are among its frames. In one more run on that file,
+not part of the demo, every `total` was replaced with the other pane
+at the end (480,000 hits, 74 ms from the key until the new text was in
+place), that was undone and redone, and all of the text was deleted
+and brought back: no key took longer than 2.6 ms to act on, and the
+other pane was at its line after each.
+
+**Limits.** One list of open files for both panes: a tab closed is
+closed in both, and a tab cannot be dragged to the other row. Two
+panes, side by side, each half as wide: no third, none above the
+other, and the line between cannot be dragged. The split is not in the
+session, which keeps the file and the place of the pane that had the
+keys. The find bar searches the file of the pane with the keys only. A place of the waiting view inside text that
+is replaced by other text (a selection typed over, a hit replaced) has
+nothing left to stay on, and keeps its line and column in what came
+instead. Text that was taken away and that undo brings back has the
+waiting pane back in it only if the pane is still as the step left
+it: a cursor that was put on that spot since stays outside what comes
+back, before it if it is the end of a selection and after it if not.
+A selection of the waiting pane that held the line break of a line
+which Alt+Down then made the last line loses it, there being none.
+Ctrl+Z still brings the cursor of the pane it is pressed in to the
+step. The colours of the lower pane
+need everything above it to be read: a comment opened in one pane
+while the other shows the end of the 30 MB file makes the next frame
+read all of it, 100 to 131 ms, and again when it is closed or undone,
+which with one pane happens only on a jump to the end (see Syntax
+colouring). While the find bar or the results panel has the keys, F6
+is dropped like any key that is not theirs. Ctrl+\ is the key that
+types `\` without Shift or AltGr; where the layout has no such key
+there is no other way to split.
+
+## Minimap
+
+Down the right edge of every pane, between the text and its scroll bar,
+the whole file is drawn small, with the part that is on screen marked
+(`minimap.rs`). It shows all of the file at all times and never scrolls:
+a file of any length is fitted into the height the pane has.
+
+**How the lines fit (`Rows`).** A character is one pixel wide, and the
+minimap shows the first 80 columns of every line, so it is 80 pixels
+wide and one more for the line down its left edge; where that is more
+than a fifth of the room a pane has for its text, it is that fifth, and
+a pane with under 100 pixels of room has none. A line has two rows of
+pixels for as long as all the lines fit that way, which is the text as
+it is on screen made eight times smaller each way; one row while they
+fit like that; and in a longer text lines share rows, as many to a row
+as it takes for the last line to be at the bottom. Zoom makes the text
+larger and leaves the minimap as it is.
+
+**The picture (`Picture`).** How dark a pixel is says how much of the
+character is in that part of its cell: the font keeps for every glyph
+how many of its pixels are in its upper and in its lower eight rows
+(`Font::halves`), and a pixel of the minimap is that count times a
+factor, of the one half or of both. Glyphs are thin, so the factor is
+more than their share, or the picture would be too pale to read. The
+colour of a pixel is the colour the character has in the text. A row
+that stands for several lines is made from at most four of them, evenly
+apart, and each of its pixels is their mean, in darkness and, each by
+its darkness, in colour: a row of pixels in a file of 30 MB stands for
+some 1,800 lines, and reading them all for it would cost what reading
+the file costs. Tabs go to the next tab stop, and a character the font
+does not have is as dark as its box.
+
+**The mark.** The rows of the lines on screen have a ground of their
+own: the colour of a scroll bar's thumb, thinned to under half on the
+background, and the colour of a held thumb while the mouse holds the
+mark. There are no new names in the theme file for it. Where lines have
+rows of their own, the mark is those rows. Where they share rows it is
+as high as its share of the file but at least four pixels, and it is
+placed like the thumb of a scroll bar: at the bottom when the view is at
+the end of the file, whatever was added to its height.
+
+**The mouse.** A press in the minimap away from the mark brings the
+mark there by its middle, so a click on a part of the picture puts that
+part in the middle of the screen. A press on the mark takes hold of it
+where it is, and nothing moves before the mouse does. Either way the
+mark then goes with the mouse while the button is held (`Drag::Map`),
+also when the mouse leaves the minimap. The cursor stays where it is,
+as with a scroll bar. In the other pane, the press gives that pane the
+keys first, like any click there. The wheel over a minimap moves its
+pane's text.
+
+**What a line starts inside of.** The colours of a line depend on what
+is open when it starts (see Syntax colouring), and the colouring knows
+that for the lines in view and, a while after a file was opened or
+edited, at a mark every 32 lines. The minimap wants it for lines
+anywhere, at once. It does two things, by how many lines a row stands
+for.
+
+- Fewer than 32, which is every file of up to 32 lines for each row of
+  pixels, some 21,000 lines in a window 700 high: every line is read,
+  one after the other, and each hands on to the next what it leaves
+  open, as the scanners are made to do. The marks are used only to
+  start somewhere, and only those that are sure to be right
+  (`Colouring::sure`: the ones no stale mark comes before). So such a
+  picture is exact whatever the colouring has got to, and it owes the
+  colouring nothing.
+- 32 or more: the lines taken for a row are the lines at the first
+  marks in it, whose states are noted, and nothing at all is read
+  between a mark and a line. The states are taken as they are noted
+  (`Colouring::noted`), without bringing them up to date. Where the
+  colouring has not read yet there are no marks: one line of the row is
+  taken as plain text. And a mark below an edit may still say what was
+  true before it. Both are put right when the colouring has read to the
+  end, which it does in the ticks after: it counts whenever a mark is
+  set or changed (`Colouring::shifts`), and a picture that was made
+  from marks with an older count is made again once nothing is left to
+  read. So is one with a row made without knowing what its lines start
+  inside of, as after a line too long to read.
+
+That second kind is the one thing here that work in the background
+draws: when a big file has been read to its end, its minimap is drawn
+again, in colour. `App::has_work` also counts the colouring of the other
+pane's file now, which the minimap there waits for.
+
+**Made a part at a time.** A picture is kept for each pane and drawn by
+copying it; moving through the file only moves the mark. When the text,
+the colours, the theme or the size of the pane are no longer those it
+was made from, it is made again, and that can mean reading every line
+of a file of 20,000 lines, which is too much for the frame of a key. So
+`Picture::work` takes a budget, counted in lines read. A frame reads
+512 lines for the picture and shows the rows it has not come to as they
+were; every `Tick` after it reads 4,096 more and has the window drawn
+again; and `App::has_work` says so until the picture is whole, so that
+the ticks come at once. The rows that are left show the file as it was
+a moment ago, a line higher or lower. A picture that has nothing to
+show meanwhile, of a tab the pane did not show before or in a theme
+that was not in use, gets 8,192 lines with its frame: a file of up to
+8,000 lines is there at once, a longer one a tick or two later.
+
+Most keys leave the number of lines as it was, and for those the
+picture is not made again but mended (`Picture::aim`): the rope tells
+which lines differ from the text the picture was made from
+(`Rope::common_ends`), the making starts at the row of the first of
+them, and it stops at the first row past them, and past where the
+colouring may set new marks, that starts inside of what it did when it
+was last made. The picture keeps that for every row. From such a row
+on, the lines are the same and start the same, so the rows are the
+same. A letter typed is a row or two; a comment opened runs on to where
+the comment ends. A change that is not done when the next one comes is
+taken up into it: the making goes on from the higher of the two rows
+and may stop only past both.
+
+`App::render_whole` draws a frame with the pictures made to their end.
+`screenshot` uses it, so that a picture taken by a script does not
+depend on how many ticks there were.
+
+**Measured**, in a release build on this machine, in a window of
+1000x700 where the minimap is 654 rows high, on Rust files of 2,000,
+10,000 and 30,000 lines and of 30 MB, each with the build from before
+the minimap and with this one. The two differ by less than two runs of
+one build do, so these are ranges over the four files. Typing a line a
+key at a time, a frame takes 0.27 to 0.38 ms on average where it took
+0.22 to 0.30 ms; copying the picture and laying the mark over it is 20
+to 60 µs of that, and mending the picture after the letter about 10 µs.
+Paging down takes 0.34 to 0.46 ms where it took 0.34 to 0.52 ms. Enter
+thirty times, each of which moves every line below it, takes 0.31 to
+0.46 ms a frame where it took 0.17 to 0.23 ms: each of those frames
+reads its 512 lines for the picture, 13 KB, where a frame read under
+3 KB before. In `demo/minimap.sh`, which does all of this and jumps
+through the file, the frames after the first take 0.29 to 0.41 ms on
+average and 1.3 ms at most, in the 10,000 lines and in the 30 MB alike
+(five runs). The first frame of a file takes 1.6 to 3.3 ms where it
+took 0.8 to 1.1 ms: for 700 lines it reads all 17 KB of them, for
+10,000 lines the first 8,192, and of a file that is longer still a
+line for each row, in the colour of plain text, since nothing of it
+has been read.
+
+**Limits.** There is no key and no setting to hide the minimap: every
+pane with room for it has it, and the text has that much less. It does
+not show the cursor, what is selected or the find bar's hits, and of a
+line only the first 80 columns. Where lines share rows, a row shows at
+most four of its lines and nothing of the others, and in a file with
+32 or more lines to a row those are lines at marks, so a line that
+stands out among its neighbours may not be in the picture at all. In
+such a file the colours follow an edit that changes what lines start
+inside of only when the colouring has read on to its end: at once in a
+window, but in a script only after `hold` has let ticks pass. Of a line
+longer than 4 KB only the start is read, and it is coloured as if it
+were the whole line. While a window is being made taller or shorter, a
+picture of more than 512 lines is whole only when the resizing pauses,
+and is empty below what a frame has made. Zoom does not make the
+minimap larger. The colours of the mark follow those of the scroll bar.
+Only tried under Xvfb, by script and by test, never with a real mouse.
 
 ## File tree
 
@@ -701,7 +1064,9 @@ comment, where the first frame reads everything above it. The rest is done
 when nothing else is going on, 256 KB per `Tick`, with a look for input
 between two slices. This also reads a newly opened file to its end, so
 that a later jump finds the marks there. It changes nothing that is in
-view and causes no redraw.
+view and causes no redraw, but for the minimap of a big file, which is
+drawn again in colour when the file has been read to its end (see
+Minimap).
 
 Nobody reports edits to the colouring. Before each frame it compares the
 text with the copy it kept from the frame before (see Text storage), and
@@ -1800,7 +2165,23 @@ the row that is picked out; `results:text`, `results:case`,
 opener: what its box asks for, the line under the box, and the files in
 view, each by its path with `[` `]` around the letters that were typed
 and `->` before the one that is picked out; `opener:text` is its box and
-`opener:3` the third of its files in view. After every
+`opener:3` the third of its files in view. `panes` prints the panes of the
+window: one, or two with which of them has the keys, and of each the
+lines it shows and where its cursor is; `pane:1` and `pane:2` are the
+middle of the left pane's text and of the right one's, to click on or
+to put the mouse over. A `LINE:COL` is always a place in the pane that
+has the keys, and `tab:2` a tab in its row; `pane:1:tab:2` and
+`pane:2:close:1` are a tab and a close cross in the row of either
+pane, and `tabs` prints both rows of a window that is split. `minimap`
+prints the minimap, of each pane in a window that is split: how many
+pixels wide and high its picture is, how many rows of it a line has or
+how many lines share a row, and which rows are marked for the lines on
+screen. `map:120` is the row of line 120 in the minimap of the pane
+that has the keys, to click on or to drag the mark to, and
+`pane:1:map:120` that row in the minimap of either pane; the line need
+not be in view. A `screenshot` is taken with the pictures in the
+minimaps made to their end, which a frame leaves to the ticks after it
+(see Minimap). After every
 command the bar's search is left to finish, and so is a replacing of
 every hit and a search of the folder, so that what a script prints does
 not depend on how fast it ran. After `folder go-on` a search of the
@@ -1891,6 +2272,94 @@ each, the lines and every end of every selection must be what copying
 the lines in a list gives, and undo must give back the text. In the app
 the key, two cursors on one line, lines picked out by a drag, Ctrl+Z,
 and Ctrl+D without Shift, which must still be the other command.
+For two panes: in the editor, a view that waits while lines are typed,
+broken and deleted above it, below it and in its own line; three
+cursors typing around a cursor of the other pane; undo, redo, copied
+lines and every hit replaced; a line put in above four equal lines and
+taken back, with the other pane's cursor in the last of them, left
+alone and moved in between; a line copied with cursors of the other
+pane at its end, after it and at the end of a text without a line
+break; lines moved down and up under a cursor, a selected line and
+the end of the text; lines indented, made comments and outdented
+under a cursor and a selection; thirty lines deleted from under the
+other pane and brought back, from either pane; a run of typing at
+three cursors taken back with the other pane's cursor right behind
+it; two cursors of the waiting view brought to one place; for 300
+random texts and 60 random edits in each (typing in runs, pasting,
+line breaks, Backspace, Delete, copied, moved and pasted lines, Tab,
+Shift+Tab, every hit of something replaced, undo and redo), the cursor
+of the other pane must still stand before the character it stood
+before and its first line must still be the same line, after every
+edit; for 300 more, the other pane is put on its character and its
+line only after up to 25 such edits, and must be on them after every
+undo back to the start and every redo back to the end; for 200 more,
+with several cursors and selections in both panes and edits that take
+anything away, every undo and every redo must leave the other pane
+exactly as it was at that step; and for 60 more, with every command
+that changes text, the waiting cursors must be places between
+characters in the right order. The search's own test checks that the
+stretches it gives for every hit replaced are all that differs. The
+app is driven by the keys and the mouse: the layout of both panes and
+of their rows of tabs, the picture of each (the same text, the cursor
+line, the two colours of cursor and of the line on the active tab,
+the line between), typing in either with the other one kept in place,
+F6, a click, a double click and a line number in the other pane, the
+wheel over it, a drag that the other pane does not carry on; a file
+of its own in each pane, by Ctrl+Tab and by a click in either row,
+with what is typed and undone in one left out of the other, and the
+picture of two texts side by side; a tab with a place in each pane
+that has shown it, and one that only one pane has shown; tabs closed
+by the cross in either row, the middle button and Ctrl+W, with the
+pane that showed one moved on, and one with unsaved changes asked
+about; twelve tabs with each row moved by itself; the find bar in
+two files; the window made whole from either pane, undo and redo from
+the other pane, a line pasted among equal lines and
+every hit replaced in one pane and taken back, with the cursor of the
+other left alone and clicked elsewhere in between, several cursors
+around a cursor of the other pane, the find bar's marks in both panes,
+and windows down
+to nothing at every zoom with the file tree and the find bar open.
+For the minimap: how lines fit into rows for texts from one line to
+1.2 million and columns of no pixels to 654, where the rows must
+stand for all the lines, in order, and every line must be found in its
+row; the mark of the view in each of the three ways lines fit, from the
+first line to the last, which must come down evenly, end at the bottom
+and give back its line when it is taken hold of; the picture of a short
+text pixel by pixel, with a tab, a character the font does not have, a
+comment, a line longer than the picture and a picture of no width; a
+comment and a string open over several lines; rows of four lines of
+which one has a letter, and two colours on one row; a text of 40,000
+lines before the colouring has read it, half read and read, with how
+little is read for the picture; the lines taken for a row, with and
+without marks among them; a picture made 50 lines at a time, which must
+be the picture made in one go, with and without the colouring having
+read the text; for 8 random texts in four languages and in plain text,
+in pictures with two rows a line, one row, three lines a row and 25
+lines a row, 70 rounds each of one to three random edits (within a
+line, at both ends of a stretch of lines, a line more or fewer) with
+the colouring left anywhere between not having looked and having read
+to the end, and the picture sometimes left half made, after which the
+picture must be the one made from nothing with the text read through;
+60 such edits in a text of 20,000 lines, where it must be the one made
+from nothing with the marks as they are; a letter typed in the middle
+of 10,000 lines in five sizes of picture, which must be done in one go
+and read under 6 KB, and a comment opened and closed there; a comment
+opened near the top and a letter typed far below it before the
+colouring has read on, where the picture must not go by the mark that
+is still as it was; an edit that makes the colouring set a mark one
+line higher, in the row after the edit; and lines of 600,000 bytes.
+Every one of 33 deliberate breakages of this was caught by a test but
+one, which changed nothing. The app is driven through it by the mouse
+and the keys: the layout with the minimap in it, the picture pixel by
+pixel in both themes, the mark going with the wheel, a letter and a
+line typed, zoom; texts of 189 to 3,780 lines; a press beside the mark
+and on it, drags inside and outside the minimap, past both ends, the
+other buttons, the wheel, typing while the mark is held, and a text of
+37,800 lines; a minimap for each pane with two files, a click in the
+one of the other pane, two long files made whole by the ticks, a
+window made narrow while they are being made; and what a frame and the
+ticks after it make of a picture, after a file is opened, after Enter,
+after a letter and after the theme is switched.
 For
 colouring, each scanner is checked against lines with
 the expected colours written under them, and the colours after 500 random
@@ -1988,7 +2457,7 @@ contrast: each kind of text against the background, the line of the cursor
 and the selection. For the session, a project is worked on, quit and started
 again through the same code `main` uses, and the two windows must be drawn
 the same to the pixel. Tests that need files use `scratch/` and remove them.
-Thirteen runs are kept out of the normal run. One needs git: 300 folders
+Fifteen runs are kept out of the normal run. One needs git: 300 folders
 with files, `.gitignore` files and an `info/exclude` made at random, of
 each of which, and of two folders inside it, the thread must list
 exactly the files that `git ls-files --others --exclude-standard` does
@@ -1996,7 +2465,7 @@ exactly the files that `git ls-files --others --exclude-standard` does
 2,419 files and folders left out; four rules broken on purpose, one
 after the other, were each caught by it). Three are
 timing runs for the opener: `... --nocapture fuzzy_timing`,
-`opener_timing` and `listing_timing`. The other nine are timing runs:
+`opener_timing` and `listing_timing`. The other eleven are timing runs:
 300 MB of text with
 `cargo test --offline --release -- --ignored --nocapture big_text`, a
 folder of 100,000 files with `... --nocapture huge_folder`, a full undo
@@ -2006,8 +2475,10 @@ with `... --nocapture place_timing`, colouring in 354 MB of Rust with
 with `... --nocapture typing_help_timing`, find in 29 MB of Rust, as
 text and as patterns, with `... --nocapture find_timing`, the
 pattern machine alone, also over 20 MB of `a`, with
-`... --nocapture regex_timing`, and Ctrl+D in 30 MB with
-`... --nocapture next_place_timing`.
+`... --nocapture regex_timing`, Ctrl+D in 30 MB with
+`... --nocapture next_place_timing`, and lines moved and copied in
+30 MB with `... --nocapture move_lines_timing` and
+`... --nocapture duplicate_lines_timing`.
 
 Not covered by the tests: `sdl.rs` against the real SDL. That was checked by
 hand under `xvfb-run` with `xdotool` (typing, shortcuts, clicks, double and
@@ -2083,7 +2554,16 @@ a line break at its end, Down, Ctrl+D twice, Ctrl+Shift+D twice, a
 character typed, Esc, Ctrl+End, Ctrl+Shift+D, another character and
 Ctrl+S, where the saved file had line 2 three times, the third with
 the character in place of both words, and the last line twice with the
-second character at its end and no line break after it).
+second character at its end and no line break after it; for two panes:
+Ctrl+\, a line typed and Return, F6, Ctrl+End and a line typed, a
+click in the right pane, Home and a few characters, the wheel turned
+twice over the left pane, and Ctrl+S, where the picture taken before
+the save showed two panes, the first line typed at the top of the
+right one, the characters at the start of the line that was clicked
+with the cursor line picked out there, and the left pane six lines up
+from the end of the text, and the saved file had the three pieces in
+their places; the Ctrl+\ after that was sent but its picture was not
+looked at).
 
 A window started by hand without `--script` keeps its session in the home
 folder unless it is told otherwise. For a check, start it with
@@ -2274,6 +2754,63 @@ line at 33 stops, then what was changed in the file. 7 pictures in
 `screenshots/cursors/`. When this was added, every older demo script
 exited as before and all of their pictures came out byte for byte the
 same.
+
+`demo/split.sh` works with two panes in four runs. In copies of
+`demo/sample.rs` and `demo/notes.txt`, with the file tree on show:
+Ctrl+\; the right pane moved down to `report` with the wheel and
+clicked into; a click in the left pane and a field typed into `Entry`,
+after which the right pane shows the same lines, numbered one higher;
+F6 and a comment typed on the right; the wheel over the left pane; the
+find bar, with its hits marked in both panes; F6 and Ctrl+Z twice in
+the left pane, which takes back what was typed on the right, and
+Ctrl+Y twice; Ctrl+Tab in the left pane, which then shows the other
+file beside the first; a click on that file's tab in the right pane's
+row, and on the first file's tab in each row, where each pane is back
+at its place; and Ctrl+\ with the keys on the left. Then a copy of `demo/board.rs`, in which four
+lines are the same, without the file tree (`demo/split-undo.script`):
+the left pane's cursor in the last of the four, and in the right pane
+the first of them copied and pasted above itself and that taken back
+with Ctrl+Z; six lines around the left pane's cursor deleted and
+brought back; a line copied with Ctrl+Shift+D, a click elsewhere in
+the left pane, and the undo; the line of the left pane's cursor moved
+up twice and back; and every `....` replaced and that taken back. Then
+the 30 MB Rust file of `demo/colours.sh`,
+left alone until it has been read through, with one pane at line 10
+and the other at the end: a line typed a key at a time into each and
+undone, with `--timing`; and the same with `/* ` typed at line 10 and
+undone. It makes 31 stops and prints the panes at 29 of them, the
+status line or the text at some, and what was changed in the files. 9
+pictures in
+`screenshots/split/`; five runs drew the same nine every time. When
+this was added, every older demo script exited as before and all of
+their pictures came out byte for byte the same.
+
+`demo/minimap.sh` works with the minimap in three runs. In copies of
+`demo/long.rs`, which is `src/fuzzy.rs` as it was when the minimap was
+made, 719 lines, and of `demo/sample.rs`, with the file tree on show in
+a window of 1100x780, where a line of the long file has a row of
+pixels: the file as it opens; Page Down five times and the wheel, with
+the mark going along; a click on the row of line 600, which brings it
+to the middle of the screen and leaves the cursor on line 221; the mark
+pressed and dragged up to the row of line 150, pictured while it is
+held; a comment of 79 columns typed on a new line 140 and taken back;
+the short file, two rows a line; Ctrl+\ with the long file on the left
+and the short one on the right, and a click in the left minimap; the
+dark theme; zoom; and the window made 520 wide, where neither pane has
+room for a minimap. Then, without the file tree, a Rust file of 10,000
+lines, 15 lines to a row, left alone until it has been read: a line
+typed a key at a time, Enter 20 times, Ctrl+End, a click on the row of
+line 5,000, the wheel, and Ctrl+Z 30 times, with `--timing`. Then the
+same in the 30 MB Rust file of `demo/colours.sh`, 1,835 lines to a row,
+with a click on the row of line 600,000 and a picture. It prints the
+minimap at 24 stops and the status line or the panes at some. 10
+pictures in `screenshots/minimap/`; five runs printed the same and drew
+the same ten every time. When this was added, the 17 older demo scripts
+and `demo/split.sh` exited as before and printed what they printed
+before, but for `demo/mouse-and-clipboard.sh`, which stopped at a click
+on column 73 that was no longer in view and now opens its window 81
+pixels wider; all their pictures were taken again, since every one has
+the minimap in it.
 
 `demo/file-cases.sh` runs the real program through each awkward file case
 with a script, saves a picture of every step in `screenshots/`, and then kills

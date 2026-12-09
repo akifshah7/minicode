@@ -1018,7 +1018,8 @@ impl App {
             // What works on the window and its tabs is not the panel's
             // to take.
             Key::Char(
-                's' | 'w' | 'q' | 'n' | 'b' | 't' | 'f' | 'h' | 'p' | 'g' | '=' | '+' | '-' | '0',
+                's' | 'w' | 'q' | 'n' | 'b' | 't' | 'f' | 'h' | 'p' | 'g' | '=' | '+' | '-' | '0'
+                | '\\',
             )
             | Key::Tab
                 if ctrl =>

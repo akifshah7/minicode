@@ -22,7 +22,9 @@
 //! screenshot FILE.png       save a picture of the window
 //! status [LABEL]            print the status line, after LABEL if given
 //! tabs [LABEL]              print the tab bar: the names in order, the active
-//!                           one in brackets, a star on unsaved ones
+//!                           one in brackets, a star on unsaved ones; in a
+//!                           window that is split, the row of the left pane
+//!                           and that of the right one
 //! tree [LABEL]              print the file tree as it is in view: `>` before
 //!                           a closed folder, `v` before an open one
 //! text [LABEL]              print the lines of text in view, with `|` at the
@@ -58,6 +60,15 @@
 //!                           view, each by its path below the folder, with
 //!                           `[` `]` around the letters that were typed and
 //!                           `->` before the one that is picked out
+//! panes [LABEL]             print the panes of the window: one, or two with
+//!                           which of them has the keys; of each, the lines
+//!                           it shows and where its cursor is
+//! minimap [LABEL]           print the minimap, of each pane in a window
+//!                           that is split: how many pixels wide and high
+//!                           its picture is, how many rows of it a line of
+//!                           the text has or how many lines share a row,
+//!                           and which rows are marked for the lines on
+//!                           screen
 //! folder go-on|wait         `folder go-on`: the commands that follow do not
 //!                           wait for a search of the folder to finish, so
 //!                           that they run while it is going on; `folder
@@ -84,6 +95,16 @@
 //! its cross, and `results:N` the Nth of its rows in view, from 1. The
 //! panel must be open. `opener:text` is the box of the quick opener and
 //! `opener:N` the Nth of its files in view, from 1; it must be open too.
+//! `pane:1` is the middle of the left pane's text and `pane:2` of the
+//! right one's, in a window that Ctrl+\ has split: a click there gives
+//! that pane the keys. A `LINE:COL` is a place in the pane that has them,
+//! and `tab:N` and `close:N` are in the row of tabs over it;
+//! `pane:1:tab:N` and `pane:2:close:N` name a tab, or its cross, in the
+//! row of either pane. `map:LINE` is the row of the minimap that line
+//! LINE of the text is in, in the pane that has the keys, and
+//! `pane:1:map:LINE` and `pane:2:map:LINE` are that row in the minimap
+//! of either pane; the line need not be in view, but the pane must be
+//! wide enough to have a minimap.
 //!
 //! After every command the find bar's search is left to finish, and so is
 //! a replacing of every hit, and a search of the folder, so that what a
@@ -106,6 +127,14 @@ pub enum Place {
     Find(String),
     Results(String),
     Opener(String),
+    Pane(usize),
+    /// A tab in the row of tabs over a pane, or its close cross: the
+    /// pane, the tab, and whether it is the cross.
+    PaneTab(usize, usize, bool),
+    /// The row of a line in the minimap of the pane that has the keys.
+    Map(usize),
+    /// The same in the minimap of a pane: the pane and the line.
+    PaneMap(usize, usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +178,8 @@ pub enum Command {
     Find(String),
     Results(String),
     Opener(String),
+    Panes(String),
+    Minimap(String),
     /// Whether the commands that follow wait for a search of the folder.
     FolderWait(bool),
     Wait(u64),
@@ -313,6 +344,14 @@ fn parse_line(line: &str) -> Result<Command, String> {
             words.clear();
             Command::Opener(rest.trim().to_string())
         }
+        "panes" => {
+            words.clear();
+            Command::Panes(rest.trim().to_string())
+        }
+        "minimap" => {
+            words.clear();
+            Command::Minimap(rest.trim().to_string())
+        }
         "folder" => match take(&mut words, "go-on or wait")? {
             "go-on" => Command::FolderWait(false),
             "wait" => Command::FolderWait(true),
@@ -370,6 +409,12 @@ fn place(words: &mut Vec<&str>) -> Result<Place, String> {
             Place::TabClose(n)
         });
     }
+    if let Some(line) = first.strip_prefix("map:") {
+        return match number(line)? {
+            0 => Err("lines count from 1".to_string()),
+            line => Ok(Place::Map(line)),
+        };
+    }
     if let Some(name) = first.strip_prefix("tree:") {
         if name.is_empty() {
             return Err("tree: needs the name of a file or folder".to_string());
@@ -407,6 +452,32 @@ fn place(words: &mut Vec<&str>) -> Result<Place, String> {
             ));
         }
         return Ok(Place::Opener(part.to_string()));
+    }
+    if let Some(rest) = first.strip_prefix("pane:") {
+        let (pane, tab) = match rest.split_once(':') {
+            Some((pane, tab)) => (pane, Some(tab)),
+            None => (rest, None),
+        };
+        let pane = match number(pane)? {
+            n @ (1 | 2) => n,
+            _ => return Err("the panes are pane:1, on the left, and pane:2".to_string()),
+        };
+        let Some(tab) = tab else {
+            return Ok(Place::Pane(pane));
+        };
+        return match tab.split_once(':') {
+            Some((what @ ("tab" | "close"), n)) => match number(n)? {
+                0 => Err("tabs count from 1".to_string()),
+                n => Ok(Place::PaneTab(pane, n, what == "close")),
+            },
+            Some(("map", line)) => match number(line)? {
+                0 => Err("lines count from 1".to_string()),
+                line => Ok(Place::PaneMap(pane, line)),
+            },
+            _ => Err(format!(
+                "after pane:{pane} comes :tab:N, :close:N or :map:LINE, not {tab:?}"
+            )),
+        };
     }
     if let Some((line, col)) = first.split_once(':') {
         let (line, col): (usize, usize) = (number(line)?, number(col)?);
@@ -505,6 +576,37 @@ fn pixel(app: &App, place: &Place) -> Result<(i32, i32), String> {
                 Some(_) => format!("the quick opener has no file {part} in view"),
                 None => "the quick opener is not open".to_string(),
             }),
+        Place::Pane(n) => app.pane_pixel(n).ok_or(match n {
+            1 => "the left pane has no room for text".to_string(),
+            _ => "the window is not split: there is no second pane".to_string(),
+        }),
+        Place::PaneTab(pane, n, close) => {
+            app.pane_tab_pixel(pane, n, close)
+                .ok_or(match (app.pane_pixel(2), close) {
+                    (None, _) => "the window is not split: each pane has its tabs then".to_string(),
+                    (_, false) => format!("tab {n} of pane {pane} is not in view"),
+                    (_, true) => {
+                        format!("the close cross of tab {n} of pane {pane} is not in view")
+                    }
+                })
+        }
+        Place::Map(line) => app.map_pixel(line).ok_or(no_map_row(app, 1, line)),
+        Place::PaneMap(pane, line) => {
+            app.pane_map_pixel(pane, line)
+                .ok_or(match app.pane_pixel(pane) {
+                    None => "the window is not split: there is no second pane".to_string(),
+                    Some(_) => no_map_row(app, pane, line),
+                })
+        }
+    }
+}
+
+/// Why a minimap has no row to click for `line`: `pane` is one that has
+/// a line 1 there if it has a minimap at all.
+fn no_map_row(app: &App, pane: usize, line: usize) -> String {
+    match app.pane_map_pixel(pane, 1) {
+        Some(_) => format!("the text has no line {line}"),
+        None => "the pane is too narrow to have a minimap".to_string(),
     }
 }
 
@@ -698,6 +800,22 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
                 lines[0] = format!("{label}: {}", lines[0]);
             }
             return Ok(Request::Print(lines.join("\n")));
+        }
+        Command::Panes(label) => {
+            let panes = app.panes_line();
+            let line = if label.is_empty() {
+                panes
+            } else {
+                format!("{label}: {panes}")
+            };
+            return Ok(Request::Print(line));
+        }
+        Command::Minimap(label) => {
+            let map = app.map_line();
+            return Ok(Request::Print(match label.is_empty() {
+                true => format!("minimap: {map}"),
+                false => format!("{label}: minimap: {map}"),
+            }));
         }
         Command::FolderWait(wait) => return Ok(Request::FolderWait(*wait)),
         Command::Wait(ms) => return Ok(Request::Wait(*ms)),
@@ -1539,6 +1657,239 @@ mod tests {
         assert_eq!(
             run(&mut app, &away[0].command).unwrap_err(),
             "the find bar does not show all as it is"
+        );
+    }
+
+    #[test]
+    fn a_script_splits_the_window_and_works_in_both_panes() {
+        assert_eq!(
+            commands("panes\npanes after the split \nclick pane:1\nmove pane:2"),
+            [
+                Command::Panes(String::new()),
+                Command::Panes("after the split".to_string()),
+                Command::Click {
+                    at: Place::Pane(1),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Move(Place::Pane(2)),
+            ]
+        );
+        for part in ["0", "3"] {
+            assert_eq!(
+                parse(&format!("click pane:{part}")).unwrap_err(),
+                "line 1: the panes are pane:1, on the left, and pane:2"
+            );
+        }
+
+        let text: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        let mut app = App::new(
+            Editor::new(Document::from_bytes(text.into_bytes())),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        // There is no second pane to click before the window is split.
+        let whole = parse("click pane:2").unwrap();
+        assert_eq!(
+            run(&mut app, &whole[0].command).unwrap_err(),
+            "the window is not split: there is no second pane"
+        );
+        let mut printed = Vec::new();
+        let source = "panes\nkey ctrl+\\\npanes split\nkey ctrl+end\ntype right\npanes typed\n\
+                      move pane:1\nwheel down 2\npanes wheel\nclick pane:1\nclick 9:3\ntype left\n\
+                      panes clicked\nkey f6\nclick 61:1\nkey ctrl+\\\npanes whole";
+        for step in parse(source).unwrap() {
+            if let Request::Print(line) = run(&mut app, &step.command).unwrap() {
+                printed.push(line);
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "one pane: lines 1 to 21, cursor at 1:1",
+                "split: two panes, keys in the right one; left: lines 1 to 21, cursor at 1:1; \
+                 right: lines 1 to 21, cursor at 1:1",
+                "typed: two panes, keys in the right one; left: lines 1 to 21, cursor at 1:1; \
+                 right: lines 41 to 61, cursor at 61:6",
+                "wheel: two panes, keys in the right one; left: lines 7 to 27, cursor at 1:1; \
+                 right: lines 41 to 61, cursor at 61:6",
+                "clicked: two panes, keys in the left one; left: lines 7 to 27, cursor at 9:7; \
+                 right: lines 41 to 61, cursor at 61:6",
+                "whole: one pane: lines 41 to 61, cursor at 61:1",
+            ]
+        );
+        assert!(app.editor().doc.text.to_string().contains("\nlileftne 9\n"));
+    }
+
+    #[test]
+    fn a_script_clicks_in_the_minimap_and_prints_it() {
+        assert_eq!(
+            commands("click map:120\npress pane:2:map:7\nminimap\nminimap after the click "),
+            [
+                Command::Click {
+                    at: Place::Map(120),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Press {
+                    at: Place::PaneMap(2, 7),
+                    mods: Mods::NONE
+                },
+                Command::Minimap(String::new()),
+                Command::Minimap("after the click".to_string()),
+            ]
+        );
+        for (place, why) in [
+            ("map:0", "lines count from 1"),
+            ("map:x", "\"x\" is not a number"),
+            ("pane:1:map:0", "lines count from 1"),
+            (
+                "pane:3:map:1",
+                "the panes are pane:1, on the left, and pane:2",
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!("click {place}")).unwrap_err(),
+                format!("line 1: {why}")
+            );
+        }
+
+        let text: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        let mut app = App::new(
+            Editor::new(Document::from_bytes(text.into_bytes())),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        for (place, why) in [
+            ("map:302", "the text has no line 302"),
+            (
+                "pane:2:map:1",
+                "the window is not split: there is no second pane",
+            ),
+        ] {
+            let step = parse(&format!("click {place}")).unwrap();
+            assert_eq!(run(&mut app, &step[0].command).unwrap_err(), why);
+        }
+        let mut printed = Vec::new();
+        let source = "minimap\nclick map:150\nminimap clicked\npress map:150\nmove map:250\n\
+                      minimap dragged\nrelease\nkey ctrl+\\\nclick pane:1:map:301\n\
+                      minimap split\npanes\nresize 300 400";
+        for step in parse(source).unwrap() {
+            match run(&mut app, &step.command).unwrap() {
+                Request::Print(line) => printed.push(line),
+                Request::Resize(w, h) => app.handle(Event::Resize { w, h }),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "minimap: 80 by 354, 1 row a line, lines 1 to 21 at rows 1 to 21",
+                "clicked: minimap: 80 by 354, 1 row a line, lines 140 to 160 at rows 140 to 160",
+                "dragged: minimap: 80 by 354, 1 row a line, lines 240 to 260 at rows 240 to 260",
+                "split: minimap: left: 52 by 354, 1 row a line, lines 281 to 301 at rows 281 to \
+                 301; right: 52 by 354, 1 row a line, lines 240 to 260 at rows 240 to 260",
+                "two panes, keys in the left one; left: lines 281 to 301, cursor at 1:1; \
+                 right: lines 240 to 260, cursor at 1:1",
+            ]
+        );
+        // Panes as narrow as these have no minimap to click in.
+        for place in ["map:1", "pane:2:map:1"] {
+            let step = parse(&format!("click {place}")).unwrap();
+            assert_eq!(
+                run(&mut app, &step[0].command).unwrap_err(),
+                "the pane is too narrow to have a minimap"
+            );
+        }
+        let step = parse("minimap").unwrap();
+        assert_eq!(
+            run(&mut app, &step[0].command).unwrap(),
+            Request::Print("minimap: left: none; right: none".to_string())
+        );
+    }
+
+    #[test]
+    fn a_script_clicks_the_tabs_of_either_pane() {
+        assert_eq!(
+            commands("click pane:1:tab:2\nclick pane:2:close:3"),
+            [
+                Command::Click {
+                    at: Place::PaneTab(1, 2, false),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Click {
+                    at: Place::PaneTab(2, 3, true),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+            ]
+        );
+        for (place, why) in [
+            (
+                "pane:3:tab:1",
+                "the panes are pane:1, on the left, and pane:2",
+            ),
+            ("pane:1:tab:0", "tabs count from 1"),
+            ("pane:1:tab:x", "\"x\" is not a number"),
+            (
+                "pane:2:top",
+                "after pane:2 comes :tab:N, :close:N or :map:LINE, not \"top\"",
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!("click {place}")).unwrap_err(),
+                format!("line 1: {why}")
+            );
+        }
+
+        let named = |name: &str| {
+            let mut doc = Document::from_bytes(name.as_bytes().to_vec());
+            doc.path = Some(name.into());
+            Editor::new(doc)
+        };
+        let mut app = App::new(
+            named("a.txt"),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.add_tab(named("b.txt"));
+        app.add_tab(named("c.txt"));
+        // A window that is not split has the one row of tabs.
+        let whole = parse("click pane:1:tab:2").unwrap();
+        assert_eq!(
+            run(&mut app, &whole[0].command).unwrap_err(),
+            "the window is not split: each pane has its tabs then"
+        );
+        let mut printed = Vec::new();
+        let source = "tabs\nkey ctrl+\\\ntabs split\nclick pane:1:tab:3\ntabs left\n\
+                      type !\nclick pane:2:tab:2\ntabs right\nclick pane:1:close:1\ntabs closed\n\
+                      click tab:1\ntabs here\nkey ctrl+\\\ntabs whole";
+        for step in parse(source).unwrap() {
+            if let Request::Print(line) = run(&mut app, &step.command).unwrap() {
+                printed.push(line);
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "[a.txt]  b.txt  c.txt",
+                "split: left: [a.txt]  b.txt  c.txt; right: [a.txt]  b.txt  c.txt",
+                "left: left: a.txt  b.txt  [c.txt]; right: [a.txt]  b.txt  c.txt",
+                "right: left: a.txt  b.txt  [c.txt *]; right: a.txt  [b.txt]  c.txt *",
+                "closed: left: b.txt  [c.txt *]; right: [b.txt]  c.txt *",
+                // `tab:N` is a tab of the pane that has the keys.
+                "here: left: [b.txt]  c.txt *; right: [b.txt]  c.txt *",
+                "whole: [b.txt]  c.txt *",
+            ]
+        );
+        let gone = parse("click pane:2:tab:5").unwrap();
+        assert_eq!(
+            run(&mut app, &gone[0].command).unwrap_err(),
+            "the window is not split: each pane has its tabs then"
         );
     }
 }

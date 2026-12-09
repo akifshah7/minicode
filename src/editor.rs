@@ -7,8 +7,14 @@
 //! All commands work on a list of selections, kept sorted and never
 //! overlapping or touching, so several cursors behave like one cursor
 //! applied in several places.
+//!
+//! A window split in two panes shows the text twice. The cursors and the
+//! scroll position here are then those of the pane that has the keys; those
+//! of the other pane wait in `pane.rs`.
 
 mod assist;
+mod pane;
+pub use pane::Put;
 
 pub use assist::Pair;
 
@@ -187,6 +193,13 @@ struct Step {
     after_version: u64,
     after_sels: Vec<Selection>,
     after_main: usize,
+    /// What the step did to the text, one change after the other, and
+    /// both panes of a split window as they were before the step and
+    /// after it: by these the pane without the keys goes back over the
+    /// step with the text, and forth again; see `pane.rs`.
+    log: Vec<pane::Change>,
+    before_panes: Option<Box<[pane::View; 2]>>,
+    after_panes: Option<Box<[pane::View; 2]>>,
     /// When the last edit in the step was made, on the editor's clock.
     at_ms: u64,
 }
@@ -266,6 +279,15 @@ pub struct Editor {
     /// The bracket pair last found at the cursor, with the text, the
     /// cursor and the language it was found for.
     shown_pair: Option<(assist::PairKey, Option<Pair>)>,
+    /// The cursors and the scroll position of the other pane, once a
+    /// split window has shown this text in both; see `pane.rs`.
+    other: Option<pane::View>,
+    /// Which pane the cursors and the scroll position above are those
+    /// of: 0 the left one, 1 the right one.
+    pane: usize,
+    /// What the editing command that is being carried out has done to
+    /// the text so far, for its step of undo.
+    log: Vec<pane::Change>,
 }
 
 impl Editor {
@@ -289,6 +311,9 @@ impl Editor {
             sealed: false,
             pairs: Vec::new(),
             shown_pair: None,
+            other: None,
+            pane: 0,
+            log: Vec::new(),
         }
     }
 
@@ -763,11 +788,12 @@ impl Editor {
 
     /// Puts `text` in place of the whole text, with the cursor at
     /// `caret`, as one step of undo: what replacing every hit comes to,
-    /// however many they were.
-    pub fn replace_text(&mut self, text: Rope, caret: usize) {
+    /// however many they were. `puts` is where `text` differs from the
+    /// text there is: every stretch that is replaced, in order.
+    pub fn replace_text(&mut self, text: Rope, caret: usize, puts: Vec<Put>) {
         self.record(EditKind::Other, |ed| {
             let caret = caret.min(text.len());
-            ed.doc.set_text(text);
+            ed.change_whole(text, vec![pane::Change::Puts(puts)]);
             ed.pairs.clear();
             ed.sels = vec![Selection::caret(caret)];
             ed.main = 0;
@@ -796,37 +822,45 @@ impl Editor {
     /// The selection the view follows is still the same one afterwards,
     /// or the one it became part of.
     fn normalize(&mut self) {
-        let main = self.cursor();
-        let mut main_at = None;
-        self.sels.sort_by_key(|s| (s.start(), s.end()));
-        let mut out: Vec<Selection> = Vec::with_capacity(self.sels.len());
-        for sel in self.sels.drain(..) {
-            let found = main_at.is_none() && sel == main;
-            match out.last_mut() {
-                // Two cursors in one place: the one that was there
-                // stays, with the column it is keeping.
-                Some(last) if last.is_empty() && sel.is_empty() && last.head == sel.head => {}
-                // Two that only touch are one as well: they would be
-                // drawn as one block.
-                Some(last) if sel.start() <= last.end() => {
-                    let (start, end) = (last.start(), last.end().max(sel.end()));
-                    let forward = last.head >= last.anchor && sel.head >= sel.anchor;
-                    *last = if forward {
-                        Selection::new(start, end)
-                    } else {
-                        Selection::new(end, start)
-                    };
-                }
-                _ => out.push(sel),
-            }
-            if found {
-                main_at = Some(out.len() - 1);
-            }
-        }
-        self.sels = out;
-        self.main = main_at.unwrap_or(0);
+        normalize(&mut self.sels, &mut self.main);
     }
+}
 
+/// What `Editor::normalize` does, for the selections of either pane:
+/// `main` is which of them the view follows.
+fn normalize(sels: &mut Vec<Selection>, main: &mut usize) {
+    let followed = sels[(*main).min(sels.len() - 1)];
+    let mut main_at = None;
+    sels.sort_by_key(|s| (s.start(), s.end()));
+    let mut out: Vec<Selection> = Vec::with_capacity(sels.len());
+    for sel in sels.drain(..) {
+        let found = main_at.is_none() && sel == followed;
+        match out.last_mut() {
+            // Two cursors in one place: the one that was there
+            // stays, with the column it is keeping.
+            Some(last) if last.is_empty() && sel.is_empty() && last.head == sel.head => {}
+            // Two that only touch are one as well: they would be
+            // drawn as one block.
+            Some(last) if sel.start() <= last.end() => {
+                let (start, end) = (last.start(), last.end().max(sel.end()));
+                let forward = last.head >= last.anchor && sel.head >= sel.anchor;
+                *last = if forward {
+                    Selection::new(start, end)
+                } else {
+                    Selection::new(end, start)
+                };
+            }
+            _ => out.push(sel),
+        }
+        if found {
+            main_at = Some(out.len() - 1);
+        }
+    }
+    *sels = out;
+    *main = main_at.unwrap_or(0);
+}
+
+impl Editor {
     // ---- undo and redo ----------------------------------------------------
 
     /// Whether an edit of `kind` goes into the undo step before it rather
@@ -855,12 +889,17 @@ impl Editor {
     /// notes it for undo: in the step before it if it continues that one,
     /// and otherwise as a new step, after which nothing is left to redo.
     fn record(&mut self, kind: EditKind, change: impl FnOnce(&mut Editor)) {
+        debug_assert!(self.log.is_empty());
         if self.continues(kind) {
             change(self);
             let (version, sels, now) = (self.doc.version(), self.sels.clone(), self.now_ms);
             let pairs = self.pairs.clone();
             let main = self.main;
+            let (log, panes) = (std::mem::take(&mut self.log), self.views());
             if let Some(last) = self.undo.back_mut() {
+                pane::join(&mut last.log, log);
+                last.log.shrink_to_fit();
+                last.after_panes = panes;
                 last.after_version = version;
                 last.after_sels = sels;
                 last.after_main = main;
@@ -874,7 +913,10 @@ impl Editor {
         let before_sels = self.sels.clone();
         let before_main = self.main;
         let before_pairs = self.pairs.clone();
+        let before_panes = self.views();
         change(self);
+        let mut log = std::mem::take(&mut self.log);
+        log.shrink_to_fit();
         if self.doc.version() == before_version {
             // Nothing changed, such as a Backspace at the very start.
             return;
@@ -896,6 +938,9 @@ impl Editor {
             after_version: self.doc.version(),
             after_sels: self.sels.clone(),
             after_main: self.main,
+            log,
+            before_panes,
+            after_panes: self.views(),
             at_ms: self.now_ms,
         });
     }
@@ -906,15 +951,21 @@ impl Editor {
         let Some(mut step) = self.undo.pop_back() else {
             return false;
         };
-        step.after_text = Some(self.doc.text.clone());
+        let (was, panes) = (self.doc.text.clone(), self.views());
         self.doc
             .restore(step.before_text.clone(), step.before_version);
+        self.crossed(&step.log, true, &step.after_panes, &step.before_panes, &was);
+        step.after_text = Some(was);
         self.sels = step.before_sels.clone();
         self.main = step.before_main;
         self.pairs = step.before_pairs.clone();
-        self.redo.push(step);
         self.sealed = true;
         self.reveal_cursor();
+        // The panes as they were when the step was taken back, for when
+        // it is done again, and as taking it back has left them.
+        step.after_panes = panes;
+        step.before_panes = self.views();
+        self.redo.push(step);
         true
     }
 
@@ -927,13 +978,23 @@ impl Editor {
         let Some(text) = step.after_text.take() else {
             return false;
         };
+        let (was, panes) = (self.doc.text.clone(), self.views());
         self.doc.restore(text, step.after_version);
+        self.crossed(
+            &step.log,
+            false,
+            &step.before_panes,
+            &step.after_panes,
+            &was,
+        );
         self.sels = step.after_sels.clone();
         self.main = step.after_main;
         self.pairs = step.after_pairs.clone();
-        self.undo.push_back(step);
         self.sealed = true;
         self.reveal_cursor();
+        step.before_panes = panes;
+        step.after_panes = self.views();
+        self.undo.push_back(step);
         true
     }
 
@@ -995,9 +1056,13 @@ impl Editor {
                 self.main = merged.len() - 1;
             }
         }
+        let all: Vec<(Range<usize>, &str)> = merged
+            .iter()
+            .map(|edit| (edit.range.clone(), edit.text.as_str()))
+            .collect();
+        self.change_all(&all);
         // Last first, so earlier offsets stay valid while applying.
         for edit in merged.iter().rev() {
-            self.doc.replace(edit.range.clone(), &edit.text);
             self.shift_pairs(&edit.range, edit.text.len());
         }
         let mut shift = 0isize;
@@ -1222,9 +1287,12 @@ impl Editor {
                 self.doc.clean_input(piece).into_owned()
             })
             .collect();
-        for (span, piece) in lines.iter().zip(&pieces).rev() {
-            self.doc.replace(span.start..span.start, piece);
-        }
+        let all: Vec<(Range<usize>, &str)> = lines
+            .iter()
+            .zip(&pieces)
+            .map(|(span, piece)| (span.start..span.start, piece.as_str()))
+            .collect();
+        self.change_all(&all);
         for sel in &mut self.sels {
             let above: usize = lines
                 .iter()
@@ -1309,7 +1377,30 @@ impl Editor {
             at = span.end;
         }
         built.push_rope(&old, at..old.len());
-        self.doc.set_text(built.finish());
+        // What that comes to for a place in the text: each copy goes in
+        // above the line after its block, so that the block stays the
+        // one it was. Under the last line there is no such line.
+        let mut puts = Vec::new();
+        let mut changes = Vec::new();
+        let mut grown = 0;
+        for span in &spans {
+            let come = span.len() + 1;
+            if span.end < old.len() {
+                puts.push(Put {
+                    at: span.end + 1,
+                    gone: 0,
+                    come,
+                });
+                grown += come;
+            } else {
+                changes.push(pane::Change::Under {
+                    at: span.end + grown,
+                    come,
+                });
+            }
+        }
+        changes.insert(0, pane::Change::Puts(puts));
+        self.change_whole(built.finish(), changes);
         // How far below its old place the copy of each block is: by the
         // block and its line break, and by every copy above it.
         let mut above = 0;
@@ -1375,17 +1466,13 @@ impl Editor {
                 (block, passed)
             })
             .collect();
-        // Only the passed line is taken out and put in again, so that a
-        // block of any size costs no more to move than a line.
+        // A block of any size costs no more to move than the line it
+        // passes: see `swap`.
         for (block, passed) in spans.iter().rev() {
-            let line = self.doc.text.slice(passed.clone());
             if down {
-                self.doc.replace(passed.start - 1..passed.end, "");
-                self.doc
-                    .replace(block.start..block.start, &format!("{line}\n"));
+                self.swap(block.clone(), passed.clone());
             } else {
-                self.doc.replace(block.end..block.end, &format!("\n{line}"));
-                self.doc.replace(passed.start..passed.end + 1, "");
+                self.swap(passed.clone(), block.clone());
             }
         }
         // A selection that ends at the start of the line after its

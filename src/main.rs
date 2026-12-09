@@ -12,6 +12,7 @@ mod folder;
 mod font;
 mod fuzzy;
 mod ignore;
+mod minimap;
 mod png;
 mod regex;
 mod rope;
@@ -385,7 +386,7 @@ fn run_script(
                 app.handle(Event::Resize { w, h });
             }
             Request::Screenshot(path) => {
-                app.render();
+                app.render_whole();
                 let canvas = &app.canvas;
                 png::write(
                     Path::new(&path),

@@ -13,7 +13,9 @@ without what git ignores and with a box that says which files. A quick
 opener for files, and go to line. A second cursor by Ctrl+click, with
 what is typed going in at both, Ctrl+D for the next place with what
 is selected, and Ctrl+Alt+Down and Up for a cursor on the next line.
-Alt+Down and Up to move lines, Ctrl+Shift+D to copy them.
+Alt+Down and Up to move lines, Ctrl+Shift+D to copy them. Ctrl+\ to
+split the window into two panes side by side, each with its own file.
+A minimap down the right edge of the text.
 
 ### Added
 
@@ -406,6 +408,109 @@ Alt+Down and Up to move lines, Ctrl+Shift+D to copy them.
   and pasted back, lines moved with Alt+Down and Up and copied with
   Ctrl+Shift+D, with 7 pictures in `screenshots/cursors/`.
 
+- **Two panes.** Ctrl+\ splits the window into two panes side by side,
+  with a line between them. Each has its own row of tabs, its own
+  cursors, selections and scroll position, its own line numbers and
+  scroll bars; the find bar, the results panel and the status line are
+  one for both. The new pane, on the right, starts as the one it was
+  split from, on the same file, and gets the keys. Ctrl+\ again makes
+  the window whole, with the pane that had the keys and its file.
+- **A file for each pane.** A click on a tab in a pane's row, Ctrl+Tab,
+  Ctrl+N, and a file opened from the tree, the quick opener or the
+  results panel change the file of the pane that has the keys; the
+  other pane goes on showing what it shows. A click in the other
+  pane's row gives that pane the keys and the tab, and the wheel over
+  a row moves that row. The tab of the pane with the keys has its line
+  in colour, the tab of the other pane a pale one.
+- **The pane that has the keys.** Its cursor line is picked out; the
+  cursors of the other pane are paler and do not blink. F6 goes to the
+  other pane, and so does a click in it, which is then a click like any
+  other: it puts the cursor, selects a word or a line, drags a scroll
+  bar. The wheel moves the pane the mouse is over and leaves the keys
+  where they are.
+- **One text in both.** What is typed in one pane is there in the other
+  at once. The other pane stays where it is in the text: when lines are
+  put in or taken out above it, it shows the same lines under new
+  numbers, and its cursors and what it has selected stay with their
+  characters, also when several cursors type around them. Undo and redo
+  work from either pane, on the one history of the tab, and the find
+  bar marks its hits in both.
+- **The other pane stays on its text.** Whatever one pane does, the
+  cursors, the selections and the first line of the other stay on the
+  characters they were on: after undo and redo, after every hit is
+  replaced, and when lines are copied, moved, indented or made
+  comments, also among lines that are the same. Lines that are deleted
+  and brought back by Ctrl+Z have the other pane back in them as it
+  was. Every edit now says which stretches of the text it replaced,
+  every step of undo keeps that, and the other pane goes by it;
+  before, undo and three more commands compared the old text with the
+  new one, and a line pasted above four equal lines and taken back
+  left a cursor in the last of them a line too low.
+- **Tabs and panes.** The open files are one set, listed in both rows.
+  A file that both panes have shown has a place in each, and a pane
+  that comes back to it finds its own; a file that only one pane has
+  shown has one place, which the other pane starts from. Closing a tab
+  closes the file in both panes.
+- **Big files.** In a 30 MB file with one pane at its start and the
+  other at its end, a frame with both takes 0.5 to 0.9 ms on average
+  while a line is typed into either, 0.8 to 1.7 ms at most, and reads
+  under 4 KB of text.
+- **Script mode** has `panes` to print the panes (how many, which has
+  the keys, the lines each shows and where its cursor is), and
+  `pane:1` and `pane:2` as places: the middle of the left pane's text
+  and of the right one's. `pane:1:tab:N` and `pane:2:close:N` are a tab
+  and its cross in the row of either pane, and `tabs` prints both rows
+  of a window that is split.
+- **Demo.** `demo/split.sh`: the split, a place for each pane, a line
+  typed in each, the wheel over the pane without the keys, the find
+  bar, undo and redo from the other pane, a file for each pane and the
+  window made whole, in copies of `demo/sample.rs` and
+  `demo/notes.txt`; then
+  a copy of `demo/board.rs`, where four lines are the same, with what
+  the right pane does among them and takes back and where the left
+  pane's cursor is after each; then the 30 MB file with a pane at
+  either end, typed into and with a comment opened at its start. 31
+  stops, the panes printed at 29 of them, and 9 pictures in
+  `screenshots/split/`.
+- **Minimap.** Down the right edge of the text, before the scroll bar,
+  the whole file is drawn small: a pixel a character, the first 80
+  columns of every line, in the colours the text has. The part that is
+  on screen is marked in it, and the mark goes with the view. Each pane
+  has its own, of the file it shows; a pane with under 100 pixels for
+  its text has none.
+- **The whole file, always.** The minimap does not scroll. A line has
+  two rows of pixels while all lines fit like that, one row while they
+  fit like that, and in a longer file lines share rows, up to four of
+  them shown in each: a file of 30 MB is in it from its first line to
+  its last.
+- **Click and drag.** A click in the minimap brings that part of the
+  file to the middle of the screen. The mark can be dragged, also from
+  where it is without a jump, and goes on with the mouse outside the
+  minimap. The cursor stays where it is. In the other pane the click
+  gives that pane the keys; the wheel over a minimap moves its text.
+- **It keeps up.** What is typed is in the picture with the next frame.
+  The picture is kept and only mended where a key changed it; when
+  every line moved, as after Enter in a long file, the frame makes the
+  rows near the top and the ticks after it the rest, within a few
+  milliseconds.
+- **Big files.** With the minimap, a frame while typing takes 0.27 to
+  0.38 ms on average in files from 2,000 lines to 30 MB, where it took
+  0.22 to 0.30 ms, and a frame after Enter 0.31 to 0.46 ms, where it
+  took 0.17 to 0.23 ms; the slowest frame in `demo/minimap.sh` was
+  1.3 ms. The first frame of a file takes 1.6 to 3.3 ms, where it took
+  0.8 to 1.1 ms.
+- **Script mode** has `minimap` to print the minimap of each pane (the
+  size of its picture, how the lines fit into it, which rows are
+  marked), and `map:LINE` and `pane:N:map:LINE` as places: the row of
+  a line in the minimap, to click on or to drag the mark to. A
+  `screenshot` is taken with the pictures in the minimaps whole.
+- **Demo.** `demo/minimap.sh`: in a file of 719 lines, the mark going
+  with the view, a click in the minimap, the mark dragged, a line
+  typed; a short file; two panes with a minimap each; the dark theme;
+  a window too narrow to have one; then files of 10,000 lines and of
+  30 MB, typed into, with lines added and jumps through them, and how
+  long the frames took. 10 pictures in `screenshots/minimap/`.
+
 ### Changed
 
 - The window has a tab bar along the top, 24 pixels high at zoom 1, also
@@ -523,9 +628,61 @@ Alt+Down and Up to move lines, Ctrl+Shift+D to copy them.
 - When several cursors were added, no picture of an older demo changed:
   all 16 were run.
 
+- Every edit of the text now goes through `editor/pane.rs`
+  (`change_all`, `change_by`, `change_whole`, `swap`), where it is
+  noted for its step of undo and the view of the other pane is moved
+  with it. Alt+Up and Alt+Down take out and put in again the shorter of
+  the two sides, where it was always the line that is passed. Nothing
+  else about editing changed.
+- Redo from one pane puts the other pane back where it was before the
+  undo, as undo puts it back where it was before the step. Before, the
+  other pane only moved with its text.
+- In a window that is split, the quick opener hangs in the middle of
+  both panes; in a whole one it is where it was.
+- A window that is split has a row of tabs over each pane where it
+  had one over both, and the line between the panes goes up through
+  them. A window that is not split looks as it did: the 17 older demos
+  were run and none of their pictures changed.
+- When the two panes were added, no picture of an older demo changed:
+  all 17 were run.
+- When the other pane was made to go by what each edit changed, no
+  picture changed either: the 17 older demos were run, and the six
+  pictures `demo/split.sh` made before are byte for byte the same.
+
+- The text of every pane that has a minimap is 81 pixels narrower: ten
+  columns fewer at zoom 1. All 253 pictures of the 17 older demos and
+  the 9 of `demo/split.sh` were taken again and have the minimap in
+  them. What those demos print is what they printed before, with two
+  exceptions that were there before too: `demo/find-files.sh` counts
+  the files of this repository, which has more now, and
+  `demo/file-cases.sh` counts saves before a kill, which depends on
+  the moment.
+- `demo/mouse-and-clipboard.sh` opens its window 81 pixels wider, at
+  801x424, so that its text has the room it had: it clicks on column
+  73. Its drag past the right edge of the text now ends on the minimap
+  where it ended on the scroll bar, and the label of that stop says so.
+- Work in the background used to draw nothing. It now draws the minimap
+  of a big file again, in colour, when the file has been read to its
+  end, and whatever a frame left of a picture to make.
+- The file in the other pane is read for its colours as fast as the one
+  with the keys: the window now asks for ticks while either is being
+  read. Before, the other pane's file got a slice only when a tick came
+  for another reason, such as the blink of the cursor.
+- The line numbers of the other pane are taken to be as wide as its own
+  file needs, where the mouse pointer and `pane:1` and `pane:2` of a
+  script are concerned; they were taken from the file of the pane with
+  the keys, which could be one cell off for a file ten times as long.
+
 ### Known gaps
 
 `FEATURES.md` has the full list. The ones that matter most:
+
+- **Minimap.** It cannot be switched off, and takes its 81 pixels from
+  every pane wide enough. It does not show the cursor, what is selected
+  or the find bar's hits. Zoom does not enlarge it. In a file with 32
+  or more lines to a row of pixels (some 21,000 lines in a window 700
+  high), a row shows lines the colouring has marks on, and nothing of
+  the lines between.
 
 - **Files.** No Open inside the editor: a file outside the tree's folder
   can only be named on the command line. No Save All, and no way to bring
@@ -596,6 +753,22 @@ Alt+Down and Up to move lines, Ctrl+Shift+D to copy them.
   taken at as many cursors. The session keeps one. Alt+Up and Down
   move nothing while one of several cursors is on the first or the
   last line. Ctrl+Shift+D copies whole lines only, and only downwards.
+- **Two panes.** The open files are one set for both panes: closing a
+  tab closes it in both, and a tab cannot be dragged from one row to
+  the other. There are two panes and no more, side by side, each half
+  as wide, and the line between them cannot be dragged. The split is
+  not part of the session. The find bar searches the file of the pane
+  that has the keys only. The status line gives the place
+  of the cursor that has the keys only. Undo takes back the last step
+  of the tab, whichever pane it was made in, and brings the cursor of
+  the pane it is pressed in to that step. A cursor of the other pane
+  inside text that is replaced by other text keeps its line and
+  column, its own text being gone; and text that undo brings back has
+  the other pane back in it only if that pane was not moved since. A
+  step of undo keeps 24 bytes for every place it changed. A comment
+  opened in one pane while the other shows the end of a 30 MB file
+  reads all of it for the next frame: 100 to 131 ms. Ctrl+\ is the key
+  that types `\` by itself, as on a US keyboard.
 - **Typing help.** Tabs or spaces, and how many, are read off the lines
   around the cursor and cannot be set, and nothing on screen tells a tab
   from spaces. Tab, Shift+Tab or Ctrl+/ on every line of a 34 MB file

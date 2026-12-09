@@ -49,6 +49,17 @@ impl Rect {
 
 const OPAQUE: u32 = 0xFF00_0000;
 
+/// The colour `under` with `ink` over it: as much of the colour of `ink`
+/// as its top byte says, out of 255, and the rest of `under`.
+pub fn stained(under: u32, ink: u32) -> u32 {
+    let much = ink >> 24;
+    let part = |shift: u32| {
+        let (under, over) = ((under >> shift) & 0xFF, (ink >> shift) & 0xFF);
+        ((under * (255 - much) + over * much + 127) / 255) << shift
+    };
+    part(16) | part(8) | part(0)
+}
+
 pub struct Canvas {
     pub w: i32,
     pub h: i32,
@@ -142,6 +153,42 @@ impl Canvas {
         }
     }
 
+    /// Puts a picture into `rect`: `pixels` has rows as wide as `rect`,
+    /// the top row first. Rows that `pixels` does not have stay as they
+    /// are.
+    pub fn copy(&mut self, rect: Rect, pixels: &[u32]) {
+        let r = rect.intersect(self.clip);
+        for y in r.y..r.bottom() {
+            let from = ((y - rect.y) * rect.w + (r.x - rect.x)) as usize;
+            let Some(row) = pixels.get(from..from + r.w as usize) else {
+                break;
+            };
+            let start = (y * self.w + r.x) as usize;
+            for (pixel, &new) in self.px[start..start + r.w as usize].iter_mut().zip(row) {
+                *pixel = new | OPAQUE;
+            }
+        }
+    }
+
+    /// Lays a picture over what is in `rect`: `ink` has rows as `copy`
+    /// takes them, and every pixel of it has in its top byte how much of
+    /// its colour goes on, out of 255 (see `stained`).
+    pub fn stain(&mut self, rect: Rect, ink: &[u32]) {
+        let r = rect.intersect(self.clip);
+        for y in r.y..r.bottom() {
+            let from = ((y - rect.y) * rect.w + (r.x - rect.x)) as usize;
+            let Some(row) = ink.get(from..from + r.w as usize) else {
+                break;
+            };
+            let start = (y * self.w + r.x) as usize;
+            for (pixel, &ink) in self.px[start..start + r.w as usize].iter_mut().zip(row) {
+                if ink >> 24 != 0 {
+                    *pixel = stained(*pixel, ink) | OPAQUE;
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> u32 {
         self.px[(y * self.w + x) as usize] & 0xFF_FFFF
@@ -175,6 +222,59 @@ mod tests {
         c.set_clip(Rect::new(20, 20, 5, 5));
         c.fill(Rect::new(0, 0, 100, 100), 0xABCDEF);
         assert_eq!(count(&c, 0xABCDEF), 0);
+    }
+
+    #[test]
+    fn a_picture_is_laid_over_what_is_there_as_far_as_its_ink_goes() {
+        let mut c = Canvas::new(6, 4);
+        c.fill(Rect::new(0, 0, 6, 4), 0x000000);
+        // Two rows of three: all of white, half of it, none of it; then
+        // a colour, of which only the rows that are there are drawn.
+        let ink = [
+            0xFFFF_FFFF,
+            0x80FF_FFFF,
+            0x00FF_FFFF,
+            0xFF10_2030,
+            0x4000_FF00,
+            0,
+        ];
+        c.stain(Rect::new(2, 1, 3, 3), &ink);
+        assert_eq!(c.pixel(2, 1), 0xFFFFFF);
+        assert_eq!(c.pixel(3, 1), 0x808080);
+        assert_eq!(c.pixel(4, 1), 0x000000);
+        assert_eq!(c.pixel(2, 2), 0x102030);
+        assert_eq!(c.pixel(3, 2), 0x004000);
+        assert_eq!(count(&c, 0x000000), 24 - 4);
+
+        // Over a colour, and cut by the clip and by the edge of the canvas.
+        let mut c = Canvas::new(6, 4);
+        c.fill(Rect::new(0, 0, 6, 4), 0x0000FF);
+        c.set_clip(Rect::new(3, 0, 3, 4));
+        c.stain(Rect::new(2, 1, 3, 3), &ink);
+        assert_eq!(c.pixel(2, 1), 0x0000FF);
+        assert_eq!(c.pixel(3, 1), 0x8080FF);
+        assert_eq!(c.pixel(3, 2), 0x0040BF);
+        c.reset_clip();
+        c.stain(Rect::new(4, 3, 3, 3), &ink);
+        assert_eq!(c.pixel(4, 3), 0xFFFFFF);
+        assert_eq!(c.pixel(5, 3), 0x8080FF);
+        c.stain(Rect::new(-2, -1, 3, 3), &ink);
+        assert_eq!(c.pixel(0, 0), 0x0000FF);
+        c.stain(Rect::new(-1, -1, 3, 3), &ink);
+        assert_eq!(c.pixel(0, 0), 0x0040BF);
+
+        // Copied, a picture takes the place of what was there.
+        let mut c = Canvas::new(6, 4);
+        c.fill(Rect::new(0, 0, 6, 4), 0x0000FF);
+        c.copy(Rect::new(4, 2, 3, 3), &ink);
+        assert_eq!((c.pixel(4, 2), c.pixel(5, 2)), (0xFFFFFF, 0xFFFFFF));
+        assert_eq!((c.pixel(4, 3), c.pixel(5, 3)), (0x102030, 0x00FF00));
+        assert_eq!(count(&c, 0x0000FF), 24 - 4);
+        c.set_clip(Rect::new(0, 0, 1, 1));
+        c.copy(Rect::new(-2, 0, 3, 3), &ink);
+        assert_eq!(c.pixel(0, 0), 0xFFFFFF);
+        assert_eq!(count(&c, 0x0000FF), 24 - 5);
+        assert!(c.px.iter().all(|&pixel| pixel >> 24 == 0xFF));
     }
 
     #[test]

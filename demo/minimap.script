@@ -1,0 +1,78 @@
+# The minimap, on copies of demo/long.rs (719 lines) and demo/sample.rs,
+# made by demo/minimap.sh (which runs this). Down the right edge of the
+# text, before the scroll bar, the whole file is drawn small: a pixel a
+# character, in the colours of the text, with the part that is on screen
+# marked. A click in it brings that part on screen, and the mark can be
+# dragged. At each stop the minimap is printed: the size of its picture,
+# how the lines fit into it, and which of its rows are marked for the
+# lines on screen.
+
+minimap 01 long.rs, as it opens
+status 01
+screenshot screenshots/minimap/01-the-whole-file.png
+
+# --- The mark goes with the view ---
+key pagedown 5
+minimap 02 PageDown x5
+move pane:1
+wheel down 20
+minimap 02 wheel down x20
+status 02
+screenshot screenshots/minimap/02-the-part-on-screen.png
+
+# --- A click in the minimap brings that part on screen ---
+# The mark comes to the mouse by its middle. The cursor stays where it is.
+click map:600
+minimap 03 a click on the row of line 600
+panes 03
+status 03
+screenshot screenshots/minimap/03-a-click-in-the-minimap.png
+
+# --- The mark is dragged ---
+press map:600
+move map:150
+minimap 04 the mark dragged up to the row of line 150
+panes 04
+screenshot screenshots/minimap/04-the-mark-held.png
+release
+
+# --- What is typed is in the picture with the next frame ---
+click 140:1
+key enter
+key up
+type // a line as long as the minimap is wide, typed by the script to be seen in it.
+minimap 05 a comment typed on a new line 140
+status 05
+screenshot screenshots/minimap/05-a-line-typed.png
+key ctrl+z 2
+status 05 Ctrl+Z x2
+
+# --- A short file has two rows of pixels for a line ---
+click tab:2
+minimap 06 sample.rs
+screenshot screenshots/minimap/06-a-short-file.png
+
+# --- Two panes: a minimap each, of the file each shows ---
+key ctrl+\
+click pane:1:tab:1
+click pane:1:map:400
+minimap 07 Ctrl+\, long.rs on the left, a click on the row of line 400
+panes 07
+screenshot screenshots/minimap/07-a-minimap-each.png
+
+# --- The other theme ---
+key ctrl+t
+theme 08 Ctrl+T
+screenshot screenshots/minimap/08-the-dark-theme.png
+key ctrl+t
+
+# --- Zoomed, the text is larger and the minimap is not ---
+key ctrl+plus
+minimap 09 Ctrl++
+key ctrl+minus
+
+# --- A pane too narrow for one has none ---
+resize 520 780
+minimap 10 the window 520 wide
+panes 10
+screenshot screenshots/minimap/10-too-narrow.png

@@ -10,6 +10,10 @@ pub type Glyph = [u8; CELL_H as usize];
 pub struct Font {
     ascii: [Glyph; 128],
     missing: Glyph,
+    /// How many pixels each glyph has in its upper and in its lower half,
+    /// for drawing text much smaller than this (see `minimap.rs`); the
+    /// last pair is that of `missing`.
+    halves: [(u8, u8); 129],
 }
 
 /// Row where a glyph's drawing starts when its header gives no row:
@@ -90,13 +94,32 @@ impl Font {
                 0b0100_0100
             };
         }
-        Ok(Font { ascii, missing })
+        let mut halves = [(0, 0); 129];
+        for (pair, glyph) in halves.iter_mut().zip(ascii.iter().chain([&missing])) {
+            let count = |rows: &[u8]| rows.iter().map(|row| row.count_ones() as u8).sum();
+            let (upper, lower) = glyph.split_at(CELL_H as usize / 2);
+            *pair = (count(upper), count(lower));
+        }
+        Ok(Font {
+            ascii,
+            missing,
+            halves,
+        })
     }
 
     pub fn glyph(&self, ch: char) -> &Glyph {
         match ch as u32 {
             32..=126 => &self.ascii[ch as usize],
             _ => &self.missing,
+        }
+    }
+
+    /// The number of pixels in the upper and in the lower eight rows of
+    /// the glyph of `ch`: each between 0 and 64.
+    pub fn halves(&self, ch: char) -> (u8, u8) {
+        match ch as u32 {
+            32..=126 => self.halves[ch as usize],
+            _ => self.halves[128],
         }
     }
 }
@@ -149,6 +172,26 @@ mod tests {
                 .unwrap()
                 .contains("no drawing")
         );
+    }
+
+    #[test]
+    fn the_halves_of_a_glyph_are_counted() {
+        let font = Font::builtin();
+        for ch in (32u8..127).map(char::from).chain(['é']) {
+            let glyph = font.glyph(ch);
+            let count = |rows: &[u8]| rows.iter().map(|r| r.count_ones() as u8).sum::<u8>();
+            assert_eq!(
+                font.halves(ch),
+                (count(&glyph[..8]), count(&glyph[8..])),
+                "{ch:?}"
+            );
+        }
+        assert_eq!(font.halves(' '), (0, 0));
+        // An underscore is all in the lower half, a quote in the upper.
+        let (upper, lower) = font.halves('_');
+        assert!(upper == 0 && lower > 0);
+        let (upper, lower) = font.halves('"');
+        assert!(upper > 0 && lower == 0);
     }
 
     #[test]

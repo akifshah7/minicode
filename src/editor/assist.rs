@@ -56,7 +56,7 @@
 //! All of it is part of the edit that causes it, so that one undo takes
 //! back the key and what the key brought with it.
 
-use super::{Edit, EditKind, Editor, Selection};
+use super::{Edit, EditKind, Editor, Put, Selection};
 use crate::brackets::{self, Class, Found, closer, opener};
 use crate::syntax::Lang;
 use std::ops::Range;
@@ -639,7 +639,12 @@ impl Editor {
                 }
             })
             .collect();
-        self.doc.replace(range, new);
+        let puts = changes
+            .iter()
+            .filter(|&&(_, gone, come)| gone + come > 0)
+            .map(|&(at, gone, come)| Put { at, gone, come })
+            .collect();
+        self.change_by(range, new, puts);
         self.pairs.clear();
         self.sels = sels;
         self.normalize();

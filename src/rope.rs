@@ -257,6 +257,15 @@ impl Rope {
         text[..at - base].chars().next_back()
     }
 
+    /// The last place between two characters that is not after `at`.
+    pub fn floor_char(&self, at: usize) -> usize {
+        if at >= self.len() {
+            return self.len();
+        }
+        let (text, base) = self.leaf_at(at);
+        base + floor_boundary(text, at - base)
+    }
+
     /// The line (counting from 0) that byte offset `at` is on.
     pub fn byte_to_line(&self, at: usize) -> usize {
         let at = at.min(self.len());

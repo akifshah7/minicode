@@ -14,6 +14,7 @@
 //! where that one ended or later, and so on. So `aa` is in `aaaa` twice,
 //! not three times.
 
+use crate::editor::Put;
 use crate::regex::{Finder, Groups, Limits, NOWHERE, Part, Regex, Stop};
 use crate::rope::{Builder, Rope};
 use std::ops::Range;
@@ -925,6 +926,7 @@ impl Search {
             stamp: self.stamp,
             parts,
             built: Builder::new(),
+            puts: Vec::new(),
             next: 0,
             at: 0,
             caret,
@@ -950,10 +952,19 @@ impl Search {
                 job.caret_now = Some(job.built.len() - (hit.start - job.caret));
             }
             let built = &mut job.built;
+            let from = built.len();
             self.expand(hit.clone(), &parts, |piece| match piece {
                 Piece::New(new) => built.push_str(new),
                 Piece::Old(range) => built.push_rope(&text, range),
             });
+            let come = built.len() - from;
+            if hit.len() + come > 0 {
+                job.puts.push(Put {
+                    at: hit.start,
+                    gone: hit.len(),
+                    come,
+                });
+            }
             if job.caret_now.is_none() && hit.end >= job.caret {
                 job.caret_now = Some(job.built.len());
             }
@@ -970,16 +981,20 @@ impl Search {
     }
 
     /// The text that `job` made, once `replace_more` has said that all
-    /// the hits are done: the text, where the caret is in it, and how
-    /// many hits were replaced. None if the job no longer fits.
-    pub fn replaced(&self, mut job: ReplaceAll) -> Option<(Rope, usize, usize)> {
+    /// the hits are done: the text, where the caret is in it, how many
+    /// hits were replaced, and every stretch of the old text that was
+    /// replaced, in order. None if the job no longer fits.
+    pub fn replaced(&self, mut job: ReplaceAll) -> Option<(Rope, usize, usize, Vec<Put>)> {
         if job.stamp != self.stamp || job.next != self.hits.len() {
             return None;
         }
         // The cursor was after the last hit: as far from the end as before.
         let caret = job.caret.max(job.at) - job.at + job.built.len();
         job.built.push_rope(&self.text, job.at..self.text.len());
-        Some((job.built.finish(), job.caret_now.unwrap_or(caret), job.next))
+        let caret = job.caret_now.unwrap_or(caret);
+        // The list is kept with the step of undo.
+        job.puts.shrink_to_fit();
+        Some((job.built.finish(), caret, job.next, job.puts))
     }
 }
 
@@ -999,6 +1014,9 @@ pub struct ReplaceAll {
     stamp: u64,
     parts: Vec<Part>,
     built: Builder,
+    /// What the hits replaced so far were replaced with: where each was
+    /// in the old text, and how long it and what stands for it are.
+    puts: Vec<Put>,
     /// The number of the next hit to replace.
     next: usize,
     /// How far the old text has been taken over.
@@ -1485,8 +1503,20 @@ mod tests {
                     None => panic!("{said}: the text did not change"),
                 }
             }
-            let (new, new_caret, count) = search.replaced(job).unwrap();
+            let (new, new_caret, count, puts) = search.replaced(job).unwrap();
             assert_eq!((new.to_string(), count), (want.clone(), kept), "{said}");
+            // The stretches that were replaced are all that is different:
+            // the old text with what stands for each of them in the new
+            // one is the new text.
+            let (mut made, mut at) = (String::new(), 0);
+            for put in &puts {
+                made.push_str(&model[at..put.at]);
+                let start = made.len();
+                made.push_str(&want[start..start + put.come]);
+                at = put.at + put.gone;
+            }
+            made.push_str(&model[at..]);
+            assert_eq!(made, want, "{said}");
             // The cursor: before the hits that start at it or after it,
             // after those that end at it or before it, and at the end of
             // what replaced a hit it was inside of.

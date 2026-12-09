@@ -54,6 +54,27 @@ copies the line, or the selected lines, below itself and puts the
 cursor in the copy. A line with two cursors on it moves once and is
 copied once.
 
+Ctrl+\ splits the window into two panes side by side, each with its own
+row of tabs. Both start on the file that was in front, each with its
+own cursor and its own place in the text, so that one part of a file
+stays in view while another is worked on; what is typed in one pane is
+there in the other, and the other pane's cursor stays on its text
+through that and through undo. A tab clicked in a pane's row, Ctrl+Tab,
+or a file opened from the tree or by name changes the file of that
+pane and leaves the other pane alone, so the two can show two files
+side by side. A click in a pane, or F6, gives it the keys, and the
+wheel moves the pane the mouse is over. Ctrl+\ again makes the window
+whole, with the pane that had the keys and its file. The open files
+are one set for both panes: closing a tab closes it in both.
+
+A minimap runs down the right edge of the text, before the scroll bar:
+the whole file drawn small, a pixel a character, in the colours of the
+text, with the part that is on screen marked. It always shows all of
+the file: a short one has two rows of pixels for a line, a long one
+many lines to a row. A click in it brings that part of the file on
+screen, and the mark can be dragged; the cursor stays where it is. Each
+pane has its own, and a pane too narrow for one has none.
+
 Ctrl+F finds text in the file in front. A bar opens under the text; as
 you type, every place where the text occurs is marked and the bar says
 which one the cursor is at and how many there are ("3 of 17"). Enter goes
@@ -122,13 +143,15 @@ Alt+Down to move lines, Ctrl+Shift+D to copy them, Ctrl+F to find,
 F3 and Shift+F3 for the next and the previous hit, Ctrl+H to replace,
 Ctrl+Shift+F to find in the whole folder, F4 and Shift+F4 for the next
 and the previous line found there, Ctrl+P to open a file by its name,
-Ctrl+G to go to a line, Ctrl+T to switch
+Ctrl+G to go to a line, Ctrl+\ to split the window into two panes and
+to make it whole again, F6 for the other pane, Ctrl+T to switch
 theme, Ctrl+Plus/Minus to zoom, Ctrl+Q to quit.
 Tabs: Ctrl+Tab and Ctrl+Shift+Tab to switch, Ctrl+N for a new one, Ctrl+W to
 close. A dot marks a tab with unsaved changes; closing it asks first.
 Mouse: click, drag (past an edge to keep going), double-click a word,
 triple-click a line, wheel, Shift+wheel sideways; click a tab to switch to
-it, its cross (or the middle button) to close it.
+it, its cross (or the middle button) to close it; click in the minimap
+to go to that part of the file, or drag the mark in it.
 
 ## Without a keyboard
 
@@ -186,6 +209,22 @@ and typing at both, selections added with Ctrl, a cursor far out of view,
 Esc, Ctrl+D for the next places with what is selected, Ctrl+Alt+Down
 and Up for a column of cursors, Alt+Down and Up to move lines and
 Ctrl+Shift+D to copy them. Pictures go to `screenshots/cursors/`.
+
+`demo/split.sh` splits the window: two panes on one file, a place in
+the text for each, typing in either, the wheel over the pane that does
+not have the keys, the find bar, undo from the other pane, a file of
+its own for each pane, and the window made whole again; then edits
+among four equal lines taken back in one pane, and the cursor of the
+other; then a file of 30 MB with one pane at its start and the other
+at its end, with how long the frames took. Pictures go to
+`screenshots/split/`.
+
+`demo/minimap.sh` shows the minimap: a file of 719 lines with the mark
+going with the view, a click in the minimap, the mark dragged, a line
+typed, a short file, two panes with a minimap each, the dark theme and
+a window too narrow to have one; then a file of 10,000 lines and one of
+30 MB, typed into, with lines added and with jumps through the file,
+with how long the frames took. Pictures go to `screenshots/minimap/`.
 
 `demo/themes.sh` shows a Rust and a Python file in the light and the dark
 theme, the theme coming back on the next start, a theme file that changes

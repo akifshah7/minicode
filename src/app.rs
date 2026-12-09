@@ -1,19 +1,24 @@
 //! The editor window: turns input events into editor commands and draws
 //! the file tree, the tab bar, the line numbers, the text, the scroll bars
 //! and the status line. Each tab is an `Editor`, so it has its own text, cursor and scroll
-//! position; one of them is the active tab, which gets the input.
+//! position; one of them is the active tab, which gets the input. A window
+//! that is split shows the active tab in two panes side by side; the pane
+//! that has the keys is the one the tab's `Editor` stands for, and the
+//! other one is drawn, and scrolled, by letting the two change places for
+//! the moment (`in_other_pane`).
 //!
 //! Nothing here knows about the real window. Events come in through
 //! `handle`, the picture goes out through `canvas`, so the whole editor can
 //! run and be tested without a screen.
 
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{Canvas, Rect, stained};
 use crate::colour::{Painted, SLICE_BYTES};
 use crate::document::Document;
 use crate::editor::{Editor, Fit, Motion, Next, Pair, Place, Selection};
 use crate::event::{Button, Event, Key, Mods};
 use crate::find::{Query, ReplaceAll};
 use crate::font::{CELL_H, CELL_W, Font};
+use crate::minimap::{self, Picture, Rows};
 use crate::regex::{self, Part};
 use crate::session::{Session, Tab};
 use crate::settings::Settings;
@@ -62,13 +67,28 @@ pub struct Layout {
     pub tree_head: Rect,
     /// The rows of the tree.
     pub tree_list: Rect,
-    /// The tab bar along the top.
+    /// The tab bar along the top: in a window that is split, the one
+    /// over the pane that has the keys.
     pub tabs: Rect,
+    /// All the room for the text, below the tab bars: one pane with its
+    /// line numbers and scroll bars, or two of them side by side.
+    pub panes: Rect,
+    /// In a window that is split, the pane that does not have the keys,
+    /// the tab bar over it, and the line between the two; without width
+    /// otherwise. The parts that follow are those of the pane that has
+    /// the keys.
+    pub beside: Rect,
+    pub beside_tabs: Rect,
+    pub divider: Rect,
     pub gutter: Rect,
     /// The text area, including a small margin on its left.
     pub text: Rect,
     /// Where the first shown column starts.
     pub text_x: i32,
+    /// The minimap, between the text and its scroll bar, from the top
+    /// of the text to the bottom of the pane; no width in a pane that
+    /// is too narrow for one.
+    pub map: Rect,
     pub vbar: Rect,
     pub hbar: Rect,
     pub corner: Rect,
@@ -112,6 +132,11 @@ enum Drag {
         grab: i32,
     },
     HBar {
+        grab: i32,
+    },
+    /// Dragging the mark of what is on screen in the minimap, held
+    /// `grab` pixels from its top.
+    Map {
         grab: i32,
     },
     /// The same for the scroll bar of the file tree.
@@ -285,6 +310,23 @@ struct FindSpots {
     all_label: &'static str,
 }
 
+/// How a pane is to be drawn, apart from what its text and its cursors
+/// are.
+struct Look {
+    /// It is the pane that has the keys: the line of the cursor is
+    /// picked out.
+    keys: bool,
+    /// The cursors are drawn.
+    carets: bool,
+    /// The bracket at the cursor and its partner, to be picked out.
+    pair: Option<Pair>,
+    /// A scroll bar is held by the mouse.
+    held_v: bool,
+    held_h: bool,
+    /// So is the mark in the minimap.
+    held_map: bool,
+}
+
 /// What the last input left waiting for a second, confirming request.
 #[derive(Clone, Copy)]
 struct Armed {
@@ -321,6 +363,17 @@ const TAB_NAME_MAX: usize = 28;
 const TREE_CELLS: i32 = 28;
 /// Cells a row of the tree moves right for each folder it is inside.
 const TREE_INDENT: i32 = 2;
+/// How much of the colour of a scroll bar's thumb the mark of what is on
+/// screen has in the minimap, out of 255; the rest is the background.
+const MAP_WINDOW: u32 = 110;
+/// How many lines of the text are read for the picture in a minimap
+/// while a frame is drawn, and at each `Tick` after it, until the
+/// picture is whole (see `minimap.rs`).
+const MAP_FRAME_LINES: usize = 512;
+const MAP_TICK_LINES: usize = 4096;
+/// And for the picture of a tab that the pane did not show before, or
+/// in a theme that was not in use: enough for a file of 8,000 lines.
+const MAP_NEW_LINES: usize = 8192;
 const BLINK_MS: u64 = 530;
 const AUTOSCROLL_MS: u64 = 50;
 /// While the folder is being searched, the window looks this often at
@@ -397,9 +450,36 @@ pub struct App {
     tree_shown: bool,
     /// The row of the tree that was clicked last, to tell a double click.
     tree_clicked: Option<usize>,
+    /// The window is split in two panes, side by side, that each show
+    /// the text of a tab: the same one or two different ones.
+    split: bool,
+    /// Which of the two the keys go to: 0 the left one, 1 the right one.
+    /// `active` is the tab that pane shows and `tab_scroll` belongs to
+    /// its row of tabs; the cursors and the scroll position of that pane
+    /// are the ones the tab's `Editor` has; see `editor/pane.rs`.
+    focus: usize,
+    /// What the other pane has of its own.
+    aside: Aside,
     /// The syntax colours of the lines last drawn; kept for its storage.
     painted: Painted,
+    /// The picture in the minimap of the left pane and of the right
+    /// one, kept from frame to frame for as long as it is right.
+    maps: [Picture; 2],
+    /// Which tab each of the two is a picture of.
+    map_tabs: [Option<usize>; 2],
+    /// The frame being drawn is for a picture of the window: the
+    /// minimaps are made to their end for it.
+    whole_maps: bool,
     dirty: bool,
+}
+
+/// What the pane that does not have the keys has of its own, besides its
+/// part of the window: the tab it shows, and how far its row of tabs is
+/// moved left. In a window that is not split it is not used.
+#[derive(Clone, Copy, Default)]
+struct Aside {
+    tab: usize,
+    tab_scroll: i32,
 }
 
 /// `text` in at most `room` characters, visibly cut when it is longer.
@@ -442,6 +522,34 @@ fn thumb_to_pos(track: i32, view: usize, total: usize, off: i32) -> usize {
     }
     let max_pos = (total - view) as u64;
     ((off.clamp(0, span) as u64 * max_pos + span as u64 / 2) / span as u64) as usize
+}
+
+/// Brings the picture of a minimap `size` pixels wide and high nearer
+/// to what it should show of the text of `editor` as that is now, by
+/// reading about `budget` lines. Returns whether there was anything left
+/// to make.
+fn map_work(
+    picture: &mut Picture,
+    editor: &mut Editor,
+    font: &Font,
+    theme: &Theme,
+    size: (i32, i32),
+    budget: usize,
+) -> bool {
+    editor.colours.follow(&editor.doc);
+    picture.aim(
+        &editor.doc.text,
+        &editor.colours,
+        theme,
+        editor.tab_width,
+        size,
+    );
+    if !picture.pending() {
+        return false;
+    }
+    let read = picture.work(&editor.colours, font, budget);
+    editor.colours.count_read(read);
+    true
 }
 
 /// 1234567 as "1,234,567".
@@ -538,7 +646,13 @@ impl App {
             tree: None,
             tree_shown: false,
             tree_clicked: None,
+            split: false,
+            focus: 0,
+            aside: Aside::default(),
             painted: Painted::default(),
+            maps: Default::default(),
+            map_tabs: [None; 2],
+            whole_maps: false,
             dirty: true,
         };
         app.sync_view();
@@ -656,11 +770,17 @@ impl App {
         self.scale = scale.clamp(1, MAX_SCALE);
         self.sync_view();
         self.editor_mut().reveal_cursor();
-        self.reveal_tab();
+        self.reveal_tabs();
         self.dirty = true;
     }
 
     pub fn layout(&self) -> Layout {
+        self.layout_of(self.focus)
+    }
+
+    /// The layout with the parts of `pane` where those of the pane that
+    /// has the keys are, and the other one beside it.
+    fn layout_of(&self, pane: usize) -> Layout {
         let (cw, lh) = (self.cell_w(), self.line_h());
         let (w, h) = (self.width.max(0), self.height.max(0));
         let bar = 10 + 4 * self.scale;
@@ -674,8 +794,8 @@ impl App {
         };
         let panel = Rect::new(0, 0, panel_w, status.y);
         let (x, w) = (panel_w, w - panel_w);
-        let tabs = Rect::new(x, 0, w, (lh + 8).min(status.y));
-        let body_y = tabs.bottom();
+        let tabs_h = (lh + 8).min(status.y);
+        let body_y = tabs_h;
         // The results panel takes its height off the bottom of the text,
         // and above it the find bar its own: a row, or two with the one
         // for replacing.
@@ -694,12 +814,42 @@ impl App {
         };
         let find = Rect::new(x, results.y - find_h, w, find_h);
         let body_h = find.y - body_y;
+        let panes = Rect::new(x, body_y, w, body_h);
+        // Split, each pane has half of the room, less the line between.
+        let line = i32::from(self.split).min(w);
+        let half = if self.split { (w - line) / 2 } else { w };
+        // The line between them goes up through the tabs: each pane has
+        // its own row of them.
+        let divider = Rect::new(x + half, 0, line, body_y + body_h);
+        let (left, right) = (
+            Rect::new(x, body_y, half, body_h),
+            Rect::new(divider.right(), body_y, w - half - line, body_h),
+        );
+        let (here, beside) = if pane == 0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let (x, w) = (here.x, here.w);
+        let tabs = Rect::new(x, 0, w, tabs_h);
+        let beside_tabs = Rect::new(beside.x, 0, beside.w, tabs_h);
 
-        let digits = self.editor().doc.text.line_count().to_string().len().max(3) as i32;
+        // The line numbers are as wide as those of the tab the pane shows.
+        let tab = match self.split && pane != self.focus {
+            true => self.tabs.get(self.aside.tab).unwrap_or(self.editor()),
+            false => self.editor(),
+        };
+        let digits = tab.doc.text.line_count().to_string().len().max(3) as i32;
         let gutter_w = ((digits + 2) * cw).min(w);
         let vbar_w = bar.min(w - gutter_w);
         let hbar_h = bar.min(body_h);
-        let text = Rect::new(x + gutter_w, body_y, w - gutter_w - vbar_w, body_h - hbar_h);
+        let map_w = minimap::width(w - gutter_w - vbar_w);
+        let text = Rect::new(
+            x + gutter_w,
+            body_y,
+            w - gutter_w - map_w - vbar_w,
+            body_h - hbar_h,
+        );
         Layout {
             panel,
             tree_head: Rect::new(0, 0, panel_w, tabs.h),
@@ -707,20 +857,29 @@ impl App {
             // from the rest.
             tree_list: Rect::new(0, body_y, (panel_w - 1).max(0), body_h),
             tabs,
+            panes,
+            beside,
+            beside_tabs,
+            divider,
             gutter: Rect::new(x, body_y, gutter_w, body_h),
             text,
             text_x: text.x + cw / 2,
-            vbar: Rect::new(text.right(), body_y, vbar_w, text.h),
+            map: Rect::new(text.right(), body_y, map_w, body_h),
+            vbar: Rect::new(text.right() + map_w, body_y, vbar_w, text.h),
             hbar: Rect::new(text.x, text.bottom(), text.w, hbar_h),
-            corner: Rect::new(text.right(), text.bottom(), vbar_w, hbar_h),
+            corner: Rect::new(text.right() + map_w, text.bottom(), vbar_w, hbar_h),
             find,
             results,
             status,
         }
     }
 
-    /// Tells the active tab how many whole lines and columns the text area holds.
+    /// Tells the active tab how many whole lines and columns the text area
+    /// holds, and first of all which pane has the keys: its cursors and
+    /// its scroll position are the ones the tab works with.
     fn sync_view(&mut self) {
+        let (pane, alone) = (self.focus, !self.same_in_both());
+        self.editor_mut().show_in(pane, alone);
         let lay = self.layout();
         let (cw, lh, now) = (self.cell_w(), self.line_h(), self.now_ms);
         let ed = self.editor_mut();
@@ -732,12 +891,27 @@ impl App {
     /// After the room for the text changed: keeps everything in range.
     fn view_changed(&mut self) {
         self.drag = Drag::None;
-        self.sync_view();
-        self.editor_mut().scroll_by(0, 0);
-        self.reveal_tab();
+        self.settle();
         self.clamp_tree();
         self.clamp_results();
         self.dirty = true;
+    }
+
+    /// Keeps the scroll position of the text and of the row of tabs in
+    /// range, in both panes of a window that is split.
+    fn settle(&mut self) {
+        self.sync_view();
+        self.editor_mut().scroll_by(0, 0);
+        self.reveal_tabs();
+    }
+
+    /// Keeps the active tab of each pane in view in its row of tabs,
+    /// after the tabs or the room for them changed.
+    fn reveal_tabs(&mut self) {
+        self.reveal_tab();
+        if self.split {
+            self.in_other_pane(App::reveal_tab);
+        }
     }
 
     // ---- file tree geometry -------------------------------------------------
@@ -844,14 +1018,19 @@ impl App {
     /// side: the left ones hold the dot for unsaved changes, the right ones
     /// the cross that closes it.
     pub fn tab_spots(&self) -> Vec<TabSpot> {
-        let lay = self.layout();
+        self.tab_spots_in(self.layout().tabs, self.tab_scroll)
+    }
+
+    /// Where each tab is in the tab bar `bar`, with the row of them
+    /// moved left by `scroll` pixels.
+    fn tab_spots_in(&self, bar: Rect, scroll: i32) -> Vec<TabSpot> {
         let (cw, lh) = (self.cell_w(), self.line_h());
-        let mut x = lay.tabs.x - self.tab_scroll;
+        let mut x = bar.x - scroll;
         self.tabs
             .iter()
             .map(|ed| {
                 let cells = App::tab_name(&ed.doc).chars().count() as i32 + 6;
-                let tab = Rect::new(x, lay.tabs.y, cells * cw, lay.tabs.h);
+                let tab = Rect::new(x, bar.y, cells * cw, bar.h);
                 x = tab.right();
                 let close = Rect::new(
                     tab.right() - 5 * cw / 2,
@@ -893,7 +1072,17 @@ impl App {
     /// A pixel on tab `number` (counted from 1), or on its close cross, if
     /// that is in view. Scripts use this to click on tabs.
     pub fn tab_pixel(&self, number: usize, close: bool) -> Option<(i32, i32)> {
-        let spots = self.tab_spots();
+        self.tab_pixel_in(self.layout().tabs, self.tab_scroll, number, close)
+    }
+
+    fn tab_pixel_in(
+        &self,
+        bar: Rect,
+        scroll: i32,
+        number: usize,
+        close: bool,
+    ) -> Option<(i32, i32)> {
+        let spots = self.tab_spots_in(bar, scroll);
         let spot = spots.get(number.checked_sub(1)?)?;
         let x = if close {
             spot.close.x + spot.close.w / 2
@@ -901,27 +1090,173 @@ impl App {
             spot.tab.x + self.cell_w()
         };
         let y = spot.tab.y + spot.tab.h / 2;
-        self.layout().tabs.contains(x, y).then_some((x, y))
+        bar.contains(x, y).then_some((x, y))
     }
 
     /// The tab bar as text, for scripts: the names in order, the active one
-    /// in brackets, a star on those with unsaved changes.
+    /// in brackets, a star on those with unsaved changes. In a window
+    /// that is split, the bar of the left pane and that of the right
+    /// one, each with the tab its pane shows in brackets.
     pub fn tab_line(&self) -> String {
-        let names: Vec<String> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, ed)| {
-                let star = if ed.doc.modified { " *" } else { "" };
-                let name = format!("{}{star}", ed.doc.name());
-                if i == self.active {
-                    format!("[{name}]")
-                } else {
-                    name
-                }
-            })
-            .collect();
-        names.join("  ")
+        let row = |shown: usize| {
+            let names: Vec<String> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, ed)| {
+                    let star = if ed.doc.modified { " *" } else { "" };
+                    let name = format!("{}{star}", ed.doc.name());
+                    if i == shown {
+                        format!("[{name}]")
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            names.join("  ")
+        };
+        if !self.split {
+            return row(self.active);
+        }
+        let (left, right) = match self.focus {
+            0 => (self.active, self.aside.tab),
+            _ => (self.aside.tab, self.active),
+        };
+        format!("left: {}; right: {}", row(left), row(right))
+    }
+
+    /// A pixel on tab `number` of the row of tabs over pane `pane`, both
+    /// counted from 1, or on its close cross, if that is in view: for
+    /// scripts to click on a tab of either pane.
+    pub fn pane_tab_pixel(&self, pane: usize, number: usize, close: bool) -> Option<(i32, i32)> {
+        if !self.split || !(1..=2).contains(&pane) {
+            return None;
+        }
+        if pane - 1 == self.focus {
+            self.tab_pixel(number, close)
+        } else {
+            let bar = self.layout().beside_tabs;
+            self.tab_pixel_in(bar, self.aside.tab_scroll, number, close)
+        }
+    }
+
+    /// Goes on making the picture in the minimap of pane `pane` (0 or
+    /// 1), if it is not whole or the text or what is noted of its
+    /// colours has moved on since. Returns whether there was anything to
+    /// make.
+    fn map_step(&mut self, pane: usize) -> bool {
+        let map = self.layout_of(pane).map;
+        if map.w == 0 {
+            return false;
+        }
+        let tab = if pane == self.focus {
+            self.active
+        } else {
+            self.aside.tab
+        };
+        // The picture of a tab that the pane has only just come to is
+        // left to the frame.
+        if self.map_tabs[pane] != Some(tab) {
+            return false;
+        }
+        let App {
+            tabs,
+            maps,
+            font,
+            theme,
+            ..
+        } = self;
+        let size = (map.w - 1, map.h);
+        map_work(
+            &mut maps[pane],
+            &mut tabs[tab],
+            font,
+            theme,
+            size,
+            MAP_TICK_LINES,
+        )
+    }
+
+    /// The same for the minimap of each pane there is.
+    fn maps_step(&mut self) -> bool {
+        let here = self.map_step(self.focus);
+        let there = self.split && self.map_step(1 - self.focus);
+        here || there
+    }
+
+    /// A minimap on show has a picture that is not whole yet.
+    fn maps_pending(&self) -> bool {
+        self.maps[self.focus].pending() || (self.split && self.maps[1 - self.focus].pending())
+    }
+
+    /// A pixel in the minimap of the pane that has the keys, on the row
+    /// that `line` (from 1) is in, for scripts to click on; none when
+    /// the pane has no minimap or the text no such line.
+    pub fn map_pixel(&self, line: usize) -> Option<(i32, i32)> {
+        self.map_pixel_in(self.focus, line)
+    }
+
+    /// The same for pane `pane`, counted from 1 at the left.
+    pub fn pane_map_pixel(&self, pane: usize, line: usize) -> Option<(i32, i32)> {
+        let panes = if self.split { 2 } else { 1 };
+        (1..=panes)
+            .contains(&pane)
+            .then(|| self.map_pixel_in(pane - 1, line))?
+    }
+
+    fn map_pixel_in(&self, pane: usize, line: usize) -> Option<(i32, i32)> {
+        let map = self.layout_of(pane).map;
+        let tab = if pane == self.focus {
+            self.active
+        } else {
+            self.aside.tab
+        };
+        let lines = self.tabs[tab].doc.text.line_count();
+        let line = line.checked_sub(1).filter(|&line| line < lines)?;
+        let row = Rows::new(lines, map.h).row_of(line) as i32;
+        (map.w > 0 && row < map.h).then(|| (map.x + map.w / 2, map.y + row))
+    }
+
+    /// The minimaps in words, for scripts: of each pane how big its
+    /// minimap is, how the lines of the text fit into it, and which of
+    /// its rows are marked for the lines on screen.
+    pub fn map_line(&mut self) -> String {
+        let pane = |app: &mut App| {
+            let map = app.layout().map;
+            if map.w == 0 {
+                return "none".to_string();
+            }
+            let ed = app.editor();
+            let lines = ed.doc.text.line_count();
+            let fit = Rows::new(lines, map.h);
+            let pitch = match fit.pitch() {
+                0 => format!("{:.1} lines a row", lines as f64 / map.h as f64),
+                1 => "1 row a line".to_string(),
+                rows => format!("{rows} rows a line"),
+            };
+            let (off, len) = fit.window(ed.top, ed.rows);
+            format!(
+                "{} by {}, {pitch}, lines {} to {} at rows {} to {}",
+                map.w - 1,
+                map.h,
+                ed.top + 1,
+                (ed.top + ed.rows).min(lines),
+                off + 1,
+                off + len
+            )
+        };
+        self.sync_view();
+        if !self.split {
+            return pane(self);
+        }
+        let here = pane(self);
+        let there = self.in_other_pane(pane);
+        let (left, right) = if self.focus == 0 {
+            (here, there)
+        } else {
+            (there, here)
+        };
+        format!("left: {left}; right: {right}")
     }
 
     /// The text position at a pixel: the nearest gap between characters,
@@ -982,6 +1317,15 @@ impl App {
         )
     }
 
+    /// Where the mark of what is on screen is in the minimap `lay.map`:
+    /// how far down it, and how high.
+    fn map_window(&self, lay: &Layout) -> (i32, i32) {
+        let ed = self.editor();
+        let fit = Rows::new(ed.doc.text.line_count(), lay.map.h);
+        let (off, len) = fit.window(ed.top, ed.rows);
+        (off as i32, len as i32)
+    }
+
     fn hthumb(&self, lay: &Layout) -> (i32, i32) {
         thumb(
             lay.hbar.w,
@@ -1004,7 +1348,9 @@ impl App {
 
     pub fn pointer(&self) -> Pointer {
         let (x, y) = self.mouse;
-        if self.layout().text.contains(x, y) && !self.opener_at(x, y) {
+        let on_text = self.layout().text.contains(x, y)
+            || (self.split && self.layout_of(1 - self.focus).text.contains(x, y));
+        if on_text && !self.opener_at(x, y) {
             Pointer::Text
         } else {
             Pointer::Arrow
@@ -1055,10 +1401,13 @@ impl App {
     }
 
     /// There is colouring or searching left to do in the tab in front,
-    /// which each `Tick` does a slice of: the window should not sleep but
-    /// come back for the next slice as soon as it has looked for input.
+    /// colouring in the tab of the other pane, whose minimap waits for
+    /// it, or a minimap whose picture is not whole. Each `Tick` does a
+    /// slice of these: the window should not sleep but come back for the
+    /// next slice as soon as it has looked for input.
     pub fn has_work(&self) -> bool {
-        self.editor().colours.pending() || self.searching()
+        let beside = self.split && self.tabs[self.aside.tab].colours.pending();
+        self.editor().colours.pending() || beside || self.searching() || self.maps_pending()
     }
 
     /// The find bar's search has not been through the whole text yet, or
@@ -1168,7 +1517,14 @@ impl App {
                     _ if on_opener => {}
                     Button::Left => self.mouse_down(x, y, clicks, mods, armed),
                     Button::Middle => {
-                        if let Some((index, _)) = self.tab_at(x, y) {
+                        // A tab in the row of either pane.
+                        let tab = match self.tab_at(x, y) {
+                            None if self.layout().beside_tabs.contains(x, y) => {
+                                self.in_other_pane(|app| app.tab_at(x, y))
+                            }
+                            tab => tab,
+                        };
+                        if let Some((index, _)) = tab {
                             self.close_tab(index, armed.close);
                         }
                     }
@@ -1203,19 +1559,34 @@ impl App {
                     // Over the tab bar the wheel moves the row of tabs.
                     let by = (dx - dy) * WHEEL_COLS * self.cell_w();
                     self.tab_scroll = (self.tab_scroll + by).clamp(0, self.max_tab_scroll());
-                } else if mods.shift {
-                    self.editor_mut().scroll_by(0, (-dy * WHEEL_COLS) as isize);
+                } else if self
+                    .layout()
+                    .beside_tabs
+                    .contains(self.mouse.0, self.mouse.1)
+                {
+                    let by = (dx - dy) * WHEEL_COLS * self.cell_w();
+                    self.in_other_pane(|app| {
+                        app.tab_scroll = (app.tab_scroll + by).clamp(0, app.max_tab_scroll());
+                    });
                 } else {
-                    self.editor_mut()
-                        .scroll_by((-dy * WHEEL_LINES) as isize, (dx * WHEEL_COLS) as isize);
+                    let (lines, cols) = if mods.shift {
+                        (0, (-dy * WHEEL_COLS) as isize)
+                    } else {
+                        ((-dy * WHEEL_LINES) as isize, (dx * WHEEL_COLS) as isize)
+                    };
+                    // The wheel moves the pane it is over, and leaves
+                    // the keys where they are.
+                    if self.layout().beside.contains(self.mouse.0, self.mouse.1) {
+                        self.in_other_pane(|app| app.editor_mut().scroll_by(lines, cols));
+                    } else {
+                        self.editor_mut().scroll_by(lines, cols);
+                    }
                 }
             }
             Event::Resize { w, h } => {
                 self.width = w;
                 self.height = h;
-                self.sync_view();
-                self.editor_mut().scroll_by(0, 0);
-                self.reveal_tab();
+                self.settle();
                 self.clamp_tree();
                 self.clamp_results();
             }
@@ -1226,8 +1597,16 @@ impl App {
                 // its colours ready. Nothing in view changes by it.
                 let ed = &mut self.tabs[self.active];
                 ed.colours.catch_up(&ed.doc, SLICE_BYTES);
+                if self.split && !self.same_in_both() {
+                    let ed = &mut self.tabs[self.aside.tab];
+                    ed.colours.catch_up(&ed.doc, SLICE_BYTES);
+                }
                 // The find bar's search goes on in the same way.
                 let mut found_more = self.find_work();
+                // And so does the making of the pictures in the minimaps:
+                // of what a frame left to make, and of what has since
+                // been learnt about the colours of text out of view.
+                found_more |= self.maps_step();
                 // What the search of the folder has found since is taken
                 // from its thread.
                 found_more |= self.results_take(Duration::ZERO);
@@ -1334,6 +1713,8 @@ impl App {
             Key::Escape if ed.sels.len() > 1 => ed.keep_one(),
             Key::Escape => ed.collapse(),
             Key::F(3) => self.find_step(!shift),
+            Key::F(6) => self.next_pane(),
+            Key::Char('\\') if ctrl => self.toggle_split(),
             Key::Char('=' | '+') if ctrl => self.set_scale(self.scale + 1),
             Key::Char('-') if ctrl => self.set_scale(self.scale - 1),
             Key::Char('0') if ctrl => self.set_scale(1),
@@ -1468,8 +1849,10 @@ impl App {
 
     // ---- tabs -------------------------------------------------------------
 
-    /// Makes tab `index` the active one. The tab left behind keeps its
-    /// cursor and scroll position, since those live in its `Editor`.
+    /// Makes tab `index` the active one: the one that the pane with the
+    /// keys shows. The other pane of a window that is split goes on
+    /// showing what it shows. The tab left behind keeps its cursor and
+    /// scroll position, since those live in its `Editor`.
     pub fn switch_to(&mut self, index: usize) {
         if index != self.active {
             // What is typed after coming back is a new step of undo.
@@ -1486,6 +1869,135 @@ impl App {
         }
         self.reveal_tab();
         self.dirty = true;
+    }
+
+    // ---- the two panes ----------------------------------------------------
+
+    /// Ctrl+\: splits the window into two panes side by side, each with
+    /// its own row of tabs, its own cursors and its own scroll position;
+    /// or, split already, makes it whole again. The new pane starts as
+    /// the one it was split from, on the same tab, and gets the keys. Of
+    /// two panes, the one that has the keys is the one that stays, with
+    /// the tab it shows.
+    fn toggle_split(&mut self) {
+        if self.split {
+            let stays = self.focus;
+            for ed in &mut self.tabs {
+                if ed.has_other() && ed.pane() != stays {
+                    ed.flip();
+                }
+                ed.close_other();
+            }
+            self.split = false;
+            self.focus = 0;
+        } else {
+            self.editor_mut().seal_undo();
+            self.split = true;
+            self.focus = 1;
+            self.aside = Aside {
+                tab: self.active,
+                tab_scroll: self.tab_scroll,
+            };
+        }
+        self.find.wanted = None;
+        self.view_changed();
+    }
+
+    /// Both panes of a window that is split show the same tab.
+    fn same_in_both(&self) -> bool {
+        self.split && self.aside.tab == self.active
+    }
+
+    /// The two panes change places: what was the other pane's own is in
+    /// the fields for the pane that has the keys, and the other way
+    /// round. `sync_view` has to follow.
+    fn swap_panes(&mut self) {
+        self.focus = 1 - self.focus;
+        std::mem::swap(&mut self.active, &mut self.aside.tab);
+        std::mem::swap(&mut self.tab_scroll, &mut self.aside.tab_scroll);
+    }
+
+    /// F6: the keys go to the other pane.
+    fn next_pane(&mut self) {
+        if self.split {
+            self.focus_pane(1 - self.focus);
+        } else {
+            self.note("One pane: Ctrl+\\ splits the window in two");
+        }
+    }
+
+    /// Gives the keys to `pane`, with its cursors where they were left.
+    fn focus_pane(&mut self, pane: usize) {
+        if !self.split || pane == self.focus {
+            return;
+        }
+        // What is typed after coming back is a new step of undo.
+        self.editor_mut().seal_undo();
+        if !self.same_in_both() {
+            // As when the tab is changed: only the text in front is
+            // searched, and the one that comes to the front from its top.
+            self.editor_mut().found.clear();
+        }
+        self.find.wanted = None;
+        self.drag = Drag::None;
+        self.swap_panes();
+        self.sync_view();
+        self.editor_mut().scroll_by(0, 0);
+        self.dirty = true;
+    }
+
+    /// Does `work` with the pane that does not have the keys in the
+    /// place of the one that has: its tab, its cursors, its scroll
+    /// position and its part of the window. Nothing else changes hands.
+    fn in_other_pane<T>(&mut self, work: impl FnOnce(&mut App) -> T) -> T {
+        self.swap_panes();
+        self.sync_view();
+        self.editor_mut().scroll_by(0, 0);
+        let done = work(self);
+        self.swap_panes();
+        self.sync_view();
+        done
+    }
+
+    /// The two panes in words, for scripts: which lines each shows, where
+    /// its cursor is, and which of them has the keys.
+    pub fn panes_line(&mut self) -> String {
+        let pane = |app: &mut App| {
+            let ed = app.editor();
+            let (line, col) = ed.line_col(ed.cursor().head);
+            let last = (ed.top + ed.rows).min(ed.doc.text.line_count());
+            format!(
+                "lines {} to {}, cursor at {}:{}",
+                ed.top + 1,
+                last,
+                line + 1,
+                col + 1
+            )
+        };
+        if !self.split {
+            return format!("one pane: {}", pane(self));
+        }
+        self.sync_view();
+        let here = pane(self);
+        let there = self.in_other_pane(pane);
+        let (left, right) = if self.focus == 0 {
+            (here, there)
+        } else {
+            (there, here)
+        };
+        let keys = ["left", "right"][self.focus];
+        format!("two panes, keys in the {keys} one; left: {left}; right: {right}")
+    }
+
+    /// The middle of the text of pane `number`, counted from 1 at the
+    /// left, for scripts to click on; none when there is no such pane.
+    pub fn pane_pixel(&self, number: usize) -> Option<(i32, i32)> {
+        let panes = if self.split { 2 } else { 1 };
+        if number == 0 || number > panes {
+            return None;
+        }
+        let text = self.layout_of(number - 1).text;
+        (text.w > 0 && text.h > 0).then(|| (text.x + text.w / 2, text.y + text.h / 2))
     }
 
     /// Ctrl+Tab and Ctrl+Shift+Tab: the tab to the right or left, going
@@ -1520,16 +2032,14 @@ impl App {
         if self.tabs.is_empty() {
             self.tabs.push(Editor::new(Document::empty()));
         }
-        // Closing the active tab moves to the one that takes its place.
-        let next = if index < self.active {
-            self.active - 1
-        } else {
-            self.active.min(self.tabs.len() - 1)
-        };
-        self.active = next;
+        // Closing the tab that a pane shows moves that pane to the one
+        // that takes its place.
+        let last = self.tabs.len() - 1;
+        let next = |tab: usize| if index < tab { tab - 1 } else { tab.min(last) };
+        self.active = next(self.active);
+        self.aside.tab = next(self.aside.tab);
         self.drag = Drag::None;
-        self.sync_view();
-        self.reveal_tab();
+        self.settle();
     }
 
     // ---- file tree --------------------------------------------------------
@@ -1954,9 +2464,9 @@ impl App {
                     false => "",
                 };
                 if let Some(AllJob::Runs(run)) = self.find.job.take()
-                    && let Some((text, caret, count)) = ed.found.replaced(run)
+                    && let Some((text, caret, count, puts)) = ed.found.replaced(run)
                 {
-                    ed.replace_text(text, caret);
+                    ed.replace_text(text, caret, puts);
                     let places = if count == 1 { "place" } else { "places" };
                     self.note(format!(
                         "Replaced in {} {places}{more}",
@@ -2017,7 +2527,7 @@ impl App {
             // replaced from here is taken back from here.
             Key::Char(
                 's' | 'w' | 'q' | 'n' | 'b' | 't' | 'f' | 'h' | 'p' | 'g' | 'z' | 'y' | '=' | '+'
-                | '-' | '0',
+                | '-' | '0' | '\\',
             )
             | Key::Tab
                 if ctrl =>
@@ -2398,7 +2908,7 @@ impl App {
                 self.prompt = None;
                 let name = self.editor().doc.name();
                 self.note(format!("Saved {name} ({} bytes)", grouped(bytes)));
-                self.reveal_tab();
+                self.reveal_tabs();
                 self.refresh_tree();
             }
             Err(why) => self.warn(format!("NOT SAVED: {why}")),
@@ -2539,6 +3049,12 @@ impl App {
     }
 
     fn mouse_down(&mut self, x: i32, y: i32, clicks: u8, mods: Mods, armed: Armed) {
+        // A click in the other pane takes the keys there, and is then a
+        // click like any other.
+        let lay = self.layout();
+        if lay.beside.contains(x, y) || lay.beside_tabs.contains(x, y) {
+            self.focus_pane(1 - self.focus);
+        }
         let lay = self.layout();
         if let Some((index, on_close)) = self.tab_at(x, y) {
             if on_close {
@@ -2580,6 +3096,18 @@ impl App {
             }
         } else if lay.panel.contains(x, y) {
             // The top of the panel, or the room below the last row.
+        } else if lay.map.contains(x, y) {
+            // On the mark of what is on screen, the mark is taken hold
+            // of where it is. Anywhere else it comes to the mouse by its
+            // middle, and is held there.
+            let (off, len) = self.map_window(&lay);
+            let at = y - lay.map.y;
+            if at >= off && at < off + len {
+                self.drag = Drag::Map { grab: at - off };
+            } else {
+                self.drag = Drag::Map { grab: len / 2 };
+                self.mouse_drag(true);
+            }
         } else if lay.vbar.contains(x, y) {
             let (off, len) = self.vthumb(&lay);
             let at = y - lay.vbar.y;
@@ -2678,6 +3206,12 @@ impl App {
                     x - lay.hbar.x - grab,
                 );
                 ed.scroll_to(ed.top, left);
+            }
+            Drag::Map { grab } => {
+                let ed = self.editor_mut();
+                let fit = Rows::new(ed.doc.text.line_count(), lay.map.h);
+                let top = fit.top_at(y - lay.map.y - grab, ed.rows);
+                ed.scroll_to(top, ed.left);
             }
             Drag::TreeBar { grab } => {
                 let fit = self.tree_fit();
@@ -2856,6 +3390,15 @@ impl App {
         out
     }
 
+    /// Draws the whole window into `canvas` for a picture of it that
+    /// does not depend on how much time there was: with the minimaps
+    /// made to their end, which a frame leaves to the `Tick`s after it.
+    pub fn render_whole(&mut self) {
+        self.whole_maps = true;
+        self.render();
+        self.whole_maps = false;
+    }
+
     /// Draws the whole window into `canvas`.
     pub fn render(&mut self) {
         self.draw_window();
@@ -2874,122 +3417,28 @@ impl App {
         }
     }
 
-    /// Draws everything but the opener.
-    fn draw_window(&mut self) {
-        self.sync_view();
-        self.editor_mut().scroll_by(0, 0);
-        // The hits are those of the text as it is now.
-        self.find_follow();
-        let lay = self.layout();
-        let bar_spots = self.find_spots(&lay);
-        let (find_count, find_alarm) = self.find_count();
-        let find_shift = self.field_shift(&self.find.field, bar_spots.field) as i32;
-        let with_shift = self.field_shift(&self.find.with, bar_spots.with) as i32;
+    /// Draws the row of tabs of a pane in `lay.tabs`: the active one is
+    /// joined to the text below it, the others sit on the bar. A dot
+    /// before the name marks unsaved changes. The line along the top of
+    /// the active tab has its colour in the pane that has the `keys`,
+    /// and is pale in the other one.
+    fn draw_tabs(&mut self, lay: &Layout, keys: bool) {
         let (cw, lh, scale) = (self.cell_w(), self.line_h(), self.scale);
-        let caret_on = self.caret_on();
-        self.caret_drawn = caret_on;
-        self.dirty = false;
-        let pair = self.bracket_pair();
-        if (self.canvas.w, self.canvas.h) != (self.width.max(1), self.height.max(1)) {
-            self.canvas.resize(self.width, self.height);
-        }
-        let held_v = matches!(self.drag, Drag::VBar { .. });
-        let held_h = matches!(self.drag, Drag::HBar { .. });
-        let (name, right) = self.status_words();
         let spots = self.tab_spots();
-        self.clamp_tree();
-        let tree_bar = self.tree_bar();
-        let tree_hover = self.tree_row_at(self.mouse.0, self.mouse.1);
-        let tree_fit = self.tree_fit();
-        let held_tree = matches!(self.drag, Drag::TreeBar { .. });
-        let shown_tree = self.tree_shown;
-        let results_view = self.results.shown.then(|| self.results_view(&lay));
         let App {
             canvas,
             tabs,
             active,
             font,
             theme,
-            message,
-            alarm,
-            prompt,
             mouse,
-            tree,
-            painted,
-            find,
-            results,
-            opener,
             ..
         } = self;
-
-        canvas.reset_clip();
-        canvas.fill(Rect::new(0, 0, canvas.w, canvas.h), theme.bg);
-
-        // The file tree: the folder's name on top, then one row per entry,
-        // moved right by its depth, with a triangle before each folder.
-        if let Some(tree) = tree.as_ref().filter(|_| shown_tree) {
-            let (head, list) = (lay.tree_head, lay.tree_list);
-            canvas.fill(lay.panel, theme.tree_bg);
-            canvas.fill(head, theme.tab_bar);
-            canvas.fill(
-                Rect::new(head.x, head.bottom() - 1, head.w, 1),
-                theme.tab_edge,
-            );
-            canvas.set_clip(Rect::new(head.x, head.y, head.w - cw / 2, head.h));
-            draw_text(
-                canvas,
-                font,
-                scale,
-                head.x + cw,
-                head.y + (head.h - lh) / 2 + scale,
-                &tree.root_name(),
-                theme.fg,
-            );
-            let bar_w = tree_bar.map_or(0, |bar| bar.w);
-            canvas.set_clip(Rect::new(list.x, list.y, list.w - bar_w, list.h));
-            // The file in the active tab is picked out, if it is listed.
-            let front = tabs[*active].doc.real_path();
-            let rows = tree.rows.iter().enumerate().skip(tree.top);
-            for (index, row) in rows.take(tree_fit + 1) {
-                let y = list.y + (index - tree.top) as i32 * lh;
-                let whole = Rect::new(list.x, y, list.w, lh);
-                let is_note = matches!(row.kind, Kind::Note { .. });
-                if row.kind == Kind::File && front.as_ref() == Some(&row.path) {
-                    canvas.fill(whole, theme.tree_active);
-                } else if tree_hover == Some(index) && !is_note {
-                    canvas.fill(whole, theme.tree_hover);
-                }
-                let x = list.x + cw / 2 + row.depth as i32 * TREE_INDENT * cw;
-                let color = match row.kind {
-                    Kind::Folder { open } => {
-                        draw_triangle(canvas, x, y, scale, open, theme.tab_fg);
-                        theme.fg
-                    }
-                    Kind::File => theme.fg,
-                    Kind::Note { alarm: true } => theme.status_alarm,
-                    Kind::Note { alarm: false } => theme.gutter_fg,
-                };
-                draw_text(canvas, font, scale, x + 2 * cw, y, &row.name, color);
-            }
-            canvas.reset_clip();
-            if let Some(bar) = tree_bar {
-                canvas.fill(bar, theme.bar_track);
-                let (off, len) = thumb(bar.h, tree_fit, tree.rows.len(), tree.top);
-                let color = if held_tree {
-                    theme.bar_thumb_held
-                } else {
-                    theme.bar_thumb
-                };
-                canvas.fill(Rect::new(bar.x + 2, bar.y + off, bar.w - 4, len), color);
-            }
-            canvas.fill(
-                Rect::new(lay.panel.right() - 1, lay.panel.y, 1, lay.panel.h),
-                theme.tab_edge,
-            );
-        }
-
-        // Tabs: the active one is joined to the text below it, the others
-        // sit on the bar. A dot before the name marks unsaved changes.
+        let accent = if keys {
+            theme.tab_accent
+        } else {
+            theme.gutter_fg
+        };
         canvas.fill(lay.tabs, theme.tab_bar);
         canvas.fill(
             Rect::new(lay.tabs.x, lay.tabs.bottom() - 1, lay.tabs.w, 1),
@@ -3003,7 +3452,7 @@ impl App {
             }
             let fg = if index == *active {
                 canvas.fill(tab, theme.bg);
-                canvas.fill(Rect::new(tab.x, tab.y, tab.w, 2 * scale), theme.tab_accent);
+                canvas.fill(Rect::new(tab.x, tab.y, tab.w, 2 * scale), accent);
                 theme.fg
             } else {
                 theme.tab_fg
@@ -3044,6 +3493,26 @@ impl App {
             );
         }
         canvas.reset_clip();
+    }
+
+    /// Draws a pane: the line numbers, the text and the scroll bars of
+    /// the active tab as its `Editor` has them now, in the parts of the
+    /// window that `lay` gives the pane that has the keys.
+    fn draw_pane(&mut self, lay: &Layout, look: Look) {
+        let (cw, lh, scale) = (self.cell_w(), self.line_h(), self.scale);
+        let App {
+            canvas,
+            tabs,
+            active,
+            font,
+            theme,
+            painted,
+            maps,
+            map_tabs,
+            focus,
+            whole_maps,
+            ..
+        } = self;
         let editor = &mut tabs[*active];
 
         // A snapshot of the text; cheap, and it lets the editor be updated below.
@@ -3070,7 +3539,7 @@ impl App {
             }
             let number = (line + 1).to_string();
             let x = lay.gutter.right() - cw - number.len() as i32 * cw;
-            let color = if line == cursor_line {
+            let color = if look.keys && line == cursor_line {
                 theme.gutter_current
             } else {
                 theme.gutter_fg
@@ -3143,7 +3612,7 @@ impl App {
                 break;
             }
             let y = lay.text.y + row as i32 * lh;
-            if line == cursor_line {
+            if look.keys && line == cursor_line {
                 canvas.fill(Rect::new(lay.text.x, y, lay.text.w, lh), theme.current_line);
             }
             let range = text.line_range(line);
@@ -3195,7 +3664,7 @@ impl App {
                                 canvas.fill(cell, theme.find_hit);
                             }
                         }
-                        if let Some(pair) = pair
+                        if let Some(pair) = look.pair
                             && (at == pair.at || Some(at) == pair.partner)
                         {
                             let (inside, edge) = if pair.partner.is_some() {
@@ -3278,13 +3747,14 @@ impl App {
             canvas.fill(Rect::new(x - 1, y, w, lh), theme.find_current_edge);
         }
 
-        // Cursors: a bar in the gap before the character. While a file name
-        // is being typed the only cursor shown is the one in the prompt,
-        // and while the find bar or the results panel has the keys, the
-        // one there.
-        let find_has_keys = find.shown && find.focus && prompt.is_none() && !opener.shown;
-        let results_have_keys = results_view.as_ref().is_some_and(|view| view.has_keys);
-        if caret_on && prompt.is_none() && !find_has_keys && !results_have_keys && !opener.shown {
+        // Cursors: a bar in the gap before the character, paler in the
+        // pane that does not have the keys.
+        let caret = if look.keys {
+            theme.caret
+        } else {
+            theme.gutter_fg
+        };
+        if look.carets {
             for sel in &editor.sels {
                 let (line, col) = if *sel == cursor {
                     (cursor_line, cursor_col)
@@ -3295,20 +3765,61 @@ impl App {
                     let x = lay.text_x + (col - left) as i32 * cw - 1;
                     canvas.fill(
                         Rect::new(x, lay.text.y + (line - top) as i32 * lh, scale + 1, lh),
-                        theme.caret,
+                        caret,
                     );
                 }
             }
         }
 
-        // Scroll bars.
+        // The minimap: a line down its left edge, the mark of what is
+        // on screen, and over that the picture of the text.
         canvas.reset_clip();
+        if lay.map.w > 0 {
+            let within = Rect::new(lay.map.x + 1, lay.map.y, lay.map.w - 1, lay.map.h);
+            // The picture of another tab than the pane showed, or in
+            // another theme, has nothing to show meanwhile: more is
+            // read for it with the frame, which is a frame after a
+            // click or a key that is seldom pressed.
+            let picture = &mut maps[*focus];
+            let new = map_tabs[*focus] != Some(*active) || !picture.is_in(theme);
+            if new {
+                picture.forget();
+                map_tabs[*focus] = Some(*active);
+            }
+            let budget = match (*whole_maps, new) {
+                (true, _) => usize::MAX,
+                (false, true) => MAP_NEW_LINES,
+                (false, false) => MAP_FRAME_LINES,
+            };
+            map_work(picture, editor, font, theme, (within.w, within.h), budget);
+            canvas.fill(lay.map, theme.bg);
+            canvas.fill(
+                Rect::new(lay.map.x, lay.map.y, 1, lay.map.h),
+                theme.gutter_bg,
+            );
+            canvas.copy(within, picture.flat());
+            let (off, len) = Rows::new(line_count, within.h).window(top, editor.rows);
+            let thumb = if look.held_map {
+                theme.bar_thumb_held
+            } else {
+                theme.bar_thumb
+            };
+            let window = Rect::new(within.x, within.y + off as i32, within.w, len as i32);
+            canvas.fill(window, stained(theme.bg, MAP_WINDOW << 24 | thumb));
+            let ink = picture.ink().get(off * within.w as usize..);
+            canvas.stain(window, ink.unwrap_or(&[]));
+        } else {
+            maps[*focus].forget();
+            map_tabs[*focus] = None;
+        }
+
+        // Scroll bars.
         canvas.fill(lay.vbar, theme.bar_track);
         canvas.fill(lay.hbar, theme.bar_track);
         canvas.fill(lay.corner, theme.bar_track);
         if line_count > editor.rows {
             let (off, len) = thumb(lay.vbar.h, editor.rows, line_count, top);
-            let color = if held_v {
+            let color = if look.held_v {
                 theme.bar_thumb_held
             } else {
                 theme.bar_thumb
@@ -3320,7 +3831,7 @@ impl App {
         }
         if editor.content_cols() > editor.cols {
             let (off, len) = thumb(lay.hbar.w, editor.cols, editor.content_cols(), left);
-            let color = if held_h {
+            let color = if look.held_h {
                 theme.bar_thumb_held
             } else {
                 theme.bar_thumb
@@ -3330,6 +3841,168 @@ impl App {
                 color,
             );
         }
+        canvas.reset_clip();
+    }
+
+    /// Draws everything but the opener.
+    fn draw_window(&mut self) {
+        self.sync_view();
+        self.editor_mut().scroll_by(0, 0);
+        // The hits are those of the text as it is now.
+        self.find_follow();
+        let lay = self.layout();
+        let bar_spots = self.find_spots(&lay);
+        let (find_count, find_alarm) = self.find_count();
+        let find_shift = self.field_shift(&self.find.field, bar_spots.field) as i32;
+        let with_shift = self.field_shift(&self.find.with, bar_spots.with) as i32;
+        let (cw, lh, scale) = (self.cell_w(), self.line_h(), self.scale);
+        let caret_on = self.caret_on();
+        self.caret_drawn = caret_on;
+        self.dirty = false;
+        let pair = self.bracket_pair();
+        if (self.canvas.w, self.canvas.h) != (self.width.max(1), self.height.max(1)) {
+            self.canvas.resize(self.width, self.height);
+        }
+        let held_v = matches!(self.drag, Drag::VBar { .. });
+        let held_h = matches!(self.drag, Drag::HBar { .. });
+        let held_map = matches!(self.drag, Drag::Map { .. });
+        let (name, right) = self.status_words();
+        self.clamp_tree();
+        let tree_bar = self.tree_bar();
+        let tree_hover = self.tree_row_at(self.mouse.0, self.mouse.1);
+        let tree_fit = self.tree_fit();
+        let held_tree = matches!(self.drag, Drag::TreeBar { .. });
+        let shown_tree = self.tree_shown;
+        let results_view = self.results.shown.then(|| self.results_view(&lay));
+        let App {
+            canvas,
+            tabs,
+            active,
+            font,
+            theme,
+            tree,
+            ..
+        } = self;
+
+        canvas.reset_clip();
+        canvas.fill(Rect::new(0, 0, canvas.w, canvas.h), theme.bg);
+
+        // The file tree: the folder's name on top, then one row per entry,
+        // moved right by its depth, with a triangle before each folder.
+        if let Some(tree) = tree.as_ref().filter(|_| shown_tree) {
+            let (head, list) = (lay.tree_head, lay.tree_list);
+            canvas.fill(lay.panel, theme.tree_bg);
+            canvas.fill(head, theme.tab_bar);
+            canvas.fill(
+                Rect::new(head.x, head.bottom() - 1, head.w, 1),
+                theme.tab_edge,
+            );
+            canvas.set_clip(Rect::new(head.x, head.y, head.w - cw / 2, head.h));
+            draw_text(
+                canvas,
+                font,
+                scale,
+                head.x + cw,
+                head.y + (head.h - lh) / 2 + scale,
+                &tree.root_name(),
+                theme.fg,
+            );
+            let bar_w = tree_bar.map_or(0, |bar| bar.w);
+            canvas.set_clip(Rect::new(list.x, list.y, list.w - bar_w, list.h));
+            // The file in the active tab is picked out, if it is listed.
+            let front = tabs[*active].doc.real_path();
+            let rows = tree.rows.iter().enumerate().skip(tree.top);
+            for (index, row) in rows.take(tree_fit + 1) {
+                let y = list.y + (index - tree.top) as i32 * lh;
+                let whole = Rect::new(list.x, y, list.w, lh);
+                let is_note = matches!(row.kind, Kind::Note { .. });
+                if row.kind == Kind::File && front.as_ref() == Some(&row.path) {
+                    canvas.fill(whole, theme.tree_active);
+                } else if tree_hover == Some(index) && !is_note {
+                    canvas.fill(whole, theme.tree_hover);
+                }
+                let x = list.x + cw / 2 + row.depth as i32 * TREE_INDENT * cw;
+                let color = match row.kind {
+                    Kind::Folder { open } => {
+                        draw_triangle(canvas, x, y, scale, open, theme.tab_fg);
+                        theme.fg
+                    }
+                    Kind::File => theme.fg,
+                    Kind::Note { alarm: true } => theme.status_alarm,
+                    Kind::Note { alarm: false } => theme.gutter_fg,
+                };
+                draw_text(canvas, font, scale, x + 2 * cw, y, &row.name, color);
+            }
+            canvas.reset_clip();
+            if let Some(bar) = tree_bar {
+                canvas.fill(bar, theme.bar_track);
+                let (off, len) = thumb(bar.h, tree_fit, tree.rows.len(), tree.top);
+                let color = if held_tree {
+                    theme.bar_thumb_held
+                } else {
+                    theme.bar_thumb
+                };
+                canvas.fill(Rect::new(bar.x + 2, bar.y + off, bar.w - 4, len), color);
+            }
+            canvas.fill(
+                Rect::new(lay.panel.right() - 1, lay.panel.y, 1, lay.panel.h),
+                theme.tab_edge,
+            );
+        }
+
+        canvas.reset_clip();
+        // The text: the pane that has the keys and, in a window that is
+        // split, the other one beside it, with a line between the two.
+        // While a file name is being typed the only cursor shown is the
+        // one in the prompt, and while the find bar, the results panel
+        // or the opener has the keys, the one there.
+        let find_has_keys =
+            self.find.shown && self.find.focus && self.prompt.is_none() && !self.opener.shown;
+        let results_have_keys = results_view.as_ref().is_some_and(|view| view.has_keys);
+        let text_has_keys =
+            self.prompt.is_none() && !find_has_keys && !results_have_keys && !self.opener.shown;
+        self.draw_tabs(&lay, true);
+        self.draw_pane(
+            &lay,
+            Look {
+                keys: true,
+                carets: caret_on && text_has_keys,
+                pair,
+                held_v,
+                held_h,
+                held_map,
+            },
+        );
+        if self.split {
+            self.in_other_pane(|app| {
+                let lay = app.layout();
+                app.draw_tabs(&lay, false);
+                app.draw_pane(
+                    &lay,
+                    Look {
+                        keys: false,
+                        carets: true,
+                        pair: None,
+                        held_v: false,
+                        held_h: false,
+                        held_map: false,
+                    },
+                );
+            });
+            self.canvas.fill(lay.divider, self.theme.tab_edge);
+        }
+        let App {
+            canvas,
+            font,
+            theme,
+            message,
+            alarm,
+            prompt,
+            mouse,
+            find,
+            results,
+            ..
+        } = self;
 
         // The find bar: an arrow for its second row, the text looked for
         // in a box, the count of hits or what is wrong with the pattern,
@@ -3689,11 +4362,13 @@ mod tests {
         let lay = app.layout();
         assert_eq!(lay.tabs, Rect::new(0, 0, 640, 24));
         assert_eq!(lay.gutter, Rect::new(0, 24, 40, 378));
-        assert_eq!(lay.text, Rect::new(40, 24, 586, 364));
+        assert_eq!(lay.text, Rect::new(40, 24, 505, 364));
+        assert_eq!(lay.map, Rect::new(545, 24, 81, 378));
         assert_eq!(lay.vbar, Rect::new(626, 24, 14, 364));
-        assert_eq!(lay.hbar, Rect::new(40, 388, 586, 14));
+        assert_eq!(lay.hbar, Rect::new(40, 388, 505, 14));
+        assert_eq!(lay.corner, Rect::new(626, 388, 14, 14));
         assert_eq!(lay.status, Rect::new(0, 402, 640, 22));
-        assert_eq!((app.editor().rows, app.editor().cols), (22, 72));
+        assert_eq!((app.editor().rows, app.editor().cols), (22, 62));
     }
 
     #[test]
@@ -5228,7 +5903,7 @@ mod tests {
         });
         assert_eq!(
             app.editor().left,
-            203 - 72,
+            203 - 62,
             "the widest line, the cursor cell, the margin"
         );
         app.handle(Event::Wheel {
@@ -5326,7 +6001,7 @@ mod tests {
             clicks: 1,
             mods: NONE,
         });
-        assert_eq!(app.editor().left, app.editor().max_left() - 72);
+        assert_eq!(app.editor().left, app.editor().max_left() - 62);
     }
 
     #[test]
@@ -5638,7 +6313,7 @@ mod tests {
         let mut app = app("Hi");
         key(&mut app, Key::Char('='), CTRL);
         assert_eq!(app.scale(), 2);
-        assert_eq!((app.editor().rows, app.editor().cols), (10, 33));
+        assert_eq!((app.editor().rows, app.editor().cols), (10, 28));
         app.render();
         app.handle(Event::Wheel {
             dx: 0,
@@ -6332,9 +7007,10 @@ mod tests {
         assert_eq!(lay.tree_list, Rect::new(0, 24, 223, 378));
         assert_eq!(lay.tabs, Rect::new(224, 0, 416, 24));
         assert_eq!(lay.gutter, Rect::new(224, 24, 40, 378));
-        assert_eq!(lay.text, Rect::new(264, 24, 362, 364));
+        assert_eq!(lay.text, Rect::new(264, 24, 290, 364));
+        assert_eq!(lay.map, Rect::new(554, 24, 72, 378));
         assert_eq!(lay.status, before.status, "the status line keeps its width");
-        assert_eq!((app.editor().rows, app.editor().cols), (22, 44));
+        assert_eq!((app.editor().rows, app.editor().cols), (22, 35));
         assert_eq!(app.tab_spots()[0].tab.x, 224);
         // Clicks in the text still land on the character under them.
         click(&mut app, 1, 7);
@@ -6351,7 +7027,7 @@ mod tests {
             (hidden.tabs, hidden.gutter, hidden.text, hidden.vbar),
             (before.tabs, before.gutter, before.text, before.vbar)
         );
-        assert_eq!(app.editor().cols, 72);
+        assert_eq!(app.editor().cols, 62);
         assert_eq!(app.tree_pixel("a.txt"), None);
         // A click where the tree was goes to the text.
         click_at(&mut app, (100, 30), Button::Left);
@@ -7219,24 +7895,55 @@ mod tests {
         assert!(drawn_in(&app, 0, 5, theme.fg));
     }
 
+    /// The pixels of the minimap of the pane that has the keys, row
+    /// after row, without the line down its left edge.
+    fn map_pixels(app: &App) -> Vec<u32> {
+        let map = app.layout().map;
+        (map.y..map.bottom())
+            .flat_map(|y| (map.x + 1..map.right()).map(move |x| (x, y)))
+            .map(|(x, y)| app.canvas.pixel(x, y))
+            .collect()
+    }
+
     #[test]
-    fn the_rest_of_a_big_file_is_coloured_tick_by_tick_without_redrawing() {
+    fn the_rest_of_a_big_file_is_coloured_tick_by_tick_and_only_the_minimap_is_drawn_again() {
         let text = crate::colour::tests::rust_text(8000);
         let mut app = app_with(&["a.txt"]);
         app.tabs[0] = named("big.rs", &text);
         app.add_tab(named("b.txt", "plain"));
         app.render();
-        // The first picture read the lines in view and no more.
+        // The first picture read the lines in view and no more: the
+        // minimap shows the rest of the text without its colours.
         assert!(app.colour_read() < 4000, "{}", app.colour_read());
         assert!(app.has_work());
-        let mut ticks = 0;
+        let first = map_pixels(&app);
+        let (mut ticks, mut drawn) = (0, Vec::new());
         while app.has_work() {
             app.handle(Event::Tick);
             ticks += 1;
-            assert!(!app.needs_redraw(), "work in the background draws nothing");
+            if app.needs_redraw() {
+                drawn.push(ticks as usize);
+                app.render();
+            }
             assert!(app.colour_read() < (ticks + 1) * (SLICE_BYTES as u64 + 8000));
         }
-        assert_eq!(ticks as usize, text.len() / SLICE_BYTES + 1);
+        // Work in the background draws nothing that is in view. What is
+        // drawn again is the minimap, which shows all of the text: when
+        // the text has been read to its end, with the colours of what
+        // was out of view, which takes this picture two ticks.
+        let slices = text.len() / SLICE_BYTES + 1;
+        assert_eq!(drawn, [slices, slices + 1]);
+        assert_eq!(ticks as usize, slices + 1);
+        // The text is black on white, and so is what the minimap shows
+        // of it until its colours are known.
+        let greys = |map: &[u32]| {
+            let grey =
+                |&pixel: &u32| pixel >> 16 == (pixel >> 8) & 0xFF && pixel >> 16 == pixel & 0xFF;
+            map.iter().skip(80 * 40).all(grey)
+        };
+        assert!(greys(&first), "no colours yet below the first rows");
+        assert!(first.iter().skip(80 * 40).any(|&pixel| pixel != 0xFFFFFF));
+        assert!(!greys(&map_pixels(&app)));
         // Now a jump to the end reads only what it shows.
         let was = app.colour_read();
         key(&mut app, Key::End, CTRL);
@@ -8236,6 +8943,8 @@ mod tests {
     #[test]
     fn hits_in_a_very_long_line_are_marked_where_it_is_in_view() {
         let mut app = app(&"ab, ".repeat(300_000));
+        // A width at which the columns come in whole fours.
+        app.handle(Event::Resize { w: 656, h: 424 });
         press_key(&mut app, FIND);
         keys(&mut app, "ab");
         while app.searching() {
@@ -8890,5 +9599,1256 @@ mod tests {
         }
         assert_eq!(text(&app), "let total = total + sum;\n".repeat(60_000));
         assert!(app.status_line().contains("Replaced in 60,000 places"));
+    }
+
+    // ---- two panes ----------------------------------------------------------
+
+    const SPLIT: (Key, Mods) = (Key::Char('\\'), CTRL);
+    const NEXT_PANE: (Key, Mods) = (Key::F(6), NONE);
+
+    /// Turns the wheel `notches` towards the end of the text.
+    fn wheel(app: &mut App, notches: i32) {
+        app.handle(Event::Wheel {
+            dx: 0,
+            dy: -notches,
+            mods: NONE,
+        });
+    }
+
+    #[test]
+    fn ctrl_backslash_splits_the_window_into_two_panes_side_by_side() {
+        let mut app = app(&long_text());
+        let whole = app.layout();
+        assert_eq!(whole.panes, Rect::new(0, 24, 640, 378));
+        assert_eq!((whole.beside.w, whole.divider.w), (0, 0));
+        assert_eq!(app.panes_line(), "one pane: lines 1 to 22, cursor at 1:1");
+        key(&mut app, Key::Down, NONE);
+
+        press_key(&mut app, SPLIT);
+        // The keys are in the new pane, on the right; each pane has its
+        // line numbers and its scroll bars, and a line is between them.
+        let (left, right) = (app.layout_of(0), app.layout());
+        assert_eq!(right.panes, whole.panes);
+        assert_eq!(right.status, whole.status);
+        // Each has its row of tabs too, and the line goes up between them.
+        assert_eq!(whole.tabs, Rect::new(0, 0, 640, 24));
+        assert_eq!(left.tabs, Rect::new(0, 0, 319, 24));
+        assert_eq!(right.tabs, Rect::new(320, 0, 320, 24));
+        assert_eq!(
+            (right.beside_tabs, left.beside_tabs),
+            (left.tabs, right.tabs)
+        );
+        assert_eq!(right.divider, Rect::new(319, 0, 1, 402));
+        assert_eq!(right.beside, Rect::new(0, 24, 319, 378));
+        assert_eq!(left.beside, Rect::new(320, 24, 320, 378));
+        assert_eq!(left.gutter, Rect::new(0, 24, 40, 378));
+        assert_eq!(left.text, Rect::new(40, 24, 212, 364));
+        assert_eq!(left.map, Rect::new(252, 24, 53, 378));
+        assert_eq!(left.vbar, Rect::new(305, 24, 14, 364));
+        assert_eq!(left.hbar, Rect::new(40, 388, 212, 14));
+        assert_eq!(right.gutter, Rect::new(320, 24, 40, 378));
+        assert_eq!(right.text, Rect::new(360, 24, 213, 364));
+        assert_eq!(right.map, Rect::new(573, 24, 53, 378));
+        assert_eq!(right.vbar, Rect::new(626, 24, 14, 364));
+        assert_eq!(right.hbar, Rect::new(360, 388, 213, 14));
+        assert_eq!((app.editor().rows, app.editor().cols), (22, 26));
+        assert_eq!(
+            app.panes_line(),
+            "two panes, keys in the right one; left: lines 1 to 22, cursor at 2:1; \
+             right: lines 1 to 22, cursor at 2:1"
+        );
+        assert_eq!(app.tabs.len(), 1, "both show the text of the one tab");
+
+        // Both show the same text. The line of the cursor is picked out
+        // in the pane that has the keys only, and the cursor of the
+        // other one is paler.
+        app.render();
+        let theme = app.theme;
+        for y in left.text.y..left.text.bottom() {
+            // The second line is the one with the cursors.
+            if (40..56).contains(&y) {
+                continue;
+            }
+            for dx in 0..left.text.w {
+                assert_eq!(
+                    app.canvas.pixel(left.text.x + dx, y),
+                    app.canvas.pixel(right.text.x + dx, y),
+                    "at {dx}, {y}"
+                );
+            }
+        }
+        let bar = 2 * 16;
+        assert_eq!(count_color(&app, right.text, theme.caret), bar);
+        assert_eq!(count_color(&app, left.text, theme.caret), 0);
+        assert_eq!(count_color(&app, left.text, theme.gutter_fg), bar);
+        assert!(count_color(&app, right.text, theme.current_line) > 0);
+        assert_eq!(count_color(&app, left.text, theme.current_line), 0);
+        assert_eq!(count_color(&app, left.gutter, theme.gutter_current), 0);
+        assert!(count_color(&app, right.gutter, theme.gutter_current) > 0);
+        assert_eq!(count_color(&app, right.divider, theme.tab_edge), 402);
+        // The tab of the pane that has the keys has its line in colour,
+        // the tab of the other one a pale line.
+        // (The tab is 14 cells wide, less the line at its right edge.)
+        let line = (14 * 8 - 1) * 2;
+        assert_eq!(count_color(&app, right.tabs, theme.tab_accent), line);
+        assert_eq!(count_color(&app, left.tabs, theme.tab_accent), 0);
+        assert_eq!(count_color(&app, left.tabs, theme.gutter_fg), line);
+
+        // Again, and the window is whole.
+        press_key(&mut app, SPLIT);
+        let lay = app.layout();
+        assert_eq!(
+            (lay.gutter, lay.text, lay.map),
+            (whole.gutter, whole.text, whole.map)
+        );
+        assert_eq!((lay.tabs, lay.beside_tabs.w), (whole.tabs, 0));
+        assert_eq!((lay.beside.w, lay.divider.w), (0, 0));
+        assert_eq!(app.panes_line(), "one pane: lines 1 to 22, cursor at 2:1");
+        assert_eq!((app.editor().rows, app.editor().cols), (22, 62));
+        app.render();
+        assert_eq!(count_color(&app, lay.text, theme.caret), bar);
+
+        // With one pane there is no other to go to.
+        press_key(&mut app, NEXT_PANE);
+        assert!(message(&app).contains("Ctrl+\\ splits"));
+    }
+
+    #[test]
+    fn each_pane_has_its_own_cursor_and_scroll_position_in_the_one_text() {
+        let mut app = app(&long_text());
+        press_key(&mut app, SPLIT);
+        wheel(&mut app, 20);
+        click(&mut app, 70, 5);
+        typed(&mut app, "X");
+        assert_eq!((app.editor().top, where_is(&app)), (60, (70, 6)));
+
+        // F6 goes to the other pane, which is where it was left.
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(app.focus, 0);
+        assert_eq!((app.editor().top, where_is(&app)), (0, (1, 1)));
+        assert!(text(&app).contains("lineX 70 "), "it is the same text");
+        typed(&mut app, "Y");
+        assert!(text(&app).starts_with("Yline 1 "));
+        assert_eq!(where_is(&app), (1, 2));
+
+        // What is typed here leaves the other pane where it is in the
+        // text: a line more above it, and it shows the same lines.
+        key(&mut app, Key::Enter, NONE);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(app.focus, 1);
+        assert_eq!((app.editor().top, where_is(&app)), (61, (71, 6)));
+        typed(&mut app, "Z");
+        assert!(text(&app).contains("lineXZ 70 "));
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!((app.editor().top, where_is(&app)), (0, (2, 1)));
+
+        // The picture has both: each pane the lines of its own place.
+        app.render();
+        let (left, right) = (app.layout(), app.layout_of(1));
+        let (lh, cw) = (app.line_h(), app.cell_w());
+        let row =
+            |lay: &Layout, row: i32| Rect::new(lay.text.x, lay.text.y + row * lh, 12 * cw, lh);
+        let ink = |app: &App, rect: Rect| count_color(app, rect, app.theme.fg);
+        // The first line of the left pane is the `Y` by itself; line 71
+        // is the tenth of the right pane, and has its cursor.
+        assert!(ink(&app, row(&left, 0)) > 0);
+        assert!(ink(&app, row(&left, 0)) < ink(&app, row(&left, 1)));
+        assert_eq!(
+            count_color(&app, row(&right, 9), app.theme.gutter_fg),
+            2 * 16
+        );
+        assert_eq!(count_color(&app, right.text, app.theme.gutter_fg), 2 * 16);
+        assert_eq!(
+            app.status_line()
+                .split("  |  ")
+                .nth(1)
+                .unwrap()
+                .split("   ")
+                .next(),
+            Some("Ln 2, Col 1")
+        );
+    }
+
+    #[test]
+    fn a_click_in_the_other_pane_takes_the_keys_there_and_the_wheel_does_not() {
+        let mut app = app(&long_text());
+        press_key(&mut app, SPLIT);
+        let left = app.pane_pixel(1).unwrap();
+        assert!(app.layout().beside.contains(left.0, left.1));
+
+        // The wheel moves the pane the mouse is over.
+        app.handle(Event::MouseMove {
+            x: left.0,
+            y: left.1,
+        });
+        assert_eq!(app.pointer(), Pointer::Text);
+        wheel(&mut app, 5);
+        assert_eq!((app.focus, app.editor().top), (1, 0));
+        assert!(
+            app.panes_line()
+                .contains("left: lines 16 to 37, cursor at 1:1")
+        );
+        typed(&mut app, "r");
+        assert!(
+            text(&app).starts_with("rline 1 "),
+            "the keys stayed on the right"
+        );
+
+        // A click there is a click in the text of that pane.
+        let lay = app.layout_of(0);
+        let at = (lay.text_x + 3 * 8 + 1, lay.text.y + 2 * 16 + 4);
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(app.focus, 0);
+        assert_eq!((app.editor().top, where_is(&app)), (15, (18, 4)));
+        assert!(
+            app.panes_line()
+                .contains("right: lines 1 to 22, cursor at 1:2")
+        );
+        typed(&mut app, "l");
+        assert!(text(&app).contains("\nlinle 18 "));
+
+        // A double click takes a word there, a line number the line.
+        let right = app.pane_pixel(2).unwrap();
+        click_at(&mut app, right, Button::Left);
+        assert_eq!(app.focus, 1);
+        click(&mut app, 3, 2);
+        press(&mut app, 3, 2, 2, NONE);
+        release(&mut app);
+        assert_eq!(selection(&app), "line");
+        let lay = app.layout_of(0);
+        click_at(&mut app, (lay.gutter.x + 4, lay.text.y + 4), Button::Left);
+        assert_eq!(app.focus, 0);
+        assert_eq!(
+            selection(&app),
+            "line 16 abcdefghij".to_string() + &"abcdefghij".repeat(15) + "\n"
+        );
+        // What was selected on the right is still selected there.
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(selection(&app), "line");
+
+        // A click on a scroll bar of the other pane, below its thumb,
+        // takes the keys there too and moves that pane a page.
+        let lay = app.layout_of(0);
+        let top = app.panes_line();
+        assert!(top.contains("left: lines 16 to 37"), "{top}");
+        click_at(
+            &mut app,
+            (lay.vbar.x + 4, lay.vbar.bottom() - 4),
+            Button::Left,
+        );
+        assert_eq!((app.focus, app.editor().top), (0, 15 + 22));
+        assert!(app.panes_line().contains("right: lines 1 to 22"));
+        press_key(&mut app, NEXT_PANE);
+
+        // A drag begun in one pane does not select in the other.
+        press(&mut app, 5, 1, 1, NONE);
+        press_key(&mut app, NEXT_PANE);
+        let before = app.editor().cursor();
+        app.handle(Event::MouseMove { x: 100, y: 200 });
+        assert_eq!(app.editor().cursor(), before);
+    }
+
+    /// Clicks on tab `number` in the row of tabs over `pane`, both from 1.
+    fn click_pane_tab(app: &mut App, pane: usize, number: usize) {
+        let at = app
+            .pane_tab_pixel(pane, number, false)
+            .expect("tab is in view");
+        click_at(app, at, Button::Left);
+    }
+
+    #[test]
+    fn each_pane_shows_a_tab_of_its_own() {
+        let mut app = app(&long_text());
+        app.add_tab(named("b.txt", &long_text()));
+        app.add_tab(named("c.txt", "see\n"));
+        press_key(&mut app, SPLIT);
+        // Split, both panes show the tab there was.
+        assert_eq!(
+            app.tab_line(),
+            "left: [untitled]  b.txt  c.txt; right: [untitled]  b.txt  c.txt"
+        );
+
+        // Ctrl+Tab changes the tab of the pane that has the keys, and
+        // what is typed goes into the file there.
+        key(&mut app, Key::Tab, CTRL);
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!(
+            app.tab_line(),
+            "left: [untitled]  b.txt  c.txt; right: untitled  b.txt  [c.txt]"
+        );
+        typed(&mut app, "I ");
+        assert_eq!(text(&app), "I see\n");
+        assert_eq!(
+            app.panes_line(),
+            "two panes, keys in the right one; left: lines 1 to 22, cursor at 1:1; \
+             right: lines 1 to 2, cursor at 1:3"
+        );
+        // The picture has the long text on the left and the short one on
+        // the right, each under its own numbers.
+        app.render();
+        let (left, right) = (app.layout_of(0), app.layout_of(1));
+        let ink = |app: &App, rect: Rect| count_color(app, rect, app.theme.fg);
+        assert!(ink(&app, left.text) > 20 * ink(&app, right.text));
+        assert!(ink(&app, right.text) > 0);
+        assert!(
+            count_color(&app, left.gutter, app.theme.gutter_fg)
+                > 5 * count_color(&app, right.gutter, app.theme.gutter_fg)
+        );
+
+        // The other pane and its file are where they were, and take
+        // what is typed there.
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!((app.focus, app.active), (0, 0));
+        typed(&mut app, "A");
+        assert!(text(&app).starts_with("Aline 1 "));
+        assert_eq!(
+            app.tab_line(),
+            "left: [untitled *]  b.txt  c.txt *; right: untitled *  b.txt  [c.txt *]"
+        );
+        // Each file has its own history: Ctrl+Z here leaves the other.
+        press_key(&mut app, UNDO);
+        assert!(text(&app).starts_with("line 1 "));
+        press_key(&mut app, UNDO);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(text(&app), "I see\n");
+
+        // A click on a tab of the other pane's row gives that pane the
+        // keys and that tab.
+        click_pane_tab(&mut app, 1, 2);
+        assert_eq!((app.focus, app.active), (0, 1));
+        assert_eq!(
+            app.tab_line(),
+            "left: untitled  [b.txt]  c.txt *; right: untitled  b.txt  [c.txt *]"
+        );
+        // And both panes can come to show one file again: the pane that
+        // comes to it starts where the other one is in it.
+        move_to(&mut app, 5, 1);
+        wheel(&mut app, 10);
+        click_pane_tab(&mut app, 2, 2);
+        assert_eq!((app.focus, app.active, app.editor().top), (1, 1, 30));
+        move_to(&mut app, 35, 1);
+        wheel(&mut app, 1);
+        assert_eq!(
+            app.panes_line(),
+            "two panes, keys in the right one; left: lines 31 to 52, cursor at 1:1; \
+             right: lines 34 to 55, cursor at 1:1"
+        );
+    }
+
+    #[test]
+    fn a_tab_keeps_its_place_in_each_pane_that_has_shown_it() {
+        let mut app = app(&long_text());
+        app.add_tab(named("b.txt", &long_text()));
+        press_key(&mut app, SPLIT);
+        // The first tab is in both panes: ten notches down on the right,
+        // at the top on the left.
+        wheel(&mut app, 10);
+        // The right pane goes to the second tab and three notches down.
+        key(&mut app, Key::Tab, CTRL);
+        wheel(&mut app, 3);
+        assert_eq!((app.active, app.editor().top), (1, 9));
+        // Back in the first tab it is where it left it, and the left
+        // pane is still at the top of that tab.
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!((app.active, app.editor().top), (0, 30));
+        assert!(app.panes_line().contains("left: lines 1 to 22"));
+
+        // The second tab was in the right pane only, and has the one
+        // place: the left pane finds it where the right one left it.
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!((app.focus, app.active, app.editor().top), (0, 1, 9));
+        assert!(!app.editor().has_other());
+        // Until both show it: then each has its own.
+        wheel(&mut app, 2);
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!((app.focus, app.active, app.editor().top), (1, 1, 15));
+        wheel(&mut app, 5);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(app.editor().top, 15);
+        assert!(app.panes_line().contains("right: lines 31 to 52"));
+
+        // A new tab is in the pane that has the keys only.
+        key(&mut app, Key::Char('n'), CTRL);
+        typed(&mut app, "new");
+        assert_eq!(
+            app.tab_line(),
+            "left: untitled  b.txt  [untitled *]; right: untitled  [b.txt]  untitled *"
+        );
+        // A cursor goes with what is typed where it is, from either pane.
+        press_key(&mut app, NEXT_PANE);
+        click_pane_tab(&mut app, 2, 3);
+        typed(&mut app, "er");
+        key(&mut app, Key::Home, NONE);
+        typed(&mut app, "a ");
+        press_key(&mut app, NEXT_PANE);
+        typed(&mut app, " tab");
+        assert_eq!(text(&app), "a newer tab");
+        app.render();
+    }
+
+    #[test]
+    fn a_tab_that_is_closed_is_closed_in_both_panes() {
+        let mut app = app_with(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        press_key(&mut app, SPLIT);
+        click_pane_tab(&mut app, 1, 2);
+        click_pane_tab(&mut app, 2, 4);
+        assert_eq!(
+            app.tab_line(),
+            "left: a.txt  [b.txt]  c.txt  d.txt; right: a.txt  b.txt  c.txt  [d.txt]"
+        );
+        // A tab that neither shows: both go on with their files.
+        let at = app.pane_tab_pixel(2, 1, true).unwrap();
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(
+            app.tab_line(),
+            "left: [b.txt]  c.txt  d.txt; right: b.txt  c.txt  [d.txt]"
+        );
+        assert_eq!((app.focus, text(&app).as_str()), (1, "d.txt"));
+        // The tab of the other pane, by the cross in this pane's row:
+        // the other pane shows the tab that takes its place.
+        let at = app.pane_tab_pixel(2, 1, true).unwrap();
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(
+            app.tab_line(),
+            "left: [c.txt]  d.txt; right: c.txt  [d.txt]"
+        );
+        // The middle button on a tab of the other pane's row closes it
+        // and leaves the keys where they are.
+        key(&mut app, Key::Char('n'), CTRL);
+        let at = app.pane_tab_pixel(1, 3, false).unwrap();
+        click_at(&mut app, at, Button::Middle);
+        assert_eq!(
+            app.tab_line(),
+            "left: [c.txt]  d.txt; right: c.txt  [d.txt]"
+        );
+        assert_eq!(app.focus, 1);
+        // Ctrl+W closes the tab of the pane that has the keys.
+        key(&mut app, Key::Char('w'), CTRL);
+        assert_eq!(app.tab_line(), "left: [c.txt]; right: [c.txt]");
+        key(&mut app, Key::Char('w'), CTRL);
+        assert_eq!(app.tab_line(), "left: [untitled]; right: [untitled]");
+        app.render();
+        // One with unsaved changes asks first, in the pane that has the
+        // keys.
+        typed(&mut app, "x");
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Char('n'), CTRL);
+        let at = app.pane_tab_pixel(2, 1, true).unwrap();
+        click_at(&mut app, at, Button::Left);
+        assert_eq!((app.focus, app.active), (1, 0));
+        assert!(app.alarmed());
+        assert_eq!(app.tabs.len(), 2);
+    }
+
+    #[test]
+    fn each_pane_moves_its_own_row_of_tabs() {
+        let names: Vec<String> = (1..=12).map(|n| format!("file-{n}.txt")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut app = app_with(&names);
+        press_key(&mut app, SPLIT);
+        // The last tab on the right: its row moves to show it.
+        for _ in 0..11 {
+            key(&mut app, Key::Tab, CTRL);
+        }
+        let lay = app.layout();
+        assert!(app.tab_scroll > 0);
+        assert_eq!(app.tab_spots()[11].tab.right(), lay.tabs.right());
+        assert_eq!(app.aside.tab_scroll, 0);
+        assert!(app.pane_tab_pixel(1, 1, false).is_some());
+        assert!(app.pane_tab_pixel(1, 12, false).is_none());
+        assert!(app.pane_tab_pixel(2, 12, false).is_some());
+        assert!(app.pane_tab_pixel(2, 1, false).is_none());
+        // The wheel over the other row moves that one, and leaves the
+        // keys and the tab of either pane.
+        let scroll = app.tab_scroll;
+        app.handle(Event::MouseMove {
+            x: lay.beside_tabs.x + 5,
+            y: lay.beside_tabs.y + 5,
+        });
+        wheel(&mut app, 2);
+        assert!(app.aside.tab_scroll > 0);
+        assert_eq!(
+            (app.tab_scroll, app.focus, app.active, app.aside.tab),
+            (scroll, 1, 11, 0)
+        );
+        // In the picture each row is cut at the line between the panes.
+        app.render();
+        assert_eq!(
+            count_color(&app, lay.divider, app.theme.tab_edge),
+            lay.divider.h as usize
+        );
+        // A narrower window keeps both tabs in view.
+        app.handle(Event::Resize { w: 400, h: 300 });
+        let lay = app.layout();
+        assert_eq!(app.tab_spots()[11].tab.right(), lay.tabs.right());
+        press_key(&mut app, NEXT_PANE);
+        let tab = app.tab_spots()[0].tab;
+        assert!(tab.x >= app.layout().tabs.x);
+    }
+
+    #[test]
+    fn the_find_bar_searches_the_file_of_the_pane_that_has_the_keys() {
+        let mut app = app(&long_text());
+        app.add_tab(named("b.txt", "line 7 is here\nand line 70\n"));
+        press_key(&mut app, SPLIT);
+        key(&mut app, Key::Tab, CTRL);
+        key(&mut app, Key::Char('f'), CTRL);
+        keys(&mut app, "line 7");
+        app.render();
+        let (left, right) = (app.layout_of(0), app.layout_of(1));
+        let marks = |app: &App, rect: Rect| {
+            count_color(app, rect, app.theme.find_hit)
+                + count_color(app, rect, app.theme.find_current)
+        };
+        // The hits are marked in the file that is searched, not in the
+        // other pane's.
+        assert!(marks(&app, right.text) > 0);
+        assert_eq!(marks(&app, left.text), 0);
+        assert!(app.find_line().contains("1 of 2"));
+        // With the keys in the other pane, its file is the one searched.
+        key(&mut app, Key::Escape, NONE);
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Char('f'), CTRL);
+        app.render();
+        assert!(marks(&app, left.text) > 0);
+        assert_eq!(marks(&app, right.text), 0);
+        assert!(app.find_line().contains("11 results"));
+    }
+
+    #[test]
+    fn a_window_made_whole_again_keeps_the_pane_that_has_the_keys() {
+        let mut app = app(&long_text());
+        app.add_tab(named("b.txt", &long_text()));
+        // The left pane on the second tab, two notches down; the right
+        // one on the first, thirty lines down with the cursor in line
+        // 40, and with the keys.
+        press_key(&mut app, SPLIT);
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Tab, CTRL);
+        wheel(&mut app, 2);
+        press_key(&mut app, NEXT_PANE);
+        wheel(&mut app, 10);
+        click(&mut app, 40, 3);
+        assert_eq!((app.active, app.focus), (0, 1));
+
+        press_key(&mut app, SPLIT);
+        assert_eq!(app.tab_line(), "[untitled]  b.txt");
+        assert_eq!((app.editor().top, where_is(&app)), (30, (40, 3)));
+        assert_eq!(app.editor().pane(), 0);
+        // The other tab, which only the pane that went had shown, is
+        // where that pane left it.
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!(app.editor().top, 6);
+        key(&mut app, Key::Tab, CTRL);
+
+        // Split again, both panes are the one there was.
+        press_key(&mut app, SPLIT);
+        assert_eq!(
+            app.panes_line(),
+            "two panes, keys in the right one; left: lines 31 to 52, cursor at 40:3; \
+             right: lines 31 to 52, cursor at 40:3"
+        );
+        // And made whole from the left, the left one stays.
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Home, CTRL);
+        press_key(&mut app, SPLIT);
+        assert_eq!((app.editor().top, where_is(&app)), (0, (1, 1)));
+        assert!(!app.editor().has_other());
+    }
+
+    #[test]
+    fn what_was_typed_in_one_pane_is_undone_from_either() {
+        let mut app = app("one\ntwo\nthree\n");
+        press_key(&mut app, SPLIT);
+        keys(&mut app, "ab");
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::End, CTRL);
+        // No pause, and still a step of its own: it is another place.
+        keys(&mut app, "cd");
+        assert_eq!(text(&app), "abone\ntwo\nthree\ncd");
+
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), "abone\ntwo\nthree\n");
+        // The step before was typed in the other pane: the cursor here
+        // goes to where it happened, and the one there goes back with
+        // its text.
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), "one\ntwo\nthree\n");
+        assert_eq!(where_is(&app), (1, 1));
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (1, 1));
+        press_key(&mut app, REDO);
+        press_key(&mut app, REDO);
+        assert_eq!(text(&app), "abone\ntwo\nthree\ncd");
+        assert_eq!(where_is(&app), (4, 3));
+        // Redo puts the cursor of the pane it is done in where the step
+        // left the cursor that made it; the other pane, which the undo
+        // had left where it was, is again as it was before the undo.
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (4, 3));
+
+        // Several cursors in one pane, and the cursor of the other
+        // between them.
+        click(&mut app, 2, 2);
+        press_key(&mut app, NEXT_PANE);
+        click(&mut app, 1, 1);
+        key(&mut app, Key::Down, Mods { alt: true, ..CTRL });
+        key(&mut app, Key::Down, Mods { alt: true, ..CTRL });
+        keys(&mut app, "//");
+        assert_eq!(text(&app), "//abone\n//two\n//three\ncd");
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (2, 4));
+        typed(&mut app, "!");
+        assert_eq!(text(&app), "//abone\n//t!wo\n//three\ncd");
+    }
+
+    #[test]
+    fn undo_in_one_pane_leaves_the_cursor_of_the_other_on_its_text() {
+        // Four lines that are the same: only what was done to the text
+        // can tell where it was done.
+        let mut app = app("top\n........\n........\n........\n........\nPPPPPPPP\nend\n");
+        press_key(&mut app, SPLIT);
+        // The left pane has its cursor in the last line of dots.
+        press_key(&mut app, NEXT_PANE);
+        click(&mut app, 5, 4);
+        // In the right pane the first of them is copied and pasted, which
+        // puts it in above itself, and that is taken back.
+        press_key(&mut app, NEXT_PANE);
+        click(&mut app, 2, 1);
+        key(&mut app, Key::Char('c'), CTRL);
+        key(&mut app, Key::Char('v'), CTRL);
+        app.render();
+        assert_eq!(text(&app).matches("........\n").count(), 5);
+        press_key(&mut app, UNDO);
+        app.render();
+        assert_eq!(text(&app).matches("........\n").count(), 4);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (5, 4));
+
+        // The same with the cursor of the left pane put somewhere else
+        // between the two: in the line after the dots.
+        press_key(&mut app, NEXT_PANE);
+        press_key(&mut app, REDO);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (6, 4));
+        click(&mut app, 7, 3);
+        press_key(&mut app, NEXT_PANE);
+        press_key(&mut app, UNDO);
+        app.render();
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (6, 3));
+        typed(&mut app, "|");
+        assert!(text(&app).contains("PP|PPPPPP"));
+
+        // Every hit replaced, and that taken back: the hits above the
+        // cursor are each a letter longer, and one is in its own line.
+        click(&mut app, 5, 4);
+        press_key(&mut app, NEXT_PANE);
+        press_key(&mut app, REPLACE);
+        keys(&mut app, "....");
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "-----");
+        key(&mut app, Key::Enter, Mods { alt: true, ..CTRL });
+        idle(&mut app, 1);
+        assert_eq!(text(&app).matches("----------\n").count(), 4);
+        key(&mut app, Key::Escape, NONE);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (5, 4));
+        press_key(&mut app, NEXT_PANE);
+        press_key(&mut app, UNDO);
+        press_key(&mut app, NEXT_PANE);
+        assert_eq!(where_is(&app), (5, 4));
+    }
+
+    #[test]
+    fn the_find_bar_marks_the_hits_in_both_panes() {
+        let mut app = app(&long_text());
+        press_key(&mut app, SPLIT);
+        // The left pane shows other lines than the right one.
+        press_key(&mut app, NEXT_PANE);
+        wheel(&mut app, 20);
+        press_key(&mut app, NEXT_PANE);
+        key(&mut app, Key::Char('f'), CTRL);
+        keys(&mut app, "line 7");
+        app.render();
+        let (left, right) = (app.layout_of(0), app.layout_of(1));
+        assert_eq!(left.find, right.find);
+        assert_eq!(left.find.w, 640, "the bar is under both panes");
+        let cell = 8 * 16;
+        // `line 7` on the right, where it is the hit the cursor is at;
+        // `line 70` to `line 79` on the left.
+        assert_eq!(count_color(&app, right.text, app.theme.find_hit), 0);
+        assert!(count_color(&app, right.text, app.theme.find_current) > 0);
+        assert_eq!(count_color(&app, left.text, app.theme.find_current), 0);
+        let marked = count_color(&app, left.text, app.theme.find_hit);
+        assert!(
+            marked > 10 * 5 * cell / 2 && marked <= 10 * 6 * cell,
+            "{marked}"
+        );
+        // Enter goes on in the pane that has the keys.
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!((app.focus, where_is(&app)), (1, (70, 7)));
+        assert!(
+            app.panes_line()
+                .contains("left: lines 61 to 81, cursor at 1:1")
+        );
+        // The window is split and made whole from the bar as well.
+        press_key(&mut app, SPLIT);
+        assert_eq!(app.layout().beside.w, 0);
+        assert_eq!(where_is(&app), (70, 7));
+    }
+
+    /// A text of `lines` lines for the minimap: every tenth is a
+    /// comment, the others are code, moved in.
+    fn mapped_text(lines: usize) -> String {
+        let line = |n: usize| match n % 10 {
+            0 => format!("// part {n}"),
+            _ => format!("    let x{n} = {n};"),
+        };
+        (0..lines).map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    /// What the mark of what is on screen is drawn in, behind the text
+    /// of the minimap.
+    fn map_window(theme: &Theme) -> u32 {
+        stained(theme.bg, MAP_WINDOW << 24 | theme.bar_thumb)
+    }
+
+    fn press_at(app: &mut App, (x, y): (i32, i32)) {
+        app.handle(Event::MouseMove { x, y });
+        app.handle(Event::MouseDown {
+            x,
+            y,
+            button: Button::Left,
+            clicks: 1,
+            mods: NONE,
+        });
+    }
+
+    #[test]
+    fn the_minimap_shows_the_whole_text_and_marks_what_is_on_screen() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", &mapped_text(100));
+        app.render();
+        let theme = app.theme;
+        let map = app.layout().map;
+        assert_eq!(map, Rect::new(545, 24, 81, 378));
+        assert_eq!(
+            app.map_line(),
+            "80 by 378, 2 rows a line, lines 1 to 22 at rows 1 to 44"
+        );
+        assert!(
+            !app.maps_pending(),
+            "a short text is all drawn with the frame"
+        );
+        // A line down the left edge; then, a pixel a character, the
+        // lines: a comment in its colour at the left, code moved in.
+        let font = Font::builtin();
+        let ink = |ch: char, colour: u32, lower: bool| {
+            let (up, low) = font.halves(ch);
+            (if lower { low } else { up } as u32 * 12).min(255) << 24 | colour
+        };
+        let window = map_window(&theme);
+        for y in map.y..map.bottom() {
+            assert_eq!(app.canvas.pixel(map.x, y), theme.gutter_bg);
+            // Nothing as far right as this: the mark is on the first
+            // 22 lines, two rows each, and the background below them.
+            let ground = if y < map.y + 44 { window } else { theme.bg };
+            assert_eq!(app.canvas.pixel(map.right() - 1, y), ground, "row {y}");
+        }
+        let x = map.x + 1;
+        assert_eq!(
+            app.canvas.pixel(x, map.y),
+            stained(window, ink('/', theme.comment, false))
+        );
+        assert_eq!(
+            app.canvas.pixel(x, map.y + 100),
+            stained(theme.bg, ink('/', theme.comment, false)),
+            "line 51"
+        );
+        assert_eq!(app.canvas.pixel(x, map.y + 102), theme.bg);
+        assert_eq!(
+            app.canvas.pixel(x + 4, map.y + 103),
+            stained(theme.bg, ink('l', theme.keyword, true)),
+            "the lower half of the l of let in line 52"
+        );
+        // The text ends after 200 rows.
+        assert_eq!(
+            count_color(&app, Rect::new(x, map.y + 200, 80, 178), theme.bg),
+            80 * 178
+        );
+        assert!(count_color(&app, Rect::new(x, map.y + 190, 80, 10), theme.bg) < 80 * 10);
+
+        // The mark goes with the view, and what was typed is in the
+        // picture with the next frame.
+        wheel(&mut app, 10);
+        app.render();
+        assert_eq!(
+            app.map_line(),
+            "80 by 378, 2 rows a line, lines 31 to 52 at rows 61 to 104"
+        );
+        assert_eq!(app.canvas.pixel(map.right() - 1, map.y + 59), theme.bg);
+        assert_eq!(app.canvas.pixel(map.right() - 1, map.y + 60), window);
+        assert_eq!(app.canvas.pixel(map.right() - 1, map.y + 103), window);
+        assert_eq!(app.canvas.pixel(map.right() - 1, map.y + 104), theme.bg);
+        assert_eq!(
+            app.canvas.pixel(x, map.y + 2),
+            theme.bg,
+            "line 2 is moved in"
+        );
+        key(&mut app, Key::Down, NONE);
+        typed(&mut app, "/");
+        app.render();
+        assert_eq!(app.editor().top, 1, "the cursor was out of view");
+        assert_eq!(
+            app.canvas.pixel(x, map.y + 2),
+            stained(window, ink('/', theme.fg, false))
+        );
+        // A line more, and every line below it is two rows further down.
+        key(&mut app, Key::Enter, NONE);
+        app.render();
+        assert_eq!(app.canvas.pixel(x, map.y + 100), theme.bg);
+        assert_eq!(
+            app.canvas.pixel(x, map.y + 102),
+            stained(theme.bg, ink('/', theme.comment, false))
+        );
+        assert!(!app.maps_pending());
+
+        // In the other theme it is drawn in that one's colours.
+        press_key(&mut app, (Key::Char('t'), CTRL));
+        app.render();
+        let dark = app.theme;
+        assert_ne!(dark, theme);
+        assert_eq!(
+            app.canvas.pixel(map.right() - 1, map.y + 2),
+            map_window(&dark)
+        );
+        assert_eq!(app.canvas.pixel(map.right() - 1, map.y + 300), dark.bg);
+        assert_eq!(
+            app.canvas.pixel(x, map.y + 22),
+            stained(map_window(&dark), ink('/', dark.comment, false)),
+            "line 12"
+        );
+
+        // Zoomed, the text is larger and the minimap is not.
+        press_key(&mut app, (Key::Char('='), CTRL));
+        app.render();
+        assert_eq!(app.layout().map, Rect::new(541, 40, 81, 346));
+        assert_eq!(
+            app.map_line(),
+            "80 by 346, 2 rows a line, lines 2 to 11 at rows 3 to 22"
+        );
+    }
+
+    #[test]
+    fn a_longer_text_has_a_row_a_line_and_a_long_one_lines_that_share_rows() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", &mapped_text(378));
+        app.add_tab(named("b.rs", &mapped_text(379)));
+        app.add_tab(named("c.rs", &mapped_text(189)));
+        app.add_tab(named("d.rs", &mapped_text(190)));
+        app.add_tab(named("e.rs", &mapped_text(3780)));
+        let mut lines = Vec::new();
+        for tab in 0..5 {
+            app.switch_to(tab);
+            key(&mut app, Key::End, CTRL);
+            app.render_whole();
+            lines.push(app.map_line());
+        }
+        assert_eq!(
+            lines,
+            [
+                "80 by 378, 1 row a line, lines 357 to 378 at rows 357 to 378",
+                "80 by 378, 1.0 lines a row, lines 358 to 379 at rows 358 to 378",
+                "80 by 378, 2 rows a line, lines 168 to 189 at rows 335 to 378",
+                "80 by 378, 1 row a line, lines 169 to 190 at rows 169 to 190",
+                "80 by 378, 10.0 lines a row, lines 3759 to 3780 at rows 375 to 378",
+            ]
+        );
+        // Ten lines a row: one comment and nine lines of code, of which
+        // four are looked at.
+        let theme = app.theme;
+        let map = app.layout().map;
+        for y in map.y..map.bottom() {
+            let ground = if y < map.bottom() - 4 {
+                theme.bg
+            } else {
+                map_window(&theme)
+            };
+            assert_eq!(app.canvas.pixel(map.right() - 1, y), ground);
+            assert_ne!(app.canvas.pixel(map.x + 1, y), ground, "the comment");
+            assert_ne!(app.canvas.pixel(map.x + 5, y), ground, "the code");
+        }
+        key(&mut app, Key::Home, CTRL);
+        assert_eq!(
+            app.map_line(),
+            "80 by 378, 10.0 lines a row, lines 1 to 22 at rows 1 to 4"
+        );
+    }
+
+    #[test]
+    fn a_click_in_the_minimap_brings_that_part_of_the_text_on_screen() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", &mapped_text(200));
+        app.render();
+        let map = app.layout().map;
+        assert_eq!(
+            app.map_line(),
+            "80 by 378, 1 row a line, lines 1 to 22 at rows 1 to 22"
+        );
+        // A press away from the mark brings the mark there by its
+        // middle, and with the button held it goes with the mouse.
+        let x = map.x + 40;
+        press_at(&mut app, (x, map.y + 100));
+        assert_eq!(app.editor().top, 89);
+        assert_eq!(where_is(&app), (1, 1), "the cursor is where it was");
+        assert_eq!(app.pointer(), Pointer::Arrow);
+        app.render();
+        assert_eq!(
+            app.canvas.pixel(map.right() - 1, map.y + 100),
+            stained(app.theme.bg, MAP_WINDOW << 24 | app.theme.bar_thumb_held),
+            "held, it is darker"
+        );
+        app.handle(Event::MouseMove { x, y: map.y + 150 });
+        assert_eq!(app.editor().top, 139);
+        app.handle(Event::MouseMove {
+            x: x - 300,
+            y: map.y + 20,
+        });
+        assert_eq!(app.editor().top, 9, "also from beside the minimap");
+        app.handle(Event::MouseMove { x, y: map.y - 500 });
+        assert_eq!(app.editor().top, 0);
+        app.handle(Event::MouseMove { x, y: map.y + 5000 });
+        assert_eq!(app.editor().top, 178, "the last line at the bottom");
+        app.handle(Event::MouseUp {
+            x,
+            y: map.y + 5000,
+            button: Button::Left,
+        });
+        app.handle(Event::MouseMove { x, y: map.y + 30 });
+        assert_eq!(app.editor().top, 178, "let go, it stays");
+
+        // A press on the mark takes hold of it where it is.
+        press_at(&mut app, (x, map.y + 178 + 3));
+        assert_eq!(app.editor().top, 178);
+        app.handle(Event::MouseMove {
+            x,
+            y: map.y + 178 + 3 - 60,
+        });
+        assert_eq!(app.editor().top, 118);
+        app.handle(Event::MouseUp {
+            x,
+            y: map.y + 121,
+            button: Button::Left,
+        });
+        // Below the last row of the text there is its end.
+        click_at(&mut app, (x, map.y + 370), Button::Left);
+        assert_eq!(app.editor().top, 178);
+        // The first column, with the line down the edge, is part of it.
+        click_at(&mut app, (map.x, map.y + 11), Button::Left);
+        assert_eq!(app.editor().top, 0);
+        // Other buttons do nothing, and the wheel moves the text.
+        click_at(&mut app, (x, map.y + 300), Button::Right);
+        click_at(&mut app, (x, map.y + 300), Button::Middle);
+        assert_eq!(app.editor().top, 0);
+        app.handle(Event::MouseMove { x, y: map.y + 300 });
+        wheel(&mut app, 2);
+        assert_eq!(app.editor().top, 6);
+        // Typing goes on at the cursor, which is brought back in view.
+        press_at(&mut app, (x, map.y + 150));
+        typed(&mut app, "x");
+        assert!(text(&app).starts_with("x// part 0\n"));
+        assert_eq!(app.editor().top, 0);
+        app.handle(Event::MouseMove { x, y: map.y + 100 });
+        assert_eq!(app.editor().top, 89, "the mark is still held");
+
+        // Where lines share rows: the top, the end, and between them.
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", &mapped_text(37_800));
+        app.render();
+        let rows = (app.editor().rows, app.editor().max_top());
+        assert_eq!(rows, (22, 37_778));
+        click_at(&mut app, (x, map.bottom() - 1), Button::Left);
+        assert_eq!(app.editor().top, 37_778);
+        click_at(&mut app, (x, map.y + 189), Button::Left);
+        assert!(
+            app.editor().top.abs_diff(18_889) <= 100,
+            "{}",
+            app.editor().top
+        );
+        // On the mark, nothing moves before the mouse does.
+        let top = app.editor().top;
+        press_at(&mut app, (x, map.y + 189));
+        assert_eq!(app.editor().top, top);
+        app.handle(Event::MouseMove { x, y: map.y + 190 });
+        assert!(app.editor().top.abs_diff(top + 101) <= 101);
+        app.handle(Event::MouseMove { x, y: map.y });
+        assert_eq!(app.editor().top, 0);
+    }
+
+    #[test]
+    fn each_pane_has_its_minimap_and_a_narrow_pane_has_none() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", &mapped_text(300));
+        app.add_tab(named("b.rs", &mapped_text(40)));
+        press_key(&mut app, SPLIT);
+        app.switch_to(1);
+        app.render();
+        let (left, right) = (app.layout_of(0).map, app.layout().map);
+        assert_eq!((left.w, right.w), (53, 53));
+        assert_eq!(
+            app.map_line(),
+            "left: 52 by 378, 1 row a line, lines 1 to 22 at rows 1 to 22; \
+             right: 52 by 378, 2 rows a line, lines 1 to 22 at rows 1 to 44"
+        );
+        // Each shows its own text: 300 rows on the left, 80 on the right.
+        let theme = app.theme;
+        let inked = |app: &App, map: Rect, from: i32, to: i32| {
+            let rect = Rect::new(map.x + 1, map.y + from, map.w - 1, to - from);
+            let grounds = [theme.bg, map_window(&theme)].map(|c| count_color(app, rect, c));
+            (rect.w * rect.h) as usize > grounds[0] + grounds[1]
+        };
+        assert!(inked(&app, left, 290, 300) && !inked(&app, left, 300, 378));
+        assert!(inked(&app, right, 70, 80) && !inked(&app, right, 80, 378));
+        // The wheel over a minimap moves its pane, and a click in it
+        // takes the keys there like a click in the text.
+        app.handle(Event::MouseMove {
+            x: left.x + 20,
+            y: left.y + 200,
+        });
+        wheel(&mut app, 1);
+        assert_eq!(app.focus, 1);
+        click_at(&mut app, (left.x + 20, left.y + 200), Button::Left);
+        assert_eq!((app.focus, app.active, app.editor().top), (0, 0, 189));
+        assert_eq!(
+            app.map_line(),
+            "left: 52 by 378, 1 row a line, lines 190 to 211 at rows 190 to 211; \
+             right: 52 by 378, 2 rows a line, lines 1 to 22 at rows 1 to 44"
+        );
+        // What is typed on the left is in the picture on the right when
+        // both show the one text.
+        app.switch_to(1);
+        key(&mut app, Key::End, CTRL);
+        for _ in 0..10 {
+            key(&mut app, Key::Enter, NONE);
+        }
+        typed(&mut app, "more");
+        app.render();
+        assert!(inked(&app, right, 98, 100) && !inked(&app, right, 80, 98));
+        assert!(inked(&app, left, 98, 100) && !inked(&app, left, 80, 98));
+
+        // Two long files, each made whole in its own minimap by the
+        // ticks after the frame.
+        let mut long = app_with(&["a.txt"]);
+        long.tabs[0] = named("a.rs", &mapped_text(40_000));
+        long.add_tab(named("b.rs", &mapped_text(7000).replace("//", "/*")));
+        press_key(&mut long, SPLIT);
+        long.switch_to(1);
+        long.render();
+        assert!(!long.maps_pending(), "new in their panes, both are whole");
+        for _ in 0..2 {
+            key(&mut long, Key::Enter, NONE);
+            press_key(&mut long, NEXT_PANE);
+        }
+        long.render();
+        assert!(long.maps[0].pending() && long.maps[1].pending());
+        let mut ticks = 0;
+        while long.has_work() {
+            long.handle(Event::Tick);
+            if long.needs_redraw() {
+                long.render();
+            }
+            ticks += 1;
+            assert!(ticks < 20, "the pictures are never whole");
+        }
+        assert!(ticks > 2 && long.tabs.iter().all(|tab| !tab.colours.pending()));
+        let both = |app: &mut App| {
+            let here = map_pixels(app);
+            press_key(app, NEXT_PANE);
+            app.render();
+            let there = map_pixels(app);
+            press_key(app, NEXT_PANE);
+            (here, there)
+        };
+        let made = both(&mut long);
+        long.render_whole();
+        assert!(made == both(&mut long));
+        assert!(made.0 != made.1);
+        // Made narrow while its pictures are being made, it has no
+        // more to do.
+        typed(&mut long, "\n");
+        key(&mut long, Key::Enter, NONE);
+        long.render();
+        assert!(long.maps_pending());
+        long.handle(Event::Resize { w: 300, h: 424 });
+        long.render();
+        assert!(!long.maps_pending());
+
+        // A pane too narrow for one has none, and the text has the room.
+        app.handle(Event::Resize { w: 300, h: 424 });
+        app.render();
+        let (left, right) = (app.layout_of(0), app.layout_of(1));
+        assert_eq!((left.map.w, right.map.w), (0, 0));
+        assert_eq!(left.text.right(), left.vbar.x);
+        assert_eq!(app.map_line(), "left: none; right: none");
+        assert_eq!((app.map_pixel(1), app.pane_map_pixel(2, 1)), (None, None));
+        assert!(!app.maps_pending());
+        // Wide again, they are back.
+        app.handle(Event::Resize { w: 640, h: 424 });
+        app.render();
+        assert!(inked(&app, app.layout().map, 0, 2));
+        press_key(&mut app, SPLIT);
+        app.render();
+        assert_eq!(app.layout().map.w, 81);
+        assert_eq!(app.map_pixel(50), Some((545 + 40, 24 + 98)));
+        assert_eq!(app.map_pixel(51), None, "the text has 50 lines");
+        assert_eq!(app.pane_map_pixel(2, 1), None);
+    }
+
+    #[test]
+    fn the_picture_of_a_long_text_is_finished_by_the_ticks_after_the_frame() {
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("a.rs", &mapped_text(8000));
+        // The picture of a file that the pane has not shown before is
+        // made whole with the first frame.
+        app.render();
+        let whole = map_pixels(&app);
+        assert!(!app.maps_pending());
+        assert!(whole[80 * 370..].iter().any(|&pixel| pixel != app.theme.bg));
+        app.handle(Event::Tick);
+        assert!(!app.needs_redraw());
+
+        // Of a longer file the first frame makes what 8,000 lines take
+        // to read, and the ticks after it the rest.
+        let mut long = app_with(&["a.txt"]);
+        long.tabs[0] = named("a.rs", &mapped_text(11_000));
+        long.render();
+        assert!(long.maps_pending());
+        let first = map_pixels(&long);
+        assert!(
+            first[80 * 250..80 * 260]
+                .iter()
+                .any(|&pixel| pixel != long.theme.bg)
+        );
+        assert!(
+            first[80 * 300..]
+                .iter()
+                .all(|&pixel| pixel == long.theme.bg)
+        );
+        long.handle(Event::Tick);
+        assert!(long.needs_redraw() && !long.maps_pending());
+        long.render();
+        let mut again = app_with(&["a.txt"]);
+        again.tabs[0] = named("a.rs", &mapped_text(11_000));
+        again.render_whole();
+        assert!(map_pixels(&long) == map_pixels(&again));
+
+        // A line more moves every line below it: the frame shows the
+        // rows it has not come to as they were, and the ticks do them.
+        key(&mut app, Key::Enter, NONE);
+        app.render();
+        assert!(app.maps_pending() && app.has_work());
+        let after = map_pixels(&app);
+        assert_ne!(after[..80 * 20], whole[..80 * 20]);
+        assert_eq!(after[80 * 30..], whole[80 * 30..]);
+        let mut ticks = 0;
+        while app.has_work() {
+            app.handle(Event::Tick);
+            assert!(app.needs_redraw());
+            app.render();
+            ticks += 1;
+        }
+        assert_eq!(ticks, 2);
+        app.handle(Event::Tick);
+        assert!(!app.needs_redraw());
+        let mut again = app_with(&["a.txt"]);
+        again.tabs[0] = named("a.rs", &format!("\n{}", mapped_text(8000)));
+        again.render_whole();
+        assert_eq!(map_pixels(&app), map_pixels(&again));
+        // A letter typed changes its row and is done with the frame.
+        key(&mut app, Key::Up, NONE);
+        typed(&mut app, "y");
+        app.render();
+        assert!(!app.maps_pending());
+        assert_ne!(map_pixels(&app)[..80], map_pixels(&again)[..80]);
+        assert_eq!(map_pixels(&app)[80..], map_pixels(&again)[80..]);
+        // In the other theme all of it is another picture, and is made
+        // with the frame.
+        let light = map_pixels(&app);
+        press_key(&mut app, (Key::Char('t'), CTRL));
+        app.render();
+        assert!(!app.maps_pending());
+        let dark = map_pixels(&app);
+        assert!(dark[80 * 370..].iter().any(|&pixel| pixel != app.theme.bg));
+        press_key(&mut app, (Key::Char('t'), CTRL));
+        app.render();
+        assert!(!app.maps_pending());
+        assert!(map_pixels(&app) == light && light != dark);
+    }
+
+    #[test]
+    fn two_panes_are_drawn_in_a_window_of_any_size() {
+        let dir = TestDir::new("split-sizes");
+        std::fs::write(dir.file("a.txt"), "text").unwrap();
+        let mut app = tree_app(&dir, &["a.txt"]);
+        keys(
+            &mut app,
+            "fn main() {\n    let long = \"a line that is longer than a pane\";\n}\n",
+        );
+        press_key(&mut app, SPLIT);
+        key(&mut app, Key::Char('f'), CTRL);
+        for scale in 1..=4 {
+            app.set_scale(scale);
+            for (w, h) in [
+                (900, 500),
+                (301, 200),
+                (120, 90),
+                (40, 40),
+                (9, 30),
+                (2, 2),
+                (1, 1),
+                (0, 0),
+            ] {
+                app.handle(Event::Resize { w, h });
+                app.render();
+                let lay = app.layout();
+                for rect in [
+                    lay.beside,
+                    lay.divider,
+                    lay.gutter,
+                    lay.text,
+                    lay.map,
+                    lay.vbar,
+                    lay.hbar,
+                ] {
+                    assert!(rect.w >= 0 && rect.h >= 0, "{rect:?} at {w}x{h}");
+                    assert!(
+                        rect.x >= 0 && rect.right() <= w.max(0),
+                        "{rect:?} at {w}x{h}"
+                    );
+                }
+                assert_eq!(
+                    lay.beside.w
+                        + lay.divider.w
+                        + lay.gutter.w
+                        + lay.text.w
+                        + lay.map.w
+                        + lay.vbar.w,
+                    lay.panes.w
+                );
+                press_key(&mut app, NEXT_PANE);
+                wheel(&mut app, 1);
+                typed(&mut app, "x");
+                app.render();
+            }
+        }
+        // Wide enough, each pane has half of what the file tree leaves.
+        app.set_scale(1);
+        app.handle(Event::Resize { w: 1000, h: 500 });
+        let lay = app.layout();
+        assert_eq!(lay.panes.x, lay.panel.right());
+        assert_eq!(lay.divider.x, lay.panes.x + (lay.panes.w - 1) / 2);
     }
 }

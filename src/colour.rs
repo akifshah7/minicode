@@ -31,11 +31,11 @@ use crate::syntax::{Lang, Sink, Span, State, scan};
 use std::ops::Range;
 
 /// A mark is set after this many lines...
-const MARK_LINES: usize = 32;
+pub const MARK_LINES: usize = 32;
 /// ...or after this many bytes, whichever comes first. So a very long
 /// line gets a mark of its own, and is read again only when it changes or
 /// is in view.
-const MARK_BYTES: usize = 4096;
+pub const MARK_BYTES: usize = 4096;
 
 /// How much text one slice of work in the background reads.
 pub const SLICE_BYTES: usize = 256 * 1024;
@@ -88,6 +88,11 @@ pub struct Colouring {
     /// colouring and for the typing help (see `count_read`); for timing
     /// reports and for tests of how little an edit costs.
     pub read: u64,
+    /// Counts up whenever reading the text has changed what is noted
+    /// here: a mark set, or the state at a mark found to be another. A
+    /// picture made from the marks as they were noted (see `noted`) is
+    /// still right as long as the text and this number are the same.
+    shifts: u64,
 }
 
 impl Default for Colouring {
@@ -104,6 +109,7 @@ impl Colouring {
             stale: Vec::new(),
             seen: Rope::new(),
             read: 0,
+            shifts: 0,
         }
     }
 
@@ -114,6 +120,7 @@ impl Colouring {
 
     /// Forgets everything and starts on `text` in `lang`.
     fn restart(&mut self, lang: Option<Lang>, text: &Rope) {
+        self.shifts += 1;
         self.lang = lang;
         self.marks.clear();
         self.stale.clear();
@@ -132,7 +139,7 @@ impl Colouring {
     /// its language, if the file got another name, and its text. Marks
     /// before the change stay, the one right before it becomes stale,
     /// marks inside it go, and marks after it move with their lines.
-    fn follow(&mut self, doc: &Document) {
+    pub fn follow(&mut self, doc: &Document) {
         let text = &doc.text;
         let lang = Lang::of(doc.path.as_deref(), text);
         if lang != self.lang {
@@ -210,6 +217,7 @@ impl Colouring {
             // This mark is settled. The new marks go in after it, which
             // moves all the later ones along.
             let next = at + 1 + new.len();
+            self.shifts += u64::from(!new.is_empty());
             self.stale.remove(0);
             for later in &mut self.stale {
                 *later += new.len();
@@ -227,6 +235,7 @@ impl Colouring {
                 && mark.state != state
             {
                 mark.state = state;
+                self.shifts += 1;
                 if self.stale.first() != Some(&next) {
                     self.stale.insert(0, next);
                 }
@@ -254,6 +263,51 @@ impl Colouring {
         self.settle(line, usize::MAX);
         let mark = self.marks[self.marks.partition_point(|mark| mark.line <= line) - 1];
         Some((lang, mark.line, mark.state))
+    }
+
+    /// The language the text is coloured as, if it has one.
+    pub fn lang(&self) -> Option<Lang> {
+        self.lang
+    }
+
+    /// See the field. It also counts up when the language changes.
+    pub fn shifts(&self) -> u64 {
+        self.shifts
+    }
+
+    /// What is noted about `line` as things stand, without reading any
+    /// text for it: the language, and the line and the state of the last
+    /// mark at or before `line`. Unlike `mark_before` this may be wrong:
+    /// after an edit that has not been followed to its end yet, a mark
+    /// further down can still have the state it had before, and where the
+    /// text has not been read at all the last mark is far from `line`.
+    /// It is for a picture of the whole text that cannot wait for all of
+    /// that (see `minimap.rs`) and is made again when `shifts` has moved.
+    /// `None` when the text has no language, or `text` is not the text
+    /// that was looked at last.
+    pub fn noted(&self, text: &Rope, line: usize) -> Option<(Lang, usize, State)> {
+        let lang = self.lang.filter(|_| self.seen.same_as(text))?;
+        let mark = self.marks[self.marks.partition_point(|mark| mark.line <= line) - 1];
+        Some((lang, mark.line, mark.state))
+    }
+
+    /// The last mark at or before `line` whose state is sure to be
+    /// right, again without reading: one that no stale mark comes
+    /// before. It can be far from `line`.
+    pub fn sure(&self, text: &Rope, line: usize) -> Option<(Lang, usize, State)> {
+        let lang = self.lang.filter(|_| self.seen.same_as(text))?;
+        let last = self.marks.partition_point(|mark| mark.line <= line) - 1;
+        let mark = self.marks[last.min(self.stale.first().copied().unwrap_or(last))];
+        Some((lang, mark.line, mark.state))
+    }
+
+    /// The same for the first mark on one of `lines`, if there is one.
+    pub fn noted_in(&self, text: &Rope, lines: Range<usize>) -> Option<(Lang, usize, State)> {
+        let lang = self.lang.filter(|_| self.seen.same_as(text))?;
+        let mark = self
+            .marks
+            .get(self.marks.partition_point(|mark| mark.line < lines.start))?;
+        (mark.line < lines.end).then_some((lang, mark.line, mark.state))
     }
 
     /// Counts text that was read with a scanner outside this file, so

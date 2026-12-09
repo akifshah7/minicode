@@ -1,0 +1,79 @@
+# Undo in one pane of a split window, and the cursor of the other pane: on
+# a copy of demo/board.rs, made by demo/split.sh (which runs this). Four
+# lines of that file are the same, so that only what was done to the text
+# can tell where it was done. The left pane's cursor sits in the last of
+# the four, at 9:14, while the right pane edits and takes back; at each
+# stop the panes are printed, and the left pane's lines where it matters.
+
+key ctrl+\
+click pane:1
+click 9:14
+key f6
+click 6:9
+panes 20 left: in the last line of dots; right: at the first
+
+# --- A line put in among lines like it, and taken back ---
+# Ctrl+C and Ctrl+V without a selection copy the line and paste it above
+# itself: the left pane's cursor goes a line down with its line, and comes
+# back up with it.
+key ctrl+c
+key ctrl+v
+panes 21 Ctrl+C, Ctrl+V on the right: five lines of dots
+screenshot screenshots/split/21-a-line-more.png
+key ctrl+z
+panes 22 Ctrl+Z on the right
+screenshot screenshots/split/22-taken-back-on-the-right.png
+key f6
+text 23 F6: the left pane
+status 23
+screenshot screenshots/split/23-the-left-pane-after.png
+key f6
+
+# --- The lines under the left pane's cursor taken away, and brought back ---
+click 5:1
+key shift+down 6
+key delete
+panes 24 lines 5 to 10 deleted on the right
+key ctrl+z
+panes 25 Ctrl+Z
+
+# --- The left pane's cursor put somewhere else before the undo ---
+# A copy of line 6 under it (Ctrl+Shift+D); then a click in the left pane
+# on the line after the dots, which is line 11 now; then the undo on the
+# right. The cursor is not where the step left it, and goes with the line
+# it is in, a line up.
+click 6:9
+key ctrl+shift+d
+click pane:1
+click 11:14
+key f6
+panes 26 Ctrl+Shift+D on the right, a click at 11:14 on the left
+key ctrl+z
+panes 27 Ctrl+Z on the right
+key f6
+text 27 F6: the left pane
+click 9:14
+key f6
+
+# --- The line of the left pane's cursor moved past lines like it ---
+click 9:9
+key alt+up 2
+panes 28 Alt+Up x2 on the right, in line 9
+key ctrl+z 2
+panes 29 Ctrl+Z x2
+
+# --- Every hit replaced, and that taken back ---
+# Eight hits, two in each line of dots: the left pane's cursor is between
+# the two of its line.
+key ctrl+h
+type ....
+key tab
+type -----
+click find:all
+status 30 "...." replaced with "-----"
+key escape
+panes 30
+key ctrl+z
+panes 31 Ctrl+Z
+key f6
+text 31 F6: the left pane

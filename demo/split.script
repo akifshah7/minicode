@@ -1,0 +1,99 @@
+# A window split into two panes, on copies of demo/sample.rs and
+# demo/notes.txt, made by demo/split.sh (which runs this). Ctrl+\ splits the
+# window into two panes side by side, each with its own row of tabs, its
+# own cursor and its own place in the text: first both on one file, then
+# each on its own. F6 or a click gives the other pane the keys; Ctrl+\
+# again makes the window whole. At each stop the panes are printed: which
+# lines each shows, where its cursor is, and which of them has the keys.
+
+panes 01 one pane
+status 01
+
+# --- Ctrl+\: two panes, the keys in the new one on the right ---
+key ctrl+\
+panes 02 Ctrl+\
+status 02
+screenshot screenshots/split/02-two-panes.png
+
+# --- Each pane has its own place in the text ---
+move pane:2
+wheel down 11
+click 40:9
+panes 03 wheel down x11 over the right pane, click before "let share"
+status 03
+screenshot screenshots/split/03-each-its-own-place.png
+
+# --- What is typed in one pane is there in the other ---
+# A click in the left pane takes the keys there. A field more in `Entry`:
+# the right pane still shows `report`, a line further down in the file.
+click pane:1
+click 14:18
+key enter
+type share: f64,
+panes 04 click in the left pane, a line typed under "count: usize,"
+text 04
+status 04
+screenshot screenshots/split/04-typed-on-the-left.png
+
+# F6 goes back to the right pane, where the cursor still is before "let".
+key f6
+type // the share of all words, in percent
+key enter
+panes 05 F6, a line typed above "let share"
+text 05
+status 05
+
+# --- The wheel moves the pane it is over, the keys stay where they are ---
+move pane:1
+wheel down 1
+panes 06 wheel down over the left pane
+
+# --- The find bar marks its hits in both panes ---
+key ctrl+f
+type share
+find 07 Ctrl+F, "share"
+panes 07
+screenshot screenshots/split/07-hits-in-both-panes.png
+key escape
+
+# --- Undo from the other pane: it goes to where the step was ---
+# The Enter and the line typed on the right are taken back from the left
+# pane, whose cursor goes there; what is selected on the right moves with
+# its text.
+key f6
+key ctrl+z 2
+panes 08 F6, Ctrl+Z x2 in the left pane
+status 08
+key ctrl+y 2
+panes 09 Ctrl+Y x2
+
+# --- A file for each pane ---
+# Each pane has its own row of tabs. Ctrl+Tab changes the tab of the pane
+# that has the keys, the left one here: it shows notes.txt, and the right
+# one stays in sample.rs.
+key ctrl+tab
+click 12:7
+tabs 10 Ctrl+Tab in the left pane, a click before "water"
+panes 10
+status 10
+screenshot screenshots/split/10-a-file-each.png
+
+# A click on a tab in the other pane's row gives that pane the keys and
+# that tab: both show notes.txt now, the right pane from where the left
+# one is in it. Then sample.rs again in both, by a click in each row:
+# each pane is where it was in that file.
+click pane:2:tab:2
+tabs 11 a click on notes.txt in the right pane's row
+panes 11
+click pane:2:tab:1
+click pane:1:tab:1
+tabs 11 a click on sample.rs in each row
+panes 11 each pane is where it was in sample.rs
+
+# --- Ctrl+\ again: one pane, the one that had the keys ---
+key ctrl+\
+panes 12 Ctrl+\ with the keys in the left pane
+status 12
+screenshot screenshots/split/12-whole-again.png
+key ctrl+s
+status 13 Ctrl+S

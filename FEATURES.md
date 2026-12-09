@@ -344,6 +344,64 @@
   moves the view away from it
 - [x] Esc, or a click without Ctrl, goes back to one cursor; Esc keeps
   the one that was put last
+- [x] Two panes: Ctrl+\ splits the window into two panes side by side,
+  and Ctrl+\ again makes it whole, with the pane that had the keys and
+  the file it shows. Each pane has its own row of tabs, its own
+  cursors, selections and scroll position, its own line numbers and
+  scroll bars; the new pane starts as the one it was split from, on
+  the same file
+- [x] A file for each pane: a click on a tab in a pane's row, Ctrl+Tab,
+  Ctrl+N, and a file opened from the tree, the quick opener or the
+  results panel change the file of the pane that has the keys and leave
+  the other pane as it is. The row of the other pane takes a click too,
+  which gives that pane the keys; each row scrolls by itself
+- [x] One pane has the keys: its cursor line is picked out, and the
+  cursors of the other pane are paler and do not blink. F6 or a click
+  in the other pane gives it the keys; the wheel moves the pane the
+  mouse is over without that
+- [x] What is typed in one pane shows in the other at once, and the
+  other pane stays where it is in the text: lines put in above it move
+  its line numbers, not what it shows, and its cursor stays with its
+  character, also when several cursors type around it
+- [x] The other pane stays on its text whatever changes it, also among
+  lines that are the same: typing and deleting at several cursors,
+  every hit replaced, lines copied, moved, indented and made comments,
+  and undo and redo of any of that. Text that undo brings back has the
+  other pane's cursors, selections and scroll position where they were
+  in it
+- [x] A file that both panes have shown has a place in each, and a pane
+  that comes back to it finds its own; a file that only one pane has
+  shown has the one place, wherever it is shown next
+- [x] Undo and redo work from either pane, on the one history of the
+  file; the find bar searches the file of the pane that has the keys,
+  and marks its hits in the other pane too when that shows the same
+  file
+- [x] Two panes keep up in big files: in 30 MB with one pane at the
+  start and one at the end, a frame with both takes 0.5 to 0.9 ms on
+  average while typing in either, 1.7 ms at most, and reads under 4 KB
+- [x] Minimap: down the right edge of the text of every pane, before
+  the scroll bar, the whole file drawn small, a pixel a character, the
+  first 80 columns of every line in the colours the text has, with the
+  part that is on screen marked; the mark goes with the view
+- [x] The minimap shows all of the file at all times: two rows of
+  pixels a line while the lines fit like that, one row while they fit
+  like that, and in a longer file as many lines to a row as it takes,
+  of which up to four are shown
+- [x] A click in the minimap brings that part of the file to the middle
+  of the screen; the mark can be dragged, from where it is without a
+  jump, and goes on with the mouse outside the minimap; the cursor
+  stays where it is. In the other pane the click gives that pane the
+  keys, and the wheel over a minimap moves its text
+- [x] What is typed is in the minimap with the next frame; lines that
+  all moved, as after Enter in a long file, follow within a few
+  milliseconds. Each pane has the minimap of the file it shows, and
+  both follow an edit of a file they both show
+- [x] The minimap keeps up in big files: a frame while typing takes
+  0.27 to 0.38 ms on average from 2,000 lines to 30 MB (0.22 to 0.30 ms
+  without it), a frame after Enter 0.31 to 0.46 ms (0.17 to 0.23 ms),
+  and the first frame of a file 1.6 to 3.3 ms (0.8 to 1.1 ms)
+- [x] A pane with under 100 pixels for its text has no minimap, and one
+  with under 405 a narrower one, a fifth of that room
 - [x] Script mode with screenshots (`--script`), for running without a
   keyboard, including held mouse drags
 
@@ -647,6 +705,79 @@ further down, under its name.
   for itself, as some do for changing workspaces, would leave the
   Ctrl+click
 
+### Two panes
+
+- [ ] The open files are one set for both panes, listed in both rows of
+  tabs: closing a tab closes the file in both, and a pane that showed
+  it goes to the tab that takes its place. A tab cannot be dragged
+  from one row to the other
+- [ ] Two panes and no more, side by side and never one above the other,
+  each half the width: the line between them cannot be dragged
+- [ ] The split is not part of the session: the next start has one pane,
+  with the file and the place of the pane that had the keys
+- [ ] The find bar searches one file, that of the pane with the keys;
+  going to a pane with another file starts its search from the top
+- [ ] The status line gives the place of the cursor of the pane that has
+  the keys only, and so does the count of cursors
+- [ ] Undo takes back the last step of the tab wherever it was made, and
+  brings the pane it is pressed in to that place; there is no undo of
+  what was done in one pane only
+- [ ] A cursor of the other pane inside text that is replaced by other
+  text (a selection typed over, a hit replaced) keeps its line and
+  column in what came instead: its own text is gone
+- [ ] Text that was deleted and that undo brings back has the other
+  pane back in it only if that pane is still as the step left it. A
+  cursor put on that spot since stays outside what comes back
+- [ ] Ctrl+Z in a pane brings that pane's own cursor to the step it
+  takes back, also when the other pane made the step
+- [ ] A step of undo keeps 24 bytes for every place it changed: 11.5 MB
+  for 480,000 hits replaced at once
+- [ ] A comment opened in one pane while the other shows a part far
+  below it reads everything between for the next frame, as a jump to
+  the end does with one pane: 100 to 131 ms in 30 MB with the other
+  pane at the end, and as much when it is closed or undone
+- [ ] The bracket at the cursor is picked out in the pane that has the
+  keys only
+- [ ] While the find bar or the results panel has the keys, F6 does
+  nothing; a click in a pane works
+- [ ] Ctrl+\ is the key that types `\` by itself, as on a US keyboard.
+  On layouts where `\` needs AltGr it is not reachable, and there is no
+  other way to split
+- [ ] Ctrl+\ and F6 with real keys, a click and the wheel in either pane
+  were only tried under Xvfb
+
+### Minimap
+
+- [ ] There is no key and no setting to hide the minimap: every pane
+  wide enough has it, and its text is 81 pixels narrower for it
+- [ ] The minimap shows the text and the part on screen, not the
+  cursor, what is selected, or the find bar's hits
+- [ ] Of a line only the first 80 columns are in it, and it does not
+  move sideways with the text
+- [ ] Where lines share rows, a row shows at most four of its lines. In
+  a file with 32 or more lines to a row (some 21,000 lines in a window
+  700 high) those are lines the colouring has a mark on, one in 32, so
+  a line that stands out among its neighbours may not be in the
+  picture
+- [ ] In such a file, the colours of the minimap follow an edit that
+  changes what lines start inside of (a comment opened) only when the
+  file has been read to its end again: at once in a window, in a script
+  only after `hold`. And a file that was just opened is in it in the
+  colour of plain text until it has been read
+- [ ] Of a line longer than 4 KB the start is coloured as if it were
+  the whole line
+- [ ] Zoom does not make the minimap larger
+- [ ] While the window is made taller or shorter, the minimap of a file
+  of more than 512 lines is empty below what one frame makes, until the
+  resizing pauses
+- [ ] The mark has the colour of the scroll bar's thumb, thinned: the
+  theme file has no name of its own for it
+- [ ] The first frame of a file, and of a tab a pane comes to, reads up
+  to 8,192 lines for the minimap: 1.6 to 3.3 ms where it took 0.8 to
+  1.1 ms
+- [ ] A click in the minimap and a drag of the mark were only tried by
+  script and by test under Xvfb, never with a real mouse
+
 ### Typing help
 
 - [ ] Nothing goes back a level by itself after `return`, `break` or
@@ -704,6 +835,17 @@ further down, under its name.
   window manager and no other program to exchange clipboard text with
 - [ ] A demo script whose output is cut short (`demo/indent.sh | head`)
   stops half way and leaves its Xvfb running and its folder in `scratch/`
+- [ ] What two demo scripts print cannot be compared whole with a run
+  before: `demo/find-files.sh` counts the files of this repository, which
+  grows, and `demo/file-cases.sh` counts saves before a kill, which
+  depends on the moment. Their pictures are the same every run
+- [ ] The test `leftovers_of_dead_saves_are_cleared_by_the_next_save`
+  in `document.rs` failed once while the two panes were built and never
+  again: not in seven runs of all the tests in a row afterwards. Why was
+  not found. It counts on process number 1 being listed under `/proc`
+- [ ] `cargo clippy` has two remarks on style, both in code older than
+  the panes: an `if` in a `match` arm of `app.rs` and a `let ... else`
+  in `tree.rs`
 - [ ] A single line of many megabytes is slow to draw far to the right, and
   a file is read into memory whole
 
@@ -723,6 +865,23 @@ The five named for the project:
 - [x] Multiple cursors: select next match, with Ctrl+D
 - [x] Multiple cursors: add with Ctrl+Alt+Up/Down
 - [ ] Multiple cursors: column selection
+
+Asked for since:
+
+- [x] Split views: a key splits the window into two panes side by side
+  that show the current file
+- [x] Split views: after undo in one pane the cursor of the other is
+  on the text it was on, whatever changed
+- [x] Split views: each pane has its own file; a tab switch in one
+  leaves the other alone
+- [ ] Split views: panes one above the other, a line between them to
+  drag
+- [ ] Split views: a list of tabs of its own for each pane (the one
+  list for both is fine for now)
+- [x] Minimap: down the right edge of the editor, the whole file
+  shrunk, with the part that is on screen marked
+- [ ] Minimap: a way to hide it; the cursor, what is selected and the
+  find bar's hits in it (fine as it is for now)
 
 Needed before it can replace an everyday editor, besides the gaps above (my
 suggestions, in the order I would do them):

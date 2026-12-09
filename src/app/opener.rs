@@ -362,13 +362,8 @@ impl App {
     pub(super) fn opener_spots(&self, lay: &Layout) -> OpenerSpots {
         let (cw, lh) = (self.cell_w(), self.line_h());
         // Below the tab bar, in the middle of the text and its line
-        // numbers.
-        let over = Rect::new(
-            lay.gutter.x,
-            lay.tabs.bottom(),
-            lay.gutter.w + lay.text.w,
-            0,
-        );
+        // numbers: of both panes, in a window that is split.
+        let over = Rect::new(lay.panes.x, lay.tabs.bottom(), lay.panes.w - lay.vbar.w, 0);
         let w = (OPENER_CELLS * cw).min(over.w - 2 * cw).max(0);
         let x = over.x + (over.w - w) / 2;
         let y = over.y;
@@ -2069,7 +2064,7 @@ mod tests {
         assert_eq!(rows(&app).len(), 1);
         let cw = app.cell_w();
         let beside = Rect::new(spots.frame.right(), spots.frame.y, cw, spots.frame.h);
-        assert!(app.layout().text.right() >= beside.right());
+        assert!(app.layout().vbar.x >= beside.right());
         assert_eq!(
             count_color(&app, beside, app.theme.fg),
             0,

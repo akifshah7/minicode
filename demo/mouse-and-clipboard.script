@@ -105,7 +105,7 @@ wheel down 4
 press 29:5
 move 715 288
 hold 250
-status 25 wheel down x4, press at 29:5, drag onto the scroll bar on the right, hold 0.25 s
+status 25 wheel down x4, press at 29:5, drag onto the minimap on the right, hold 0.25 s
 screenshot screenshots/mouse-and-clipboard/25-drag-right-quarter-second.png
 hold 2000
 status 26 held 2 s more: the end of line 29
