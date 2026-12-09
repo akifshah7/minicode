@@ -178,7 +178,17 @@ impl Document {
         if self.crlf { "CRLF" } else { "LF" }
     }
 
-    /// The one place the text changes: replaces `range` with `text`.
+    /// Puts `text` in place of the whole text, as an edit like any
+    /// other: what replacing every hit of a search comes to.
+    pub fn set_text(&mut self, text: Rope) {
+        self.text = text;
+        self.newest += 1;
+        self.version = self.newest;
+        self.modified = true;
+    }
+
+    /// Where the text changes a piece at a time: replaces `range` with
+    /// `text`.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
         if range.is_empty() && text.is_empty() {
             return;

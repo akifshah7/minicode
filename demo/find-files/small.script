@@ -1,0 +1,105 @@
+# Which files find in the whole folder looks in, in the small project that
+# demo/find-files.sh makes; that script runs this one. `results` prints
+# the panel: what the box asks for, the options and where the keys go;
+# what the files box says, what stands beside it, and its option; the
+# line that sums up; and the rows in view.
+
+# --- Ctrl+Shift+F, a word and Enter: the files of the project are
+# --- searched, without what is in build/ and the log, which .gitignore
+# --- names, without .git, and without target, which says of itself that
+# --- it is a cache. The line under the boxes says what was left out.
+key ctrl+shift+f
+results 01 Ctrl+Shift+F
+type count
+key enter
+results 02 "count" and Enter
+screenshot screenshots/find-files/01-not-what-git-ignores.png
+
+# --- Alt+I, or a click on "Ignored files", takes all of that in, and
+# --- searches again at once: everything below the folder, as the file
+# --- tree shows it.
+key alt+i
+results 03 Alt+I
+key tab 2
+key end
+results 03 the end of the list
+screenshot screenshots/find-files/02-ignored-files-too.png
+click results:ignored
+results 04 a click on "Ignored files"
+
+# --- Tab goes to the files box. What is typed there names the files that
+# --- are looked in; nothing is searched before Enter.
+click results:text
+key tab
+type *.rs, !tests/
+results 05 Tab and "*.rs, !tests/"
+key enter
+results 06 Enter
+screenshot screenshots/find-files/03-files-box.png
+
+# --- A folder that is named stands for all that is in it; a name is a
+# --- name at any depth, and with a slash in it a path from the folder.
+key ctrl+a
+type docs/, *.py
+key enter
+results 07 "docs/, *.py"
+key ctrl+a
+type /src/*.rs, !**/tally.*
+key enter
+results 08 "/src/*.rs, !**/tally.*"
+
+# --- The filter is laid on what git ignores as well, when that is taken
+# --- in.
+key ctrl+a
+type *.txt, *.d, *.log
+key enter
+results 09 "*.txt, *.d, *.log"
+key alt+i
+results 10 Alt+I
+key alt+i
+
+# --- Names that no file has: nothing is read, and the line says why.
+key ctrl+a
+type *.zig
+key enter
+results 11 "*.zig"
+screenshot screenshots/find-files/04-names-no-file.png
+
+# --- A filter that cannot be read says what is wrong with it beside the
+# --- box, as it is typed. Enter searches nothing then, and says so in
+# --- the status line, where there is room for all of it.
+key ctrl+a
+type *.{rs,py}
+results 12 "*.{rs,py}"
+key enter
+status 12 Enter
+screenshot screenshots/find-files/05-cannot-be-read.png
+key ctrl+a
+type src/[s-w
+results 13 "src/[s-w"
+key ctrl+a
+type *.rs, !
+results 14 "*.rs, !"
+key ctrl+a
+type ../other/*.rs
+results 15 "../other/*.rs"
+key ctrl+a
+type src\
+results 16 "src\"
+key enter
+status 16 Enter
+
+# --- Put right, it is used. The dark theme.
+key ctrl+a
+type src/[s-w]*, !*.py
+key enter
+results 17 "src/[s-w]*, !*.py"
+key ctrl+t
+screenshot screenshots/find-files/06-dark.png
+key ctrl+t
+
+# --- What the folder was last searched with is kept for the next start.
+key ctrl+a
+type *.rs, !tests/
+key enter
+results 18 "*.rs, !tests/" again

@@ -1,0 +1,49 @@
+# Find in the whole folder in the folder of 20,000 files that
+# demo/find-files.sh has made; that script runs this one, with --timing.
+# A thousand of the files in the packages say something, and so do the
+# thousand files that target has of them.
+
+# --- A word that a hundred sources have: the 20,000 files of the
+# --- packages and the sources are read, not the 55,000 of target and
+# --- .git.
+key ctrl+shift+f
+type parser
+key enter
+results 40 "parser"
+screenshot screenshots/find-files/08-big-folder.png
+
+# --- With what git ignores, target answers too, a hundred times, and
+# --- everything is read.
+key alt+i
+results 41 Alt+I
+key tab 2
+key end
+results 41 the end of the list
+screenshot screenshots/find-files/09-big-folder-ignored-too.png
+key alt+i
+
+# --- The sources only, without the tests; one package; the documents.
+click results:text
+key tab
+type *.rs, !tests/
+key enter
+results 42 "*.rs, !tests/"
+screenshot screenshots/find-files/10-big-folder-files-box.png
+key ctrl+a
+type /packages/billing
+key enter
+results 43 "/packages/billing"
+key ctrl+a
+type *.md
+key enter
+results 44 "*.md"
+
+# --- A pattern, in the sources of two packages.
+key ctrl+a
+type packages/auth/src, packages/mailer/src
+click results:regex
+click results:text
+key ctrl+a
+type fn (job|token)_\w+\(
+key enter
+results 45 a pattern in "packages/auth/src, packages/mailer/src"

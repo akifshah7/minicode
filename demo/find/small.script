@@ -1,0 +1,110 @@
+# Find in the current file, on a copy of demo/sample.rs; demo/find.sh runs
+# this. `find` prints the find bar: what it asks for, which hit the cursor
+# is at and how many there are, its two options, how many hits are marked
+# in the lines in view, and where the keys go.
+
+# --- Ctrl+F opens the bar. What is typed goes into it, and with every
+# --- key the hits are marked and the first one from the cursor is
+# --- selected.
+key ctrl+f
+find 01 Ctrl+F
+type s
+find 02 typed "s"
+type t
+type r
+find 03 typed "str"
+status 03
+screenshot screenshots/find/01-typed.png
+
+# --- Enter goes to the next hit, Shift+Enter to the one before.
+key enter 2
+find 04 Enter twice
+status 04
+screenshot screenshots/find/02-enter-twice.png
+key shift+enter
+find 05 Shift+Enter
+status 05
+
+# --- On through the file. A hit that is out of view is brought to the
+# --- middle of it.
+key enter 5
+find 06 Enter five times
+status 06
+screenshot screenshots/find/03-a-hit-further-down.png
+key enter 10
+find 07 Enter ten more times
+status 07
+
+# --- Past the last hit comes the first again, and before the first the
+# --- last.
+key enter
+find 08 Enter once more
+status 08
+screenshot screenshots/find/04-round-to-the-first.png
+key shift+enter
+find 09 Shift+Enter
+key enter
+find 10 Enter
+
+# --- Match case, by a click on it: `String` is no hit any more.
+click find:case
+find 11 a click on "Match case"
+status 11
+screenshot screenshots/find/05-match-case.png
+
+# --- Whole word, by Alt+W: not the `str` in `struct` either, which the
+# --- cursor was at. It goes to the next hit that is left.
+key alt+w
+find 12 Alt+W
+status 12
+screenshot screenshots/find/06-whole-word.png
+key alt+c
+find 13 Alt+C: whole word only
+
+# --- Text that is not in the file. Nothing moves.
+key alt+w
+type ange
+find 14 typed "ange"
+status 14
+screenshot screenshots/find/07-no-results.png
+key backspace 4
+find 15 Backspace four times
+
+# --- A click in the text takes the keys there, and the bar stays. What
+# --- is typed changes the hits at once.
+click 15:2
+find 16 a click at the end of line 15
+key enter
+type // a strange string
+find 17 typed a line
+status 17
+screenshot screenshots/find/08-edited-with-the-bar-open.png
+key ctrl+z 2
+find 18 Ctrl+Z twice
+
+# --- F3 and Shift+F3 step from the text, where Enter is a line break.
+key f3
+find 19 F3
+status 19
+key shift+f3 2
+find 20 Shift+F3 twice
+status 20
+
+# --- Esc closes the bar and takes the marks off. The hit stays selected.
+key escape
+find 21 Esc
+status 21
+screenshot screenshots/find/09-closed.png
+
+# --- With a word selected, Ctrl+F asks for that word.
+doubleclick 24:6
+key ctrl+f
+find 22 a double click on "count", then Ctrl+F
+status 22
+screenshot screenshots/find/10-the-selected-word.png
+
+# --- The same in the dark theme.
+key ctrl+t
+screenshot screenshots/find/11-dark.png
+key escape
+find 23 Esc

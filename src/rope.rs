@@ -90,6 +90,11 @@ impl Rope {
             level.push(Kid::leaf(rest[..cut].to_string()));
             rest = &rest[cut..];
         }
+        Rope::from_leaves(level)
+    }
+
+    /// A tree over `level`, which is the pieces of a text in order.
+    fn from_leaves(mut level: Vec<Kid>) -> Rope {
         if level.is_empty() {
             return Rope::new();
         }
@@ -192,6 +197,17 @@ impl Rope {
         }
     }
 
+    /// How many branches stand over a piece of the text.
+    fn height(&self) -> usize {
+        let mut kid = &self.root;
+        let mut height = 0;
+        while let Node::Branch(kids) = &*kid.node {
+            kid = &kids[0];
+            height += 1;
+        }
+        height
+    }
+
     /// The text in `range` as a run of borrowed pieces.
     pub fn chunks(&self, range: Range<usize>) -> Chunks<'_> {
         let end = range.end.min(self.len());
@@ -199,6 +215,19 @@ impl Rope {
             rope: self,
             pos: range.start.min(end),
             end,
+        }
+    }
+
+    /// Adds the bytes in `range` to `out`. Unlike `chunks`, the ends of the
+    /// range may fall inside a character; a search reads the text this way.
+    pub fn read_bytes(&self, range: Range<usize>, out: &mut Vec<u8>) {
+        let end = range.end.min(self.len());
+        let mut pos = range.start;
+        while pos < end {
+            let (text, base) = self.leaf_at(pos);
+            let to = text.len().min(end - base);
+            out.extend_from_slice(&text.as_bytes()[pos - base..to]);
+            pos = base + to;
         }
     }
 
@@ -347,6 +376,197 @@ impl Rope {
         let start = common(&self.root, &other.root, true);
         let end = common(&self.root, &other.root, false);
         (start, end.min(self.len().min(other.len()) - start))
+    }
+}
+
+/// Makes a new text out of stretches of an old one and new pieces put
+/// between them, from its start to its end: what replacing every hit of a
+/// search comes to. A part of the old text that goes in whole is not
+/// copied but shared with the old text, as the piece or the whole branch
+/// of the tree that it is, without so much as looking into it. So a few
+/// changes in a long text cost little time and little memory, and the
+/// two texts can still be compared by what they share
+/// (`Rope::common_ends`). Many changes cost one pass over the text,
+/// however many they are.
+#[derive(Default)]
+pub struct Builder {
+    /// The nodes that are done, by how high they stand over their
+    /// pieces: pieces first, then branches of pieces, and so on. Each
+    /// list is in the order of the text, and what is in a list comes
+    /// after everything in the lists of higher nodes.
+    levels: Vec<Vec<Kid>>,
+    /// The end of the text so far, not yet made into a piece.
+    tail: String,
+    /// How long the text is so far.
+    len: usize,
+    /// What it has cost so far: see `work`.
+    work: usize,
+}
+
+/// What a part that is shared adds to `Builder::work`.
+const SHARE_COST: usize = 32;
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder::default()
+    }
+
+    /// How many bytes have been put in.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// How much there was to do so far, in bytes of text copied: a
+    /// part that is shared counts for a few, and `charge` adds more.
+    pub fn work(&self) -> usize {
+        self.work
+    }
+
+    pub fn charge(&mut self, work: usize) {
+        self.work += work;
+    }
+
+    /// Makes the nodes of `height` that are done into branches, which
+    /// stand one higher.
+    fn raise(&mut self, height: usize) {
+        if self.levels.len() <= height + 1 {
+            self.levels.resize_with(height + 2, Vec::new);
+        }
+        let mut kids = std::mem::take(&mut self.levels[height]).into_iter();
+        loop {
+            let group: Vec<Kid> = kids.by_ref().take(BUILD_KIDS).collect();
+            if group.is_empty() {
+                break;
+            }
+            self.levels[height + 1].push(Kid::branch(group));
+        }
+    }
+
+    /// Adds a node of `height` at the end. What is done of lower nodes
+    /// comes before it in the text, and is made as high as it first.
+    fn put(&mut self, kid: Kid, height: usize) {
+        for lower in 0..height {
+            self.raise(lower);
+        }
+        if self.levels.len() <= height {
+            self.levels.resize_with(height + 1, Vec::new);
+        }
+        self.levels[height].push(kid);
+    }
+
+    /// Adds `text` at the end.
+    pub fn push_str(&mut self, text: &str) {
+        self.len += text.len();
+        self.work += text.len();
+        let mut rest = text;
+        while !rest.is_empty() {
+            // Up to a piece of the size a text is built with, and to the
+            // end of the character that goes over that.
+            let mut cut = rest
+                .len()
+                .min(BUILD_LEAF.saturating_sub(self.tail.len()).max(1));
+            while !rest.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.tail.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            if self.tail.len() >= BUILD_LEAF {
+                let piece = Kid::leaf(std::mem::take(&mut self.tail));
+                self.put(piece, 0);
+            }
+        }
+    }
+
+    /// Adds the part of `rope` in `range`, whose ends must be char
+    /// boundaries, at the end.
+    pub fn push_rope(&mut self, rope: &Rope, range: Range<usize>) {
+        let range = range.start..range.end.min(rope.len());
+        if !range.is_empty() {
+            self.push_node(&rope.root, rope.height(), 0, &range);
+        }
+    }
+
+    /// Adds what the node `kid`, which is `height` over its pieces and
+    /// starts at `base`, has of `range`.
+    fn push_node(&mut self, kid: &Kid, height: usize, base: usize, range: &Range<usize>) {
+        let whole = range.start <= base && base + kid.bytes <= range.end;
+        if whole && height > 0 && self.tail.is_empty() {
+            // All of a branch: shared as it is, unread.
+            self.len += kid.bytes;
+            self.work += SHARE_COST;
+            return self.put(kid.clone(), height);
+        }
+        let text = match &*kid.node {
+            Node::Leaf(text) => text,
+            Node::Branch(kids) => {
+                let mut at = base;
+                for child in kids {
+                    if at >= range.end {
+                        break;
+                    }
+                    if at + child.bytes > range.start {
+                        self.push_node(child, height - 1, at, range);
+                    }
+                    at += child.bytes;
+                }
+                return;
+            }
+        };
+        if whole && self.tail.len() + text.len() > MAX_LEAF && self.tail.len() >= MAX_LEAF / 4 {
+            // What came before it is enough for a piece of its own.
+            let piece = Kid::leaf(std::mem::take(&mut self.tail));
+            self.put(piece, 0);
+        }
+        if whole && self.tail.is_empty() {
+            self.len += text.len();
+            self.work += SHARE_COST;
+            self.put(kid.clone(), 0);
+        } else if whole {
+            // With the little that came before it: one piece if it
+            // fits, and two halves if not. Either way what comes next
+            // can be shared again.
+            self.len += text.len();
+            self.work += text.len();
+            self.tail.push_str(text);
+            if self.tail.len() > MAX_LEAF {
+                let mid = floor_boundary(&self.tail, self.tail.len() / 2);
+                let right = self.tail.split_off(mid);
+                let left = Kid::leaf(std::mem::replace(&mut self.tail, right));
+                self.put(left, 0);
+            }
+            let piece = Kid::leaf(std::mem::take(&mut self.tail));
+            self.put(piece, 0);
+        } else {
+            let (from, to) = (base.max(range.start), (base + text.len()).min(range.end));
+            self.push_str(&text[from - base..to - base]);
+        }
+    }
+
+    /// The text that was put together.
+    pub fn finish(mut self) -> Rope {
+        if !self.tail.is_empty() {
+            let piece = Kid::leaf(std::mem::take(&mut self.tail));
+            self.put(piece, 0);
+        }
+        // Everything is raised until one node stands over all of it.
+        let mut height = 0;
+        while height + 1 < self.levels.len() || self.levels.last().is_some_and(|top| top.len() > 1)
+        {
+            self.raise(height);
+            height += 1;
+        }
+        let Some(mut root) = self.levels.pop().and_then(|mut top| top.pop()) else {
+            return Rope::new();
+        };
+        // A branch with a single child is one level too many.
+        loop {
+            let only = match &*root.node {
+                Node::Branch(kids) if kids.len() == 1 => kids[0].clone(),
+                _ => break,
+            };
+            root = only;
+        }
+        Rope { root }
     }
 }
 
@@ -700,6 +920,16 @@ pub mod tests {
             let to = random_boundary(rng, model);
             let (a, b) = (at.min(to), at.max(to));
             assert_eq!(rope.slice(a..b), model[a..b]);
+            // Bytes are read between any two places, also inside characters.
+            let (a, b) = (rng.below(model.len() + 1), rng.below(model.len() + 1));
+            let (a, b) = (a.min(b), a.max(b));
+            let mut bytes = b"kept".to_vec();
+            rope.read_bytes(a..b, &mut bytes);
+            assert_eq!(bytes[4..], model.as_bytes()[a..b]);
+            // What lies past the end is not there to be read.
+            bytes.clear();
+            rope.read_bytes(b..model.len() + 7, &mut bytes);
+            assert_eq!(bytes, model.as_bytes()[b..]);
         }
         assert_eq!(rope.line_to_byte(starts.len()), model.len());
         let first = rng.below(starts.len() + 1);
@@ -899,6 +1129,154 @@ pub mod tests {
         assert_ne!(rope.to_string(), original);
         before.check();
         rope.check();
+    }
+
+    /// The pieces of `rope` that are the very pieces of `other`.
+    fn shared_leaves(rope: &Rope, other: &Rope) -> usize {
+        fn leaves<'a>(kid: &'a Kid, out: &mut Vec<&'a Arc<Node>>) {
+            match &*kid.node {
+                Node::Leaf(_) => out.push(&kid.node),
+                Node::Branch(kids) => kids.iter().for_each(|kid| leaves(kid, out)),
+            }
+        }
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        leaves(&rope.root, &mut ours);
+        leaves(&other.root, &mut theirs);
+        let theirs: std::collections::HashSet<_> = theirs.into_iter().map(Arc::as_ptr).collect();
+        ours.into_iter()
+            .filter(|leaf| theirs.contains(&Arc::as_ptr(leaf)))
+            .count()
+    }
+
+    #[test]
+    fn a_text_is_built_from_stretches_of_another_and_new_pieces() {
+        for seed in 1..=150u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let size = [0, 30, 3000, 40_000][rng.below(4)];
+            let old_text = random_text(&mut rng, size);
+            let mut old = Rope::from_text(&old_text);
+            // Not only as it was built: with pieces of every size.
+            let mut old_model = old_text.clone();
+            for _ in 0..rng.below(20) {
+                let at = random_boundary(&mut rng, &old_model);
+                let put = random_text(&mut rng, 300);
+                old.insert(at, &put);
+                old_model.insert_str(at, &put);
+            }
+            // Changes in order, none across another: few and far
+            // between, or many.
+            let gap = [5, 200, 20_000][rng.below(3)];
+            let mut builder = Builder::new();
+            let mut model = String::new();
+            let mut at = 0;
+            let mut changes = 0;
+            while at < old_model.len() && rng.below(50) > 0 {
+                let start = floor_boundary(&old_model, (at + rng.below(gap)).min(old_model.len()));
+                let end = floor_boundary(&old_model, (start + rng.below(9)).min(old_model.len()));
+                let most = [0, 3, 3, 6000][rng.below(4)];
+                let put = random_text(&mut rng, most);
+                builder.push_rope(&old, at..start);
+                builder.push_str(&put);
+                model.push_str(&old_model[at..start]);
+                model.push_str(&put);
+                assert_eq!(builder.len(), model.len());
+                at = end;
+                changes += 1;
+            }
+            builder.push_rope(&old, at..old_model.len());
+            model.push_str(&old_model[at..]);
+            let mut built = builder.finish();
+            assert_same(&built, &model, &mut rng);
+            assert_eq!(old.to_string(), old_model, "the old text is as it was");
+            // What did not change is not there twice, and the two texts
+            // are told apart by what they share.
+            let pieces = old.leaf_count();
+            if changes <= 3 && pieces > 12 {
+                let shared = shared_leaves(&built, &old);
+                assert!(shared + 3 * changes + 2 >= pieces, "{shared} of {pieces}");
+            }
+            let (start, end) = old.common_ends(&built);
+            assert_eq!(old_model.as_bytes()[..start], model.as_bytes()[..start]);
+            assert_eq!(
+                old_model.as_bytes()[old_model.len() - end..],
+                model.as_bytes()[model.len() - end..]
+            );
+            // It is a text like any other.
+            for _ in 0..10 {
+                let (a, b) = (
+                    random_boundary(&mut rng, &model),
+                    random_boundary(&mut rng, &model),
+                );
+                let (a, b) = (a.min(b), a.max(b));
+                let put = random_text(&mut rng, 20);
+                built.delete(a..b);
+                built.insert(a, &put);
+                model.replace_range(a..b, &put);
+            }
+            assert_same(&built, &model, &mut rng);
+        }
+        // Long texts, whose trees are three nodes high, with changes
+        // few and far between: whole branches go in as they are, between
+        // pieces that are made new.
+        for seed in 1..=8u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let old_model = random_text(&mut rng, 100).repeat(4000 + rng.below(8000));
+            let mut old = Rope::from_text(&old_model);
+            if seed % 2 == 0 {
+                // Not as it was built: after edits that split and join.
+                let at = floor_boundary(&old_model, old_model.len() / 3);
+                old.insert(at, "x");
+                old.delete(at..at + 1);
+            }
+            let (mut builder, mut model, mut at) = (Builder::new(), String::new(), 0);
+            for _ in 0..rng.below(12) {
+                let far = at + rng.below(old_model.len() / 4);
+                let start = floor_boundary(&old_model, far.min(old_model.len()));
+                let end = floor_boundary(&old_model, (start + rng.below(9)).min(old_model.len()));
+                let put = random_text(&mut rng, 5);
+                builder.push_rope(&old, at..start);
+                builder.push_str(&put);
+                model.push_str(&old_model[at..start]);
+                model.push_str(&put);
+                at = end;
+            }
+            builder.push_rope(&old, at..old_model.len());
+            model.push_str(&old_model[at..]);
+            assert!(builder.work() < 200_000, "seed {seed}: {}", builder.work());
+            let mut built = builder.finish();
+            assert_same(&built, &model, &mut rng);
+            assert_eq!(old.to_string(), old_model);
+            let middle = floor_boundary(&model, model.len() / 2);
+            let seventh = floor_boundary(&model, model.len() / 7);
+            built.insert(middle, "new text");
+            built.delete(0..seventh);
+            model.insert_str(middle, "new text");
+            model.replace_range(0..seventh, "");
+            assert_same(&built, &model, &mut rng);
+        }
+        // A change in a long text leaves all but a piece or two shared.
+        let old = Rope::from_text(&"line of text\n".repeat(100_000));
+        let mut builder = Builder::new();
+        builder.push_rope(&old, 0..650_000);
+        builder.push_str("new");
+        builder.push_rope(&old, 650_004..old.len());
+        // The parts before and after it were taken as branches: not
+        // one piece at a time.
+        assert!(builder.work() < 10_000, "{}", builder.work());
+        let built = builder.finish();
+        built.check();
+        assert_eq!(built.len(), old.len() - 1);
+        assert!(shared_leaves(&built, &old) + 2 >= old.leaf_count());
+        let (start, end) = old.common_ends(&built);
+        assert!(start > 640_000 && end > 640_000, "{start} {end}");
+        assert!(builder_work_is_small(&old));
+    }
+
+    /// Taking a long text over whole costs next to nothing.
+    fn builder_work_is_small(old: &Rope) -> bool {
+        let mut builder = Builder::new();
+        builder.push_rope(old, 0..old.len());
+        builder.work() < old.len() / 50
     }
 
     /// Not part of the normal run: `cargo test --offline --release -- --ignored --nocapture big_text`.

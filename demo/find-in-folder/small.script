@@ -1,0 +1,150 @@
+# Find in the whole folder, in the small project that
+# demo/find-in-folder.sh makes; that script runs this one. `results` prints
+# the results panel: what its box asks for, what stands beside the box, its
+# options and where the keys go; then the line that sums up what was
+# found, and the rows in view, with `[` `]` around the hits and `->`
+# before the row that is picked out.
+
+# --- Ctrl+Shift+F opens the panel. Nothing is searched before Enter.
+key ctrl+shift+f
+results 01 Ctrl+Shift+F
+type count
+results 02 typed "count"
+screenshot screenshots/find-in-folder/01-asked.png
+
+# --- Enter searches every file under the folder of the file tree. The
+# --- program and the picture are left out, and so is what may not be
+# --- read; the link back up the tree is not followed round and round.
+key enter
+results 03 Enter
+screenshot screenshots/find-in-folder/02-searched.png
+
+# --- Down goes into the list, and Enter on a line opens the file in a
+# --- tab, with the hit selected. The keys go to the text with it.
+key down 6
+results 04 Down six times
+key enter
+results 05 Enter
+tabs 05
+status 05
+text 05
+screenshot screenshots/find-in-folder/03-opened.png
+
+# --- A click on a line does the same. This file has CR LF line ends, and
+# --- the next one is in Latin-1: a place in what was found is that place
+# --- in the tab.
+click results:5
+tabs 06 a click on the fifth row
+status 06
+click results:2
+tabs 07 a click on the second row
+status 07
+text 07
+
+# --- F4 goes to the next line with a hit and Shift+F4 to the one before,
+# --- round at the ends, wherever the keys are.
+key f4 3
+results 08 F4 three times
+tabs 08
+status 08
+key shift+f4 4
+tabs 09 Shift+F4 four times
+status 09
+
+# --- The wheel over the panel moves the list. A click on a file's row
+# --- folds its lines away, and gives the keys to the list: End goes to
+# --- its last row.
+move results:1
+wheel up 20
+click results:1
+results 10 the wheel back to the top, and a click on the first file
+click results:2
+click results:3
+results 11 and on the next two
+screenshot screenshots/find-in-folder/04-folded.png
+wheel down 3
+results 12 the wheel, three notches down
+key end
+results 13 End
+key enter
+tabs 13 Enter
+status 13
+
+# --- The options are those of the find bar, by click or by Alt+C, Alt+W
+# --- and Alt+R; the list is made again for them.
+key ctrl+shift+f
+click results:word
+results 14 Ctrl+Shift+F and a click on "Whole word"
+click results:case
+key ctrl+a
+type Count
+key enter
+results 15 "Count" with "Match case" as well
+key alt+c
+key alt+w
+
+# --- A pattern, with "Regex": every use of a field or method named count.
+key alt+r
+key ctrl+a
+type (\w+)(\.|->)count\b
+key enter
+results 16 Alt+R and a pattern
+screenshot screenshots/find-in-folder/05-pattern.png
+
+# --- A pattern that cannot be read says why beside the box as it is
+# --- typed. Enter searches nothing, and the list stays.
+key ctrl+a
+type (\w+(\.|->)count\b
+results 17 a bracket short
+key enter
+status 17 Enter
+screenshot screenshots/find-in-folder/06-bad-pattern.png
+key alt+r
+
+# --- A file that is open in a tab is searched as it is there: what was
+# --- typed and not saved is found.
+click 3:1
+key ctrl+end
+type recount everything
+key ctrl+shift+f
+type recount
+key enter
+results 18 typed into README.md, not saved, and looked for
+key down 2
+key enter
+status 18 Down twice and Enter
+# --- After more editing the hit is no longer where it was: the line with
+# --- that number is gone to, and the status line says why.
+key ctrl+home
+key enter 2
+key f4
+status 19 two lines added above, and F4
+text 19
+key ctrl+z 3
+tabs 20 Ctrl+Z three times
+
+# --- The find bar and the panel can be open together: F3 goes through
+# --- the hits in the file, F4 through the lines found in the folder.
+# --- Esc closes the one that has the keys, or the find bar first.
+key ctrl+shift+f
+key ctrl+a
+type count
+key enter
+click results:8
+key ctrl+f
+type ring
+results 21 a click on the eighth row, Ctrl+F and typed "ring"
+find 21
+screenshot screenshots/find-in-folder/07-with-the-find-bar.png
+key escape
+find 22 Esc
+key ctrl+t
+screenshot screenshots/find-in-folder/08-dark.png
+key ctrl+t
+key escape
+results 23 Esc again
+
+# --- The panel comes back with what it found. What is selected in the
+# --- text is in its box, to be looked for with Enter.
+key ctrl+shift+f
+results 24 Ctrl+Shift+F

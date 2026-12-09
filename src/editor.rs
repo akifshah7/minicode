@@ -14,6 +14,7 @@ pub use assist::Pair;
 
 use crate::colour::Colouring;
 use crate::document::Document;
+use crate::find::Search;
 use crate::rope::Rope;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -204,6 +205,9 @@ pub struct Editor {
     pub doc: Document,
     /// The syntax colours of `doc`, which follow its text by themselves.
     pub colours: Colouring,
+    /// Where the text of the find bar occurs in `doc`, while the bar is
+    /// open and this tab is in front; it follows the text by itself too.
+    pub found: Search,
     /// Sorted by position and never overlapping. There is always at least one.
     pub sels: Vec<Selection>,
     /// First line shown.
@@ -243,6 +247,7 @@ impl Editor {
         Editor {
             doc,
             colours: Colouring::new(),
+            found: Search::new(),
             sels: vec![Selection::caret(0)],
             top: 0,
             left: 0,
@@ -542,6 +547,48 @@ impl Editor {
         self.sealed = true;
         self.sels = vec![Selection::new(anchor, head)];
         self.keep_pairs();
+    }
+
+    /// Selects `range` and shows it, as the find bar does with a hit. A
+    /// line that is in view stays where it is; one that is not is put in
+    /// the middle of the view, with the lines around it. Sideways the
+    /// view follows the end of the range as it follows any cursor, and
+    /// then goes back as far as it takes to show where the range starts.
+    pub fn show(&mut self, range: Range<usize>) {
+        self.select(range.start, range.end);
+        let line = self.text().byte_to_line(range.end);
+        let rows = self.rows.max(1);
+        if line < self.top || line >= self.top + rows {
+            self.scroll_to(line.saturating_sub(rows / 2), self.left);
+        }
+        self.reveal_cursor();
+        let col = self.col_of(range.start);
+        if col < self.left {
+            let margin = SIDE_MARGIN.min((self.cols.max(1) - 1) / 2);
+            self.left = col.saturating_sub(margin);
+        }
+    }
+
+    /// Replaces `range` with `text` and leaves the cursor after it, as
+    /// one step of undo: what the find bar does with a hit.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.select(range.start, range.end);
+        self.insert(text);
+        self.sealed = true;
+    }
+
+    /// Puts `text` in place of the whole text, with the cursor at
+    /// `caret`, as one step of undo: what replacing every hit comes to,
+    /// however many they were.
+    pub fn replace_text(&mut self, text: Rope, caret: usize) {
+        self.record(EditKind::Other, |ed| {
+            let caret = caret.min(text.len());
+            ed.doc.set_text(text);
+            ed.pairs.clear();
+            ed.sels = vec![Selection::caret(caret)];
+            ed.reveal_cursor();
+        });
+        self.sealed = true;
     }
 
     pub fn select_all(&mut self) {

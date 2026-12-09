@@ -16,9 +16,18 @@ the clipboard; zlib compresses screenshots. Everything else is in `src/`.
 | `session.rs` | What is remembered between runs: the session file, written and read, and the files of a session opened again. |
 | `syntax.rs`, `syntax/` | Syntax colouring, the reading: which language a file is in, and one scanner per language (`rust.rs`, `c.rs`, `python.rs`, `json.rs`, `markdown.rs`) that says what each part of a line is. |
 | `colour.rs` | Syntax colouring, the keeping up: the colours of the lines in view after any edit, without reading the whole text again. One per tab. |
+| `find.rs` | Find and replace in a file: where a piece of text, or what fits a pattern, occurs in a text, searched a slice at a time and kept right through edits; and the text with every such place replaced, made a slice at a time. One per tab. |
+| `regex.rs` | Patterns for the find bar: a pattern read into a program, and the machine that runs the program over a text without ever going back in it. |
+| `folder.rs` | Find in the whole folder, the searching: a thread that goes through the files below a folder, reads each as a tab would, searches it as the find bar would, and sends back the lines that have a hit. |
+| `files.rs` | Going through a folder (`Walk`): every file below it in the order of the tree, without what git ignores, `.git` and caches unless those are asked for, and without what a filter leaves out. The search of the folder walks with it, and so does the quick opener's listing, which is here too: a thread that hands the files over as it finds them. |
+| `ignore.rs` | What a `.gitignore` file leaves out: its lines read into rules, and a path asked against them. Also one rule read strictly, for what a person types. |
+| `filter.rs` | The files box of find in the whole folder: `*.rs, !tests/` read into rules that say which files are looked in, or what is wrong with it. |
+| `fuzzy.rs` | The quick opener, the matching: whether a path has the letters that were typed, in order; how good a match it is; and which of its letters they are. |
 | `theme.rs` | The colours of the window: the built-in light and dark themes, and the theme file that changes them. |
-| `settings.rs` | The choices remembered from run to run whatever is opened: which theme is in use. |
-| `app.rs` | The window's contents: the tabs, the tree panel, turning input into editor commands, the file name prompt, and drawing everything. |
+| `settings.rs` | The choices remembered from run to run whatever is opened: which theme is in use, and what the files box of find in the whole folder last searched with. |
+| `app.rs` | The window's contents: the tabs, the tree panel, turning input into editor commands, the file name prompt, the find bar, and drawing everything. |
+| `app/results.rs` | Find in the whole folder, in the window: the results panel with its two boxes and four options, its keys and clicks, and opening a line that was found. |
+| `app/opener.rs` | The quick opener and go to line, in the window: the box over the text, the list under it, its keys and clicks, opening a file and going to a line. |
 | `event.rs` | Input as the editor sees it (keys, text, mouse, resize). |
 | `canvas.rs` | A block of pixels with fill and glyph drawing. |
 | `font.rs`, `glyphs.txt` | The built-in 8x16 font, drawn by hand as text art. |
@@ -29,6 +38,8 @@ the clipboard; zlib compresses screenshots. Everything else is in `src/`.
 
 Input flows one way: SDL event (or script command) -> `Event` -> `App::handle`
 -> `Editor` command of the active tab -> `Document::replace` -> `Rope`.
+(Replacing every hit of a search is the one edit that does not change a
+stretch of the text but puts a new text in its place: `Document::set_text`.)
 Drawing flows the other: `App::render` reads the tabs and paints the
 `Canvas`, which is copied to the window, or to a PNG for a screenshot. `App`
 never touches SDL, so the tests drive the whole editor, drawing included,
@@ -50,7 +61,18 @@ is built on that, and syntax colouring keeps such a copy to find out what
 an edit changed: two ropes of which one is an edited copy of the other can
 be compared for the start and the end they still share without reading
 them, by passing over every node they have in common
-(`Rope::common_ends`). Background search is meant to use snapshots too.
+(`Rope::common_ends`). The find bar's search keeps such a copy for the
+same purpose (see Find).
+
+A text can also be put together from stretches of another and new pieces
+between them (`Builder`), which is how every hit of a search is replaced
+at once. A stretch that covers a whole piece, or a whole branch of the
+tree, goes into the new text as that node, shared with the old text and
+not looked into, so only the pieces around a change are made new. One
+change in 30 MB makes a handful of nodes; 480,000 changes make every piece
+new, in one pass. The new tree may have a few branches with a single
+child where a shared branch follows a new piece; nothing depends on
+branches being full.
 
 Known limits: a whole file is read into memory; a paste is inserted in 2 KB
 pieces (fine for megabytes, slow for gigabytes); and a single line of many
@@ -151,6 +173,10 @@ around a selection, are steps of their own like every other command. A step also
 brackets could still be typed over before and after it, and undo and redo
 put that back with the text: a block that is opened, undone and opened
 again is still closed once.
+
+Replacing every hit of a search (see Find) is one step, whatever the
+number of hits: the step keeps the text from before, as every step does,
+and the new text shares with it whatever no hit was in.
 
 The history holds 10,000 steps per tab; past that the oldest are forgotten.
 Measured with every step in a different part of a 5 MB text, which is the
@@ -523,7 +549,7 @@ colouring off and no way to pick the language by hand.
 ## Themes
 
 Every colour in the window, of the text and of what is around it, comes
-from a `Theme`: 46 colours, each with a name. There are two themes, a
+from a `Theme`: 50 colours, each with a name. There are two themes, a
 light one and a dark one, both built in (`theme.rs`), and Ctrl+T switches
 between them. A first start is light.
 
@@ -589,6 +615,11 @@ the theme is switched all the same and the status line says that it will
 not be remembered. A settings file that is not one is not used, with a
 note; lines in it that are not known are passed over, since a later
 version may have written them.
+
+The same file keeps the files box of find in the whole folder, on a
+line of its own (`find-files *.rs, !tests/`), written when the folder is
+searched with it (see Find in the whole folder). Either is written with
+the other, so neither is lost when one changes.
 
 A run with `--script` reads no theme file and keeps no settings unless it
 is given `--themes` or `--settings`, for the reason it keeps no session:
@@ -775,6 +806,752 @@ Markdown, lines in a code block are commented as Markdown. A bracket
 closed for the user in a file of a language that is not known here is
 closed inside its strings and comments too, since those cannot be told.
 
+## Find
+
+Ctrl+F opens a bar between the text and the status line. What is typed
+into it is looked for in the tab in front, without regard to case unless
+"Match case" is on, only as a whole word if "Whole word" is on, and as a
+pattern if "Regex" is on. Every place where it occurs is marked in the
+text; the bar says which hit the cursor is at and how many there are
+("3 of 17"), or "No results" in the warning colour. Ctrl+H opens the bar
+with a second row: a box for what a hit is replaced with, and the
+buttons "Replace" and "Replace all".
+
+**What a hit is.** The text as typed, in one line (the bar holds one
+line, so no hit runs over a line break). Hits do not lie across each
+other: the first one in the text counts, then the first that starts
+where that one ended or later, so `aa` is in `aaaa` twice. This is one
+answer for the whole text, the same wherever a search starts and
+whatever was edited since. Without "Match case", two letters are the
+same if they have the same small letter and that is as long in UTF-8 as
+the letter itself; a hit is therefore always as long as what was asked
+for, and a list of hits is a list of starts. (It leaves out a handful of
+letters: the Kelvin sign is not found as `k`.) "Whole word" asks at each
+end of the hit: if what was asked for starts with a letter, a digit or
+`_`, none of those may stand before the hit, and the same at its end.
+So `.len` is found in `a.len` but not in `a.lens`, and `(` anywhere.
+
+A hit of a pattern is what the pattern fits, of whatever length: it can
+run over line breaks (`\{\n\s+`), and it can be empty (`^`, `$`, `\b`,
+`x*`), which is a place in the text and nothing more. The same rule
+holds: the first place where the pattern fits, then the first from where
+that hit ended, and after an empty hit from one character on, so that it
+is not found again. So the list of a pattern's hits has where each one
+ends as well as where it starts. An empty hit is drawn as a thin line
+before its character, thicker for the one the cursor is at, and a line
+break inside a hit as one more marked cell at the end of its line.
+
+**Going to a hit.** The hit the cursor is at is the hit that is selected:
+there is no other record of it, so it cannot disagree with what the
+user sees or does next. Typing into the bar selects the first hit from
+where the selection starts, so the hit that is selected stays while it
+still fits what is being typed. Enter and F3 select the first hit that
+starts at or after the end of the selection, Shift+Enter and Shift+F3
+the last that starts before its start, and both go round at the ends of
+the text. With the cursor somewhere else, the bar says "17 results" and
+the next Enter takes the hit after the cursor. (From an empty hit Enter
+goes to the next one, not to the one the cursor is at.) A hit whose line
+is in view leaves the view alone; any other is put in the middle of it
+(`Editor::show`), and sideways the view moves as for any cursor and then
+back as far as it takes to show where the hit starts.
+
+**The bar and the keys.** The bar belongs to the window: it is the same
+in every tab and keeps its text and its options when it is closed. While
+it has the keys, typing, the arrow keys, Home, End, Backspace, Delete
+and paste edit its text; Ctrl+A picks all of it out, as Ctrl+F does, and
+what is typed then takes its place. Keys that work on the window (save,
+tabs, theme, zoom, quit) do what they always do, and so do Ctrl+Z, Ctrl+Y
+and Ctrl+Shift+Z, so that what was replaced from the bar is taken back
+from the bar; every other key is dropped rather than passed to a text
+the user is not looking at. A click
+in the text gives the keys to the text and leaves the bar open: the hits
+stay marked and counted while the text is edited, and F3 steps through
+them from there. A click in the bar, or Ctrl+F, gives the keys back.
+Ctrl+F with something selected within one line asks for that, unless it
+is the hit that was just gone to; with "Regex" on it is written as the
+pattern that finds just that text, a `\` before every sign that would
+stand for something else. Alt+C, Alt+W and Alt+R switch the three
+options wherever the keys are, and so does a click on them. Esc closes
+the bar from either place, so with the bar open the first Esc no longer
+drops a selection; the second does.
+
+With the second row, Tab and Shift+Tab go from one box to the other,
+with all of its text picked out, and a click goes into either. The row
+comes with Ctrl+H or a click on the arrow at the left of the bar, and
+goes with another click on the arrow or with Esc, which closes all of
+the bar; the next Ctrl+F opens one row, and what was in the box for
+replacing is kept. In a bar too narrow for them the options and buttons
+have short names (`Aa`, `Word`, `.*`, `One`, `All`), and in one narrower
+still the names of the boxes and the arrow are left out.
+
+**Searching (`find.rs`).** Each tab has a `Search`, as it has its
+colouring: the hits of one question in one text, as a sorted list of
+where each starts. The search reads the text in stretches of 64 KB,
+copied out of the rope with the few bytes either side that a hit across
+the join and a whole-word check need. In a stretch it looks for one byte
+of what was asked for, the one that is rarest in ordinary text (or that
+byte and its capital), 32 bytes at a time in a loop the compiler turns
+into wide comparisons, and compares the rest only where that byte is.
+
+A key never waits for a long text. The key that changes the question
+searches the first 256 KB before it returns, which is all of a file of
+ordinary size, so there the hits are complete in the frame that follows.
+The rest is searched in slices at each `Tick`, like the colouring: a
+megabyte at a time, less where hits are dense (a hit costs about what 16
+bytes cost to pass over), with a look for input between two slices. The
+jump to a hit waits until the search has got far enough to know which
+one it is, and is dropped if the user moves the cursor first. The lines
+in view do not wait: where the search has not arrived yet, they are
+searched on the spot for every frame, so the marks are right at once
+however long the text above them is. While it is going on the count is
+shown with a `+`, redrawn ten times a second.
+
+Only the tab in front is searched. Changing tab drops the hits of the
+tab that is left and starts on the other one from its top; closing the
+bar drops them all.
+
+**Patterns (`regex.rs`).** What can be written is listed at the top of
+the file: characters and signs as themselves (`\.`), `.`, sets (`[a-z_]`,
+`[^"]`, `\d`, `\w`, `\s` and their opposites), groups with and without a
+number, `|`, the repeats `*`, `+`, `?`, `{3}`, `{2,}` and `{2,5}`, each of
+them lazy with a `?` after it, `^` and `$` for the start and the end of a
+line, and `\b` and `\B`. A `{` that does not start a count is a `{`.
+Which hit is found is what Perl and JavaScript find: the first place the
+pattern fits, and there the first way it fits, alternatives from the
+left and repeats greedy unless lazy. "Match case" off makes letters the
+same as it does for text, in sets as well; "Whole word" asks that no
+word goes on across either end of the hit.
+
+The pattern is read into a tree, by hand, and the tree is turned into a
+short program: take this character, take one of this set, go on here and
+if that leads nowhere there, note where a group starts, and so on;
+`a{2,5}` is `a` written out twice and three more times that may be left
+out. A machine runs the program over the text. It does not try one way
+of matching after the other, going back in the text after each that
+fails, which is what takes for ever on `(a+)+b` over a long line of `a`
+with no `b`: there are more ways to cut the line into runs of `a` than
+can ever be tried. It goes through the text once, a character at a time,
+and at each place holds the instructions that any way of matching has
+reached there, each of them once, in the order in which the one-by-one
+engine would have tried them. Two ways that reach the same instruction
+at the same place can only go on alike, so the second is dropped. That
+list can never be longer than the program, whatever the text, so the
+work is at most the length of the text times the length of the pattern:
+`(a+)+b`, `(a|aa)+b` and `(a*)*b` over one line of 5 MB of `a` take a
+third to half a second each. A way that
+starts at a later place joins the end of the list, a hit is the first in
+the list to reach the end of the program, and everything behind it in
+the list is dropped. What would need going back in the text cannot be
+written: `\1` and lookahead are refused. A repeat that has gone round
+once without taking any text does not go round again, which is the one
+place where the hits can differ from Perl's (`(|a)*` takes `aa`).
+
+Places where no hit can start are not gone through by the machine. From
+the program it is worked out which bytes a hit can start with; if every
+hit starts with the same characters (`fn \w+`), the rarest byte among
+those is looked for as it is for text; and a pattern that can only fit
+at the start of a line (`^\s*//`) is tried only there. The machine can
+stop after any character and go on later, and what it has done is
+counted in the bytes a plain search would do in the same time (a
+character gone over, an instruction held there, a hit), so a slice of it
+takes as long as a slice of a plain search. Only the search needs no
+groups, and carries none: a way of matching is an instruction and the
+place where it started. What the groups of a hit took is found when the
+hit is replaced, by running the program over that hit alone with every
+way carrying its groups.
+
+A pattern that cannot be read finds nothing and changes nothing. What is
+wrong with it stands where the count would, in the warning colour, in at
+most 18 characters, which is the room the count has: `( is not closed`,
+`* repeats nothing`, `{ } is backwards`, `\1 not supported`. In a bar so
+narrow that the count has less room, the status line says it too. A
+program of more than 10,000 instructions is refused (`Pattern too long`),
+as are groups more than 100 deep, so that no pattern makes the machine,
+or the reading of it, run away.
+
+**Replacing.** Enter in the box for replacing, or a click on "Replace",
+replaces the hit the cursor is at with what is in the box and goes to
+the next one; with the cursor at no hit it only goes to the next, so
+that nothing is replaced unseen. It is an edit like any other and a step
+of undo of its own. With "Regex" on, `$1` to `$99` in the box stand for
+what the groups took, `$0` and `$&` for the whole hit, `$$` for a `$`,
+`\n` for a line break and `\t` for a tab; without it the box is text as
+it stands.
+
+Ctrl+Alt+Enter, or a click on "Replace all", replaces every hit. It
+waits for the search to be through the text, then puts the new text
+together from the stretches between the hits and what replaces each
+(`Builder`, see Text storage), a slice at each `Tick` like the search,
+and when the new text is whole it takes the place of the old one in one
+edit: one step of undo, with the cursor where it was in the text, or at
+the end of what replaced the hit it was in. Until then nothing has
+changed, and any key or click stops it ("Replace all was stopped");
+while it goes on the bar says how far it is. For a file of ordinary size
+all of this happens before the key returns. The search then follows the
+new text as it follows any edit.
+
+**Following edits.** Nobody reports edits to the search. Like the
+colouring it compares the text with the copy it searched and learns
+what changed from the ends the two share. An edit can change a hit only
+within reach of it: the length of what was asked for, and one character
+more for whole words. For a pattern there is no such length, so the
+machine notes the furthest it ever had to read on from where a hit
+starts, or from where one did not, to know; for `\w+\(` that is the
+longest word in the text, for `a.*b` the longest line with an `a`. Hits
+before that are kept; hits after it are kept
+and moved by as much as the text grew; the stretch between is searched
+again. Because a hit starts no earlier than the one before it ended, a
+new hit can push the one after it out of its place, and that one the
+next, as when a `-` is typed into a line of dashes that is searched for
+`--`. So the search goes on from the edit until a hit of before turns
+up again, from which on all of them stand; where nothing lies across
+anything, that is the first hit after the edit. A change of more than
+64 KB, such as a big paste or an undo of one, and any edit made while
+the search is still going on, is not searched on the spot: the hits
+from the edit on are given up and found again in slices. So are a
+pattern's hits when its reach is more than that, or when searching the
+stretch again takes more than a few times what a plain search of 64 KB
+does.
+
+**What it costs**, measured in a release build on this machine.
+`demo/find.sh`, run four times, in a 30 MB file of 1.2 million lines,
+every key its own command: a key in the bar took 0.3 ms on average and
+1.0 ms at most, the frame after it 0.5 ms and 1.1 ms; a search of the
+whole file took about 50 ms on average, in slices of at most 3.5 ms, and
+the longest of the 30 searches 85 to 101 ms from its key (`t` and `to`,
+with 2.2 million places to compare). In a real window, with keys sent
+by `xdotool`, in two runs, the longest search took 91 and 93 ms
+and the longest slice 2.6 and 2.7 ms, the count was final before the
+next key 300 ms later, and left idle with the bar open the program
+used at most 1/100 s of processor time in 2 s. The search alone
+(`find_timing`, 29 MB, 1 MB slices, run five times): 13 to 75 ms for
+the whole text, which is 400 to 2,300 MB a second, slowest for a word
+that is there 560,000 times and a letter as a whole word; 0.23 to
+0.27 s for a single blank, which is there 8 million times. An edit
+with the bar open costs 3 to 6 µs when there are few hits, 30 to 120 µs
+with 280,000 to 560,000 (the ones after the edit are moved), and 2 to
+2.6 ms with 8 million. In 352 MB, run once, a search took 0.23 to
+0.85 s, in slices of at most 3.5 ms.
+
+Patterns and replacing, in the same build. `demo/replace.sh`, run three
+times, in the same 30 MB file: a frame took 0.35 ms on average and 0.6
+to 0.9 ms at most, and a key in the bar 0.2 to 0.3 ms (a pattern of 30
+characters typed by one command of the script, 5 to 7 ms). Replacing
+every hit, from the key to the new text in place, each run twice: 104
+to 125 ms for a word that is there 480,000 times, 176 to 201 ms for a
+pattern with two groups that is there 120,000 times and has them put
+into what replaces it, 166 to 206 ms for `^` (1.2 million empty hits),
+0.45 to 0.6 s for a single blank (7.3 million), 3 ms for 119 hits, and
+for a single hit it is done before the key returns, which then takes
+under 2 ms. The slowest slice of a run took 3.8 to 6.1 ms. Ctrl+Z after
+any of them
+is one step and takes as long as any other. In memory, with the 30 MB
+file at 46 MB: 92 MB after every `total` was replaced with `sum`, since
+every piece of the text is new and the old ones are kept for undo, and
+no more than before after a replace all of one hit. A search for a
+pattern, all of the file
+(`find_timing` again, 29 MB): 55 to 90 ms where every hit starts alike
+or few places can start one (`sum_\d+`, `fn (\w+)\(`, `[A-Z]\w+`), as
+for `^` with its 1.4 million hits; 0.2 s for `\d+` (1.1 million hits),
+0.5 s for `\s+$`, 0.8 s for `\w+` (4.3 million) and 1.3 s for
+`.*total.*`, which is 22 to 38 MB a second where the machine has to go
+over every character. In the app the longest search took 1.2 to 1.4 s.
+An edit with a pattern's
+hits on show costs 40 to 60 µs with 140,000 hits and 4.5 ms with 4.3
+million. Over one line of 5 MB of `a`, the longest of the searches for
+`(a+)+b`, `(a|aa)+b`, `(a*)*b`, `(x+x+)+y|a+b` and `^(a+)+$` took 0.33
+to 0.56 s in eight runs, in slices of 5 to 9.5 ms at most; `(a+)+b`
+over 20 MB of `a` took 0.94 s. In a real window, with keys from
+`xdotool`: 480,000 hits replaced 70 and 76 ms after the key in two
+runs, the slowest slice 3.6 to 5.2 ms in four, and 0 to 1 hundredths of
+a second of processor time in 2 s of idling with the bar open.
+
+**Limits.** A hit takes 8 bytes, and a hit of a pattern 16, so the 8
+million blanks take 64 MB while they are asked for. At most 10 million
+hits are kept (`MOST_HITS`): past that the search stops, the count ends
+in `+`, and Enter goes round among those it has; the marks in view are
+still all there, and replace all replaces those it has and says that
+there may be more. A pattern has no `\1`, no lookahead, no names for
+groups, no `(?i)`; `\d` is the ten digits of ASCII. The time a pattern
+takes is bounded for one pass over the text, not for the hits: after
+each hit the search starts again where it ended, so a pattern that
+finds a short hit and on its way reads far ahead for a longer one that
+is not there (`a+b|a` over megabytes of `a`) reads that far again for
+every hit. On lines of ordinary length that is nothing; on one line of
+megabytes it does not come to an end in any useful time, though in
+slices that leave the window answering, until the question is changed.
+While a pattern's search has not got to
+the lines in view, the hits marked there are those that start in view
+and end within what a plain search of 16 KB costs for each line; a
+longer one shows when the search arrives. What the groups of one hit
+took is found in one go however long the hit is, which for a hit of
+megabytes is a pause. After every hit was replaced in a long file, the
+colours of the lines in view have to be found again from the first hit
+on, as after any edit far above them (see Syntax colouring): with the
+end of the 30 MB file in view, the frame after a replace all, and the
+one after its undo, took 92 ms. Replace works on the whole text of the
+tab in front:
+not within a selection, and not across tabs or files. The case of what
+is replaced is not kept (`Total` becomes `sum`). There is no replace
+with a hit shown beforehand as it would become. The bar's text cannot
+be selected in part, has no undo of its own and no memory of earlier
+questions. Nothing shows in the scroll
+bar where the hits are, and going round the end of the text is not
+announced. The hits of a tab are not kept while another tab is in
+front, and the bar is not part of the session. A file that is one line
+of many megabytes is searched as fast as any other, but while the
+search is still going on, the part of that line in view is searched
+again for every frame.
+
+## Find in the whole folder
+
+Ctrl+Shift+F opens a panel above the status line, below the find bar if
+that is open too. Its top row is the find bar's: a box for what is looked
+for, the same three options with the same keys (Alt+C, Alt+W, Alt+R), and
+a cross. Its second row says which files: a box for a filter ("Files",
+as in `*.rs, !tests/`) and the option "Ignored files" (Alt+I). Enter in
+either box searches the files under the folder of the file tree, whether
+the tree is on show or not. Below the boxes, one line sums up
+(`42 results in 7 of 12 files; left out: 2 binary, 1 unreadable,
+1 folder and 30 files outside the filter, .git, 1 cache folder`), and
+under it is the list: a row for
+each file that has hits, with its path below the folder and how many,
+and under that a row for each of its lines that has one, with the line's
+number and its text, the hits marked. Enter or a click on a line opens
+the file, in the tab that has it or in a new one, with the hit selected
+and in view.
+
+**Not as it is typed.** The find bar searches at every key, because the
+text is in memory and the lines in view can be searched on the spot. A
+folder is read from the disk, and what is typed half way would start
+reading all of it for nothing; so the panel waits for Enter. Until then
+it says "Enter searches" beside the box, and the list stays what it was,
+with what it is the result of written before the sums once the box says
+something else (`For "count": 42 results ...`, and with a filter
+`For "count" in *.rs: ...`). The files box is part of what is asked:
+typing in it makes the list out of date in the same way. A click on an
+option, or its key, makes the list again at once if the list was up to
+date; "Ignored files" is such an option. A pattern that cannot be read
+says why beside the box as it is typed, like in the find bar; Enter then
+searches nothing.
+
+**A thread does the searching** (`folder.rs`, `Hunt`). Everything else
+in minicode that takes long is done in slices on the one thread there
+is. That is not enough here: reading a folder or opening a file can
+take as long as the disk likes, and cannot be cut into slices. So the
+search runs on a thread of its own, which owns nothing of the window's
+and shares nothing with it: it is given the folder, the question and
+the texts of the open tabs, and sends back messages, a file with its
+lines at a time, through a channel. The window looks into the channel
+at every `Tick`, and while a search is going on it wakes for a `Tick`
+at least every 25 ms; it never waits for the thread. Stopping (a new
+search, Esc, the cross) is dropping the `Hunt`: a flag tells the thread
+to stop, which it looks at between files, between megabytes read of a
+file and between megabyte slices of a search, and nobody waits for it
+to end. The channel holds at most 1,024 messages; when the window does
+not take them the thread waits, so what is found never piles up
+unbounded. A thread that dies without saying it was done is reported
+("the search broke off") instead of leaving the panel searching for
+ever.
+
+**Which files.** Those that the quick opener offers (see Quick open and
+go to line): the folder is gone through by the same walk
+(`files::Walk`), in the order of the file tree, in each folder its
+folders first, each with all that is in it, then its files, each group
+by name without regard to case. So `.git` is not gone into, nor what a
+`.gitignore` or the repository's `info/exclude` names, nor a folder that
+says it is a cache, as cargo's `target` does; the line that sums up says
+so (`left out: .git, 1 cache folder, 1 ignored folder, 3 ignored
+files`). That there is one walk and not two that agree is the point: the
+test that lists a folder for the opener and searches it, and compares
+the two, cannot fail by one of them learning a rule the other has not.
+Names that start with a dot are not left out for that. With "Ignored
+files" on, nothing is asked of git's files at all and everything below
+the folder is gone through, as the file tree shows it; that is what the
+search did before it knew about `.gitignore`. The option is off at
+every start. A link is what it leads to, as in the tree. So that a link
+back up the tree does not lead round and round, every folder is known by
+the numbers the system has for it (device and inode), and one that has
+been gone through is not gone through again. A file reached by two names
+is listed under both.
+
+**The files box** (`filter.rs`) names, of the files that are gone
+through, the ones that are read. It holds rules with commas between
+them, each written as a line of a `.gitignore` and read by the same
+code (`ignore.rs`): `*.rs` is a name at any depth, `src/app` or `/src` a
+path from the folder that is searched, `tests/` folders only, and `*`,
+`?`, `[a-z]` and `**` stand for what they stand for there. A rule that
+starts with `!` names what is left out; the others name what is looked
+in, and with none of those every file is. A folder that is named stands
+for all that is in it. What is left out stays out, whatever else names
+it and wherever in the box it stands: unlike a `.gitignore`, where the
+last line wins, the order of the box means nothing, since a box that
+reads differently backwards is one more thing to get wrong. Capitals
+are not small letters, as in git. A folder that is left out is not gone
+into, and a file that is not named is not opened, so a filter makes the
+search shorter by what it leaves out; the walk itself still goes
+through every folder that might hold a file that is named, because
+`*.rs` may be anywhere. The line that sums up says how much the filter
+kept out (`10 folders and 2,004 files outside the filter`), before what
+git ignores, since there is not always room for all of it. Where the
+filter names no file at all, that line is the answer: `no results in
+0 files; left out: 8 files outside the filter`.
+
+**A filter that cannot be read.** A `.gitignore` is read however it is
+written; a bracket that is never closed is a bracket there. What a
+person has just typed is read strictly instead (`Rule::strict`), and a
+box with one rule that cannot mean what was meant is not used at all:
+the reason stands beside the box in the warning colour as it is typed
+(`"src/[a-m": [ is not closed`), and Enter searches nothing and says so
+in the status line, where there is room for all of it ("The files box
+cannot be used: ..."). What is refused: a set of letters that is not
+closed or runs backwards (`[9-0]`), a backslash with nothing after it, a
+`!` or a `/` with no name, `.` and `..` as names (the filter is laid on
+paths below the folder), and the braces of other programs,
+`*.{rs,md}`, which the comma would have cut in two: the message says
+how to write it (`name each, as in "*.rs, *.md"`). A comma or a brace
+that belongs to a name has a backslash before it.
+
+**Remembered.** The files box is kept in the settings (see Themes), as
+`find-files *.rs, !tests/`, at the moment a search is started with it,
+and is in the box again at the next start. What was typed but never
+searched with is not kept, so a filter that cannot be read is never
+written; one that is found there anyway (the file was edited) is shown
+as it is, with what is wrong with it. An empty box takes the line out of
+the file. If the settings cannot be written, the search is made and the
+status line says that the box will not be remembered.
+
+**What is left out**, and counted in the line that sums up: a file
+that is not text, which is the test a tab makes (a zero byte anywhere,
+or UTF-16), "binary"; a file that cannot be read, or a link that leads
+nowhere, "unreadable"; a file of more than 256 MB, "too big"; and a
+folder that cannot be read, with whatever is in it. Pipes, sockets and
+devices are passed over without a word: opening one can block for
+ever. A file is read a megabyte at a time and let go of at the first
+zero byte, so a program or a picture costs one read.
+
+**The same hits, in the same places, as in a tab.** A file is turned
+into text by the code that opens a tab (`Document::from_bytes`: UTF-8
+or Latin-1, a byte order mark taken off, CR LF folded), and searched by
+the find bar's `Search`, so the hits are the find bar's hits and a line
+number or a place in the text means the same here as in the tab that
+later shows the file. The thread uses one `Search` for all the files:
+`Search::begin` gives it the next text without reading the pattern
+again, and after every megabyte slice the hits of that slice are noted
+and dropped (`Search::forget_hits`), so a file with millions of hits
+takes no more memory than one with a few. A file that is open in a tab
+is searched as it is in that tab, not as it is on the disk: what was
+typed and not saved is found, and what was deleted is not. The tab's
+text is handed to the thread as it is (a rope is a tree of shared
+nodes, so the copy costs nothing and later edits do not change it).
+
+**What is kept of a line.** Its number, where it starts, its first hit,
+and up to 240 bytes of its text to show, with every hit that starts in
+those. The blanks a line starts with are not shown. Of a line whose
+first hit starts more than 40 bytes in, what is shown starts 20 bytes
+before the hit, with `...` in front; so one line of megabytes is a row
+like any other. Of one file at most 1,000 lines are listed, and a row
+after them says so; its hits are still counted to the end, so the
+file's row says 480,000 where there are that many. At 20,000 lines in
+all the search stops, and the line that sums up says that there may be
+more.
+
+**Opening a line.** The file is opened as a click in the file tree
+opens it. Then the line is looked at: if it starts where it did, what
+was shown of it is still there, and the hit still ends between two
+characters, the hit is selected and brought into view like a hit of the
+find bar. If not, the text has changed since it was searched (it was
+edited in its tab, or on the disk): the line with that number is gone
+to, as near as there is one, and the status line says "notes.txt has
+changed since it was searched". A file that has gone gets no tab; the
+status line says why.
+
+**Keys.** The keyboard belongs to the panel after Ctrl+Shift+F or a
+click in it, and to one of its three parts: the box, the files box, or
+the list. In either box, typing edits it as in the find bar, Enter
+searches, and Down goes into the list. Tab goes round the three, the
+box, the files box, the list, and Shift+Tab the other way; a list
+without rows is passed over. In the list, Up, Down, Page Up, Page Down,
+Home and End move the row that is picked out, Enter opens it, Left
+folds a file's lines away and Right brings them back (Enter or a click
+on the file's row does either), and Up from the first row, or typing,
+goes back to the box. Enter and a click on a line give the keys to the
+text, where the hit is selected: the file was asked for. F4 and Shift+F4
+open the next line with a hit and the one before, round the ends of the
+list, wherever the keys are, and leave them there. The wheel over the
+panel moves the list, and a scroll bar is there when the rows do not
+fit. Esc closes the panel when it has the keys; when the text has them,
+Esc closes the find bar first, if that is open, and then the panel.
+Closing stops a search that is going on. What was found is kept and
+shown again by Ctrl+Shift+F. The find bar and the panel are separate:
+each has its own text and options, and one of them has the keys.
+
+**The panel** takes two fifths of the lines the text would have, at most
+twelve rows of results, under its two rows of boxes, and has no size of
+its own to drag. It uses the
+colours of the file tree and the find bar, so a theme file needs nothing
+new.
+
+**Measured**, release build. The folder of `demo/find-in-folder.sh`: 13
+files with 29.7 MB of text, of which one file has 29.7 MB, two binary
+files, one unreadable file and one unreadable folder. From Enter until
+the last line was in the list, in five runs: a word that is there
+480,002 times, 105 to 150 ms; a pattern with two groups, 120,000 hits,
+137 to 208 ms; `^`, 1.2 million hits, 120 to 165 ms; patterns that have
+to go over every
+character, `(\w+)\s*=\s*zebra\b` and `.*total.*`, 1.1 to 1.45 s. With
+the big file open in a tab, so that it is not read from the disk, the
+word took 67 to 77 ms. While those searches ran, the frames drawn took
+0.7 to 1.1 ms at most, and six keys and clicks sent in during the
+longest took
+at most 53 µs each. A folder of 8,001 small files: 44 to 69 ms.
+
+Which files, in six runs of `demo/find-files.sh`. The folder of 20,038
+files that the quick opener is measured in, where `target` and `.git`
+hold 55,000 more; a thousand of the files in the packages and a
+thousand in `target` have a few lines in them, the others are empty,
+and there are 6.2 MB of text in all, most of it in one file. A word
+that a hundred sources have: 127 to 267 ms as the panel starts, with
+20,038 files read; 460 to 629 ms with "Ignored files" on, which is all
+75,046 and what every search of this folder took before; 101 to 162 ms
+with `*.rs, !tests/` (12,034 files read); 42 to 47 ms with
+`/packages/billing` or `*.md` (2,000 files read), which is about what
+going through the folder takes without reading anything; a pattern in
+the sources of two packages (2,400 files), 44 to 75 ms. This
+repository, some 2,550 files of which 582 are in `target` (258 MB), 232
+in `.git` and 1,346 in working copies that `info/exclude` names: 11 to
+17 ms for the 114 files of text that git does not
+ignore (the pictures in `screenshots/` are 243 binary files more),
+against 66 to 97 ms with "Ignored files" on, when 700 files of text are
+read and 1,843 binary ones are opened and let go of; 7 to 11 ms with
+`*.rs`. The frames drawn while these searches ran took 0.7 to 1.6 ms at
+the most.
+
+In a real window, with keys from
+`xdotool`, a folder of 20,002 files and 30.8 MB of text was searched for
+the slow pattern in 1.3 s; 85 characters typed into the text meanwhile
+all arrived, the window's own thread used 0.07 s of processor time, and
+Esc during a second search ended its thread within 4 ms. At rest with
+the panel open the program used a hundredth of a second in two. Memory:
+15 MB before, 73 MB at the most while the 30 MB file was being searched
+(the file as bytes and as text), and 10 to 16 MB afterwards; the memory
+a thread has freed is given back to the system by hand (`malloc_trim`),
+since the system's allocator would otherwise keep it for the next
+thread. The second row of the panel was tried in a real window too:
+Ctrl+Shift+F, a word and Return; Alt+I, where the picture showed
+`.git/COMMIT_EDITMSG` and `build/report.txt` at the top of the list and
+the option lit; Alt+I again, Tab, `*.rs, !tests/` typed a key every
+20 ms and Return, after which the settings file had the line
+`find-files *.rs, !tests/`; Ctrl+A and `*.{rs,md}`, which showed the
+reason in red beside the box, and Return, which put it in the status
+line and left the list and the settings file as they were; Shift+Tab, a
+letter, Tab twice, Down and Return, which opened the line; and a second
+start with the same settings file, where Ctrl+Shift+F showed the box
+with `*.rs, !tests/` in it and the option off.
+
+**Limits.** No replacing across files. What is ignored comes from git's
+own files only, as for the quick opener: `core.excludesFile` is not
+read, and there is no setting for more. The files box is one for all
+folders, not one for each, and the option beside it is not remembered.
+A filter of paths (`/packages/billing`) is not a short cut: the walk
+goes through the whole folder and reads only what is named, which takes
+42 to 47 ms where the folder has 20,000 files. The braces of other programs are
+refused, not understood, and letters are told from capitals. A file
+that is open in a tab and ignored is not searched. The list
+is not kept up to date: it is what was found when Enter was pressed,
+and a file that has changed since is opened at the line, not at the
+hit. Only the first 1,000 lines of a file and 20,000 lines in all are
+listed. A file is read whole, so one of 250 MB takes twice that while
+it is searched, and one above 256 MB is not searched at all. A file
+that is open in a tab is searched only if it is also below the folder,
+and a tab without a file is not searched. A pattern that never comes to
+an end on one long line (see Find) holds up the files after it until
+the search is stopped. The panel cannot be resized, a line too long for
+it is cut at its edge, as are the line that sums up and what stands
+beside the files box, and of the panel only the files box is remembered
+between runs. A hit is
+marked only as far as its line goes. Opening a line of a big file
+reads the file as any opening does: 67 ms for 30 MB, on the window's
+thread.
+
+## Quick open and go to line
+
+Ctrl+P hangs a box below the tab bar, over the text. A few letters of a
+file's path typed into it list the files below the folder of the file
+tree that have those letters, in that order, with anything between
+them: `apprs` finds `src/app/results.rs`. The best match is first and
+picked out; Up, Down, Page Up, Page Down, Ctrl+Home and Ctrl+End pick
+another; Enter opens the one that is picked, in the tab that has it or
+in a new one, and closes the opener. Each file is listed with its name
+first and the folder it is in after it, and the letters that were typed
+are picked out in both. With nothing typed, all the files are listed, in
+the order of the tree.
+
+After a colon comes the number of a line. `apprs:120` opens the file at
+line 120; `:120` alone goes to that line of the text in front; and
+Ctrl+G is the opener with the colon typed already, so "go to line" is
+Ctrl+G, the number and Enter. Under the box one line says what Enter
+will do or how many files there are (`2,743 of 20,038 files; left out:
+.git, 1 cache folder, 1 ignored folder, 3 ignored files`), and that
+line is where a number that will not do is answered, in the colour of
+warnings: `There is no line 640: sample.rs has 108 lines` for one that
+is past the end or 0, `"12th" is not a line number` for anything that
+is not digits. Enter then does nothing and the opener stays open, so
+the number can be put right. For a file and a line (`tally:400`), the
+file is opened first, since only then is it known how long it is; if
+it has no such line the opener stays open over it and says so.
+
+**The files** (`files.rs`, `Listing`) are listed by a thread, for the
+same reason that the folder is searched by one: reading a folder takes
+as long as the disk likes. The thread goes through the folder as the
+search does (folders first, then files, by name without regard to
+capitals; a link is what it leads to; no folder twice) and hands the
+files over a thousand at a time, or what it has after 30 ms. The window
+looks into the channel at every `Tick`, and wakes for one every 5 ms
+while a listing is going on. The folder is listed again every time the
+opener is opened, so that the list is never older than that; meanwhile
+the list from the last time is what is offered, and it is replaced in
+one piece when the new one is complete, the row that was picked staying
+picked if the user had moved it. The very first time there is no older
+list, and the files are offered as they come in. A listing goes on to
+its end when the opener is closed, for the next time. At most 500,000
+files are listed; past that the line under the box says that there are
+more.
+
+**What is left out.** The opener does not offer every file: a build
+folder has more files than the sources it was built from, with the same
+names, and nobody opens them. The search of the folder leaves out the
+same, by the same walk (`files::Walk`), unless it is told to take it in.
+Left out are
+
+- `.git`, with all that is in it;
+- what git is told to ignore (`ignore.rs`). The rules are git's own: a
+  line without a slash is a name at any depth, one with a slash a path
+  below the folder its file is in, a slash at the end means folders
+  only, `*`, `?` and `[a-z]` stand for letters but never for a slash,
+  `**` for any number of folders, `!` takes back, and of all the lines
+  that name a path the last counts. They are read from the `.gitignore`
+  of every folder on the way down, a deeper one before one further up;
+  and when the folder, or a folder above it, has a `.git`, also from the
+  `.gitignore` files between that top of the repository and the folder,
+  and last from the repository's `info/exclude`. A folder that is left
+  out is not gone into, so nothing in it can be taken back, as in git;
+- a folder that says it is a cache: one with a `CACHEDIR.TAG` that
+  starts with the agreed line, which cargo writes into `target`. That
+  keeps `target` out where no `.gitignore` names it;
+- what is neither file nor folder, and folders that cannot be read.
+
+The folder that was asked for is listed whatever it is: its own
+`CACHEDIR.TAG` is not looked at, and a rule that names the folder
+itself says nothing about what is in it. How much was left out is
+counted (folders and files that were named, not what was in the
+folders) and said under the box.
+
+**Which files answer, and in which order** (`fuzzy.rs`). A path answers
+if it has the letters, in order; capitals and small letters are the
+same. A space separates words, each of which has to be in the path
+somewhere, in any order (`billing invoice parser`). Among the paths
+that answer, the one where the letters lie best comes first. Every way
+of laying the letters on the path has a score: 16 for each letter;
+more if the letter starts something (10 for the first letter of the
+file's name, 8 for that of a folder's, 7 after `_`, `-`, `.` and the
+like, 6 for a capital after a small letter or a digit after a letter),
+which counts double for the first letter typed; at least 5 for a
+letter right after the one before it; and for letters of the path that
+are passed over between two that are found, 3 off for the first and 1
+for each one after. A capital that was typed and found as a capital is
+worth 1 more. The score of a path is that of the best way, which is
+found by filling a table with a row for each letter typed and a column
+for each letter of the path, each cell from the two cells up and to the
+left that it can follow; the same table, read backwards, says where the
+letters are, and those are the ones picked out in the list. Of two
+paths with the same score the shorter comes first, and then the one the
+tree has first. So `find` lists `src/find.rs` before
+`demo/find/tale.txt` before `docs/a-fine-day.txt` before
+`notes/unfinished.md`.
+
+**Every key looks through all the files.** Nothing is kept from one key
+to the next: the files are scored again and sorted. What makes that
+quick enough is that most paths are let go of early. Each file has a
+mask of the letters that are in its path, 42 bits worked out when it is
+listed, and a path that lacks a letter that was typed costs one
+comparison. Next, whether the letters are there in order is looked for
+in the bytes of the path, without working anything else out. Only for
+the paths that pass both is the table filled, and of each row only the
+part between the first and the last place its letter can have.
+
+**The line** is everything after the first colon, so a file with a
+colon in its name cannot be asked for with it. What is typed after the
+colon leaves the list as it is, and the file that is picked in it
+picked. Lines count from 1, as
+in the status line, and the last line is the one after the last line
+end. Going to a line puts the cursor at its start with nothing selected
+and shows it as a hit of the find bar is shown: where it is if it is in
+view, in the middle of the view if it is not.
+
+**Keys and the mouse.** While the opener is open, every key is its own:
+the box is typed into like the other boxes (Left, Right, Home, End,
+Backspace, Delete, Ctrl+A for all of it, Ctrl+V), and nothing reaches
+the text or the window, not even Ctrl+W or Ctrl+Q. Ctrl+P in an open
+opener picks out all of its text, and Ctrl+G puts a colon after what is
+there. Esc closes it and gives the keys back to whatever had them: the
+text, the find bar or the results panel, from all of which it can be
+opened. Opening a file or going to a line gives the keys to the text.
+A click on a file opens it, the wheel and a scroll bar move the list, a
+click into the box puts the caret there. A click beside the opener
+closes it and is then a click on what is there. The second click of a
+double click on a file is swallowed, so that it does not select a word
+in the text that has just appeared under the mouse.
+
+**The box** is 76 cells wide at most, and narrower in a narrow window;
+it is in the middle of the text and its line numbers, and does not move
+anything: it is drawn last, over the text. It has as many rows as there
+are files that answer, up to 12, and fewer where the window is low. A
+row that is too long for it ends in three dots.
+
+**Measured**, release build. The folder of `demo/quick-open.sh`: 20,038
+files to open (34 files under the names of an editor's sources and
+20,000 empty files in ten packages; the folder is made by
+`demo/quick-open/big-folder.sh` from files of its own, so that neither
+it nor the pictures taken in it change when this repository does),
+40,001 files in `target`, 15,002 in `.git` and a second
+`target` that no `.gitignore` names; 75,046 files in all, of which the
+opener lists the 20,038. The thread alone lists 20,000 files beside
+40,000 that are left out in 25 to 50 ms, the first thousand after 2 ms
+(`listing_timing`). From Ctrl+P until the last file was in the list,
+the runs of the script took 31 to 59 ms, with the window drawn after
+every batch. Looking through the files and putting those that answer in
+order took 0.8 to 1.2 ms a key on average over the 84 keys of the
+script, and 4.4 to 8.7 ms at the most, for a first letter that nearly
+every file has. The frames with the opener in them took about 1 ms. In
+a real window, with keys from `xdotool` and a folder of 20,035 files:
+the list was complete 24 to 30 ms after Ctrl+P (74 ms once, while 40
+letters were being typed into it a millisecond apart); a key took
+2.9 ms on average and 14 ms at the most, for `package`, seven letters
+that all 20,000 paths begin with; Ctrl+P and `apprs` sent a millisecond
+apart, before the first listing was over, then Down and Enter, opened
+`src/app/results.rs`. At rest with the opener open the program used no
+processor time that could be measured in two seconds, on one thread,
+with 21 MB of memory.
+
+**Limits.** The matching is redone from nothing at every key, on the
+window's thread, in one go: fine for tens of thousands of files, slow
+for hundreds of thousands (200,000 paths: 17 to 57 ms a key,
+`opener_timing`). Rules for what to
+leave out come from git's files only: there is no setting for it, the
+user's own git excludes file (`core.excludesFile`) is not read, and the
+named sets of letters (`[[:alpha:]]`) are not understood. A file that
+is left out cannot be opened from the opener at all, nor can a file
+that is open in a tab but is not below the folder. Nothing says which
+of the files listed is open in a tab, and with nothing typed the files
+come in the order of the tree, not the ones used last first. The line
+number takes no column (`:120:8`). The line under the box is cut at
+the edge of the box when much was left out. What was typed is forgotten
+when the opener closes. A folder reached through two links is listed
+under the first of them only; a file that a link leads to is listed
+under both names. Ctrl+P and Ctrl+G with real keys were only tried
+under Xvfb.
+
 ## Drawing
 
 The whole window is redrawn into the canvas whenever something changed, and
@@ -808,8 +1585,32 @@ pixel and clicked. `type` sends one character at a time, as a keyboard does.
 `text` the lines in view with the cursor and the selection marked, and
 `colours` the lines in view with a letter under every coloured character
 (`c` for comment, `s` for string and so on), `bracket` which bracket at
-the cursor is picked out and where its partner is, and `theme` which
-theme is in use and where it comes from. The real window is
+the cursor is picked out and where its partner is, `theme` which
+theme is in use and where it comes from, and `find` the find bar: what
+it asks for, which hit the cursor is at and how many there are (or what
+is wrong with the pattern), its options, how many hits are marked in the
+lines in view, what it replaces with, and where the keys go.
+`find:case`, `find:word`, `find:regex`, `find:close`, `find:text` and
+`find:more` (the arrow) are the parts of the bar, to click on, and in
+its second row `find:replace`, `find:one` and `find:all`. `results`
+prints the results panel of find in the whole folder: its box, what
+stands beside it, its options and where the keys go, the files box with
+what stands beside that and its option, the line that sums up, and the
+rows in view, with `[` `]` around the hits and `->` before
+the row that is picked out; `results:text`, `results:case`,
+`results:word`, `results:regex` and `results:close` are its parts,
+`results:files` and `results:ignored` those of its second row, and
+`results:3` the third of its rows in view. `opener` prints the quick
+opener: what its box asks for, the line under the box, and the files in
+view, each by its path with `[` `]` around the letters that were typed
+and `->` before the one that is picked out; `opener:text` is its box and
+`opener:3` the third of its files in view. After every
+command the bar's search is left to finish, and so is a replacing of
+every hit and a search of the folder, so that what a script prints does
+not depend on how fast it ran. After `folder go-on` a search of the
+folder is not waited for, so that a script can type while one is going
+on, until `folder wait`. The listing of the folder for the quick opener
+is always waited for. The real window is
 opened and drawn after every command, the cursor does not blink, real
 keyboard and mouse input is ignored, and `screenshot` saves the canvas. The
 window on screen was checked to be pixel-identical to the saved picture.
@@ -835,20 +1636,110 @@ after each of 18,000 random keys (brackets, quotes, Enter, Backspace,
 Tab, Shift+Tab, moves with and without a selection, Ctrl+/, undo and
 redo) every closing bracket the editor believes to
 be its own must be one, and undoing everything must give back the text
-that was there. For the themes, the built-in ones must come back
+that was there. For find, the hits of 300 random texts and questions
+(letters of three alphabets, texts that lie across themselves, both
+options) must be those found a character at a time by code that shares
+nothing with the search but its rules, at every stage: after any
+number of slices, after edits made while the search was going on and
+after it was done, with the limits set low enough for every path to be
+taken; and the app is driven through the bar by keys and clicks, with
+the marks checked in the drawn pixels. For patterns, tables of patterns
+with the hits and the groups they must have, and of patterns that cannot
+be read with what must be said of each; then 4,000 random patterns over
+random texts, of which the machine must find the hits and the groups
+that are found the slow way: by trying, from every place in the text,
+one way through the program after the other and going back after each
+that fails, in code that shares only the program with the machine. That
+comparison was also run once with 400,000 patterns. 3,000 more patterns
+start with the same few characters, in texts copied out a few bytes at a
+time, which is where a hit was once lost (see the changelog). Ten
+patterns of the kind that never ends elsewhere are run over 20,000 and
+40,000 `a`, and must have about twice the work with twice the text. For
+the search with patterns, 500 random patterns and texts go through the
+same stages as text does (slices, edits while searching and after,
+limits set low), with the slow way as the judge after every step; then
+every hit is replaced, a few at a time, with text or with groups, and
+the new text, the place of the cursor in it and the hits found in it
+must be what replacing one by one in a plain string gives. That was run
+once with 20,000. The text builder is checked against a plain string
+with changes few and many, in trees up to three nodes high, for what it
+shares with the old text and for the shape of its tree. The app is
+driven through replacing by keys and clicks: one hit and all of them,
+undo and redo from the bar, groups, empty hits, a pattern that cannot be
+read, and a text of 1.4 MB in which replacing is stopped by a key and
+then left to finish. For find in the whole folder, the thread is run on
+real folders and left to finish: the order of the files, the options, a
+program, a picture and a UTF-16 file, a file and a folder that may not
+be read, a socket, a link that leads nowhere and links that lead round
+in a circle, files in Latin-1 and with CR LF, of which every line found
+must be at that place in the document a tab would open; the limits on
+lines; a text handed over in place of the file on the disk; long lines;
+and for 60 random patterns over random files, what the thread finds in
+slices of a few bytes must be the hits and the lines of a search that
+starts afresh on each file (run once with 4,000). A search that nobody
+takes from must wait with no more than 1,024 messages sent, and one that
+is stopped or dropped must end. The app is driven through the panel by
+keys and clicks: searching, opening by Enter, by a click and by F4,
+folding, scrolling, the options, a pattern that cannot be read, a file
+edited or deleted since the search, the panel together with the find
+bar, windows down to one pixel; and with a search that is made to last,
+by taking its results a hundred at a time, the text is typed into and a
+tab made while it is going on. For which files are searched: a folder
+with a `.git`, two `.gitignore` files, a cache and a log must be
+searched in exactly the files the quick opener's listing gives for it,
+with the same count of what was left out, and in all of them when what
+is ignored is taken in; with a filter, a file that is not named and a
+folder that is left out are given no permissions, and must not show up
+as unreadable; the filter's rules are checked in tables of filters and
+paths, and each kind of filter that cannot be read against the words it
+must be refused with. In the panel: the option by key and by click,
+which must search again; the files box typed into, picked out, clicked
+into and searched with; a filter that cannot be read, which must leave
+the list alone and colour its reason as a warning; and the settings
+file after each step of using, changing and emptying the box, in a run
+and in the run after it, and with a settings file that cannot be
+written. For the quick opener, the score that the
+table gives 20,000 random words in random paths, and the places it
+names, must be those of the best of all the ways of laying the word on
+the path, each tried one by one and scored by the rules as they are
+written down; tables of words and paths say which path comes first.
+The rules of `.gitignore` are checked line by line against what git's
+manual says of them, and the listing thread on real folders: the order,
+`.git`, rules in the folder, below it and above it, `info/exclude`, a
+cache, links, a folder that may not be read, names that are not text,
+the limit. The app is driven through the opener by keys and clicks:
+letters, Up and Down, Enter into a new tab and into the tab that has
+the file, Ctrl+G and a colon with numbers that are there, that are not
+and that are no numbers, a file and a line, the box as a line of text,
+a click on a file and its second click, a click beside the opener, the
+wheel and the scroll bar, the keys given back to the find bar and the
+results panel, the folder listed again at every opening with a file
+added and one removed since, and windows down to nothing. For the themes, the built-in ones must come back
 unchanged from their own printed file, every kind of wrong line must be
 named with its number, and both built-in themes are measured for
 contrast: each kind of text against the background, the line of the cursor
 and the selection. For the session, a project is worked on, quit and started
 again through the same code `main` uses, and the two windows must be drawn
 the same to the pixel. Tests that need files use `scratch/` and remove them.
-Six timing runs are kept out of the normal run: 300 MB of text with
+Twelve runs are kept out of the normal run. One needs git: 300 folders
+with files, `.gitignore` files and an `info/exclude` made at random, of
+each of which, and of two folders inside it, the thread must list
+exactly the files that `git ls-files --others --exclude-standard` does
+(`... --nocapture same_files_as_git`; 4,091 files listed by both and
+2,419 files and folders left out; four rules broken on purpose, one
+after the other, were each caught by it). Three are
+timing runs for the opener: `... --nocapture fuzzy_timing`,
+`opener_timing` and `listing_timing`. The other eight are timing runs:
+300 MB of text with
 `cargo test --offline --release -- --ignored --nocapture big_text`, a
 folder of 100,000 files with `... --nocapture huge_folder`, a full undo
 history with `... --nocapture undo_history`, a view put back in a 5 MB file
 with `... --nocapture place_timing`, colouring in 354 MB of Rust with
-`... --nocapture big_file_colouring`, and the typing help in 34 MB of Rust
-with `... --nocapture typing_help_timing`.
+`... --nocapture big_file_colouring`, the typing help in 34 MB of Rust
+with `... --nocapture typing_help_timing`, find in 29 MB of Rust, as
+text and as patterns, with `... --nocapture find_timing`, and the
+pattern machine alone, also over 20 MB of `a`, with
+`... --nocapture regex_timing`.
 
 Not covered by the tests: `sdl.rs` against the real SDL. That was checked by
 hand under `xvfb-run` with `xdotool` (typing, shortcuts, clicks, double and
@@ -882,7 +1773,29 @@ themes: a window started without `--script`, with `XDG_CONFIG_HOME` and
 changes the dark background, where a pixel of the text area was white at
 the first start, the file's colour after Ctrl+T, the file's colour again
 at the next start, and the built-in dark after the file was given a wrong
-line and Ctrl+T was pressed twice).
+line and Ctrl+T was pressed twice; for find: a 30 MB Rust file and a small
+one in two tabs, Ctrl+F, a name typed a key every 300 ms, where the
+picture taken 150 ms after the last key showed the hit 1.2 million lines
+down and "1 of 1"; Enter; Ctrl+A and another word; Enter twice and
+Shift+Enter; Alt+C and Alt+W, each of which changed the count; F3 and
+Shift+F3; Ctrl+Tab and a word typed for the other tab; Esc, and four
+letters typed, which took the place of the hit that was selected, as
+the saved file showed; for replacing: the 30 MB file, Ctrl+H, a word,
+Tab and another, Ctrl+Alt+Return, where the picture a second later
+showed "Replaced in 480,000 places" and the new word in every line;
+Ctrl+Z, where the old one was back; Alt+R and a pattern typed a key
+every 40 ms, which said "( is not closed" in the bar until its last
+bracket was typed; what replaces it with `$1` and `$2`, Ctrl+Alt+Return
+and Ctrl+Z; and Ctrl+Alt+Return with the Right key straight after it,
+which left "Replace all was stopped" in the status line and the text as
+it was; for find in the whole folder: a folder of 20,002 files with a
+30 MB file among them, Ctrl+Shift+F, Alt+R, a pattern that takes over a
+second and Return; then a click in the text and 85 characters typed,
+which were all there in the picture taken while the panel still said
+that it was searching, 17,621 files in; the number of
+threads, two during the search and one 1.3 s after Return; Return again
+and Esc 0.2 s later, after which the second thread was gone within
+4 ms).
 
 A window started by hand without `--script` keeps its session in the home
 folder unless it is told otherwise. For a check, start it with
@@ -999,6 +1912,50 @@ window is in the built-in colours; with the lines put right; and with a
 theme file that is not there. It prints which theme is in use and the
 status line at 12 stops, and the settings and theme files involved. 10
 pictures in `screenshots/themes/`.
+
+`demo/find.sh` works with the find bar in two runs. In a copy of
+`demo/sample.rs`: `str` typed a key at a time, Enter and Shift+Enter
+through its 17 hits and round both ends, a hit further down brought to
+the middle of the view, match case by a click and whole word by Alt+W,
+text that is not there, a line typed into the text with the bar open
+and undone, F3 from the text, Esc, Ctrl+F on a selected word, and the
+dark theme. Then in a Rust file of 30 MB made for the purpose, every
+key a command of its own: the name of the last function typed, a word
+that is there 480,000 times stepped through and round, whole word,
+text that is not there, and a line typed into the text and undone. It
+prints the find bar at 34 stops, with the status line at most of them,
+and for the big file how long the keys, the frames and the slices of
+the search took.
+16 pictures in `screenshots/find/`. When find was added, every older
+demo script exited as before and all of their pictures came out byte
+for byte the same.
+
+`demo/replace.sh` works with replacing and with patterns in four runs.
+In a copy of `demo/sample.rs`: Ctrl+H, a word and what replaces it,
+Enter three times, Ctrl+Z, Ctrl+Alt+Enter for the rest and Ctrl+Z until
+the file is as it was; whole words with their case, by "Replace all";
+"Regex", a pattern with a group and `$1` in what replaces it, one hit
+and then all; eight patterns that cannot be read and what the bar says
+of each; five that can; `^`, with Enter from one line to the next and
+every line made a comment; a hit over a line break; the arrow, Esc and
+the dark theme. The file is compared with the one it was copied from.
+In a second copy every hit of a pattern is replaced and the file saved,
+and compared with what `sed` makes of the same pattern. Then the 30 MB
+file: a word that is there 480,000 times replaced with one that is
+there 240,000 times, which is then there 720,000 times, Ctrl+Z and
+Ctrl+Y; a pattern with two groups replaced in 120,000 places and looked
+for under its new name; every one of 1.2 million lines made a comment;
+each taken back with one Ctrl+Z; and three patterns that have to go
+over every character. Last, one line of 5 MB of `a`: `(a+)+b` typed a
+key at a time, three more of its kind, and one that fits the whole
+line. It prints the find bar at 64 stops, with the status line at many
+of them, and for the two big files how long the keys, the frames, the
+searches and the replacing took. 18 pictures in `screenshots/replace/`.
+When replacing was added, the find bar got its arrow and its third
+option, so the 16 pictures of `demo/find.sh` were taken again; what
+that demo prints changed only in the words `regex off`. Every older
+demo script exited as before and all of their pictures came out byte
+for byte the same.
 
 `demo/file-cases.sh` runs the real program through each awkward file case
 with a script, saves a picture of every step in `screenshots/`, and then kills

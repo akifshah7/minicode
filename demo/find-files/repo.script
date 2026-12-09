@@ -1,0 +1,22 @@
+# Find in the whole folder in this repository; demo/find-files.sh runs
+# this, with --timing. What it finds changes as the repository does, so
+# no pictures are taken here.
+
+# --- As it is: without target, scratch and .git.
+key ctrl+shift+f
+type minicode
+key enter
+results 30 "minicode"
+# --- With what git ignores.
+key alt+i
+results 31 Alt+I
+key alt+i
+# --- In the sources only, and in the documents without the changelog.
+key tab
+type *.rs
+key enter
+results 32 "*.rs"
+key ctrl+a
+type *.md, !CHANGELOG.md
+key enter
+results 33 "*.md, !CHANGELOG.md"

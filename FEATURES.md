@@ -153,7 +153,7 @@
 - [x] Two themes, light and dark, switched with Ctrl+T. Every colour of
   the window belongs to the theme: text, tabs, file tree, line numbers,
   scroll bars, status line
-- [x] A theme file the user can edit changes any of the 46 colours of
+- [x] A theme file the user can edit changes any of the 50 colours of
   either theme: `minicode/themes` under `~/.config`, or `--themes FILE`.
   It names only what should differ; `--print-themes` prints the built-in
   themes as a file to start from
@@ -166,13 +166,130 @@
 - [x] The theme in use is remembered for the next start, whatever is
   opened then; it is written down at the switch, not at quitting
   (`--settings FILE` says where)
+- [x] Find in the current file: Ctrl+F opens a bar under the text, and
+  every place where its text occurs is marked as it is typed. The bar
+  says which hit the cursor is at and how many there are ("3 of 17"), or
+  "No results"
+- [x] Enter and Shift+Enter in the bar, and F3 and Shift+F3 anywhere, go
+  to the next hit and the one before, round the ends of the text. The
+  hit is selected, and one that is out of view is brought to the middle
+  of it
+- [x] Match case and whole word, by a click on them or Alt+C and Alt+W.
+  Without match case, letters of any alphabet are found in either case
+- [x] The text can be edited while the bar is open (a click in the text
+  takes the keys there): the marks and the count follow every edit
+- [x] Ctrl+F with something selected in one line asks for that. Esc
+  closes the bar, which keeps its text and options for the next time
+- [x] Find stays quick in big files: in 30 MB a key in the bar takes
+  0.3 ms on average and the frame after it 0.5 ms, about 1 ms each at
+  most; the file is searched between keys in slices of under 4 ms, 50 to
+  140 ms for all of it, and the hits in view are marked without waiting
+  for that
+- [x] Replace in the find bar: Ctrl+H opens it with a second row, Tab
+  goes to the box for what a hit is replaced with. Enter there, or
+  "Replace", replaces the hit the cursor is at and goes to the next
+- [x] Replace all, by Ctrl+Alt+Enter or its button: every hit, as one
+  step of undo however many there are. Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z
+  work from the bar
+- [x] Patterns, with "Regex" on (Alt+R or a click), by an engine written
+  here: sets (`[a-z]`, `[^"]`, `\d`, `\w`, `\s`), groups, `|`, `^`, `$`,
+  `\b`, the repeats `*`, `+`, `?`, `{3}`, `{2,}`, `{2,5}` and their lazy
+  forms. Hits can be empty (`^`) and can run over line breaks. Match
+  case and whole word work with them
+- [x] `$1` to `$99` in what replaces a hit of a pattern are what its
+  groups took, `$0` the whole hit, `\n` a line break
+- [x] A pattern that cannot be read says what is wrong in the bar, where
+  the count stands (`( is not closed`), and nothing is found or replaced
+- [x] No pattern takes more than one pass over the text for a hit:
+  `(a+)+b` over one line of 5 MB of `a` is answered in 0.3 to 0.6 s
+- [x] Replace all stays quick in big files: in 30 MB, 480,000 hits of a
+  word are replaced 0.1 s after the key and 120,000 hits of a pattern
+  with groups 0.2 s after it, in slices of 4 to 6 ms at most between
+  which the window answers; any key stops it with nothing changed
+- [x] Find in the whole folder: Ctrl+Shift+F opens a panel above the
+  status line, and Enter in its box searches the files under the folder
+  of the file tree, with match case, whole word and patterns as in the
+  find bar (the same keys and clicks). A pattern that cannot be read
+  says why beside the box
+- [x] It looks in the files the quick opener offers: not in `.git`, not
+  in what `.gitignore` files and the repository's `info/exclude` name,
+  not in folders marked as caches, as cargo's `target` is. One walk
+  through the folder serves both. "Ignored files" (Alt+I, or a click)
+  takes all of that in and searches again; it is off at every start.
+  The line that sums up says what was left out
+- [x] A files box under the search box names the files to look in:
+  `*.rs, !tests/`. The rules are written as in a `.gitignore`, with
+  commas between them; `!` leaves out, and what is left out stays out.
+  A folder left out is not gone into and a file not named is not read
+- [x] A filter that cannot be read says what is wrong beside its box as
+  it is typed (`"src/[a-m": [ is not closed`), and Enter searches
+  nothing and says so in the status line. One that names no file says
+  how many files were outside it
+- [x] The files box is remembered between runs: what the folder was last
+  searched with is in the box at the next start (kept in the settings
+  file, beside the theme)
+- [x] It answers quickly where `target` and `.git` are big: in a folder
+  of 20,038 files with 55,000 more in those two, a word is found in
+  0.13 to 0.27 s, against 0.46 to 0.63 s with "Ignored files" on, and
+  in 0.10 to 0.16 s with `*.rs, !tests/`; in this repository in 11 to
+  17 ms, against 66 to 97 ms
+- [x] What is found is listed by file: the file's path and how many hits
+  it has, then every line with a hit, with its number and its text, the
+  hits marked. A line under the box sums up: how many hits in how many
+  files, how many files were searched
+- [x] Enter or a click on a line opens the file in a tab (the one that
+  has it, or a new one) with the hit selected and in view. F4 and
+  Shift+F4 go to the next line and the one before from anywhere
+- [x] Binary files (a zero byte, or UTF-16), files and folders that may
+  not be read, and files over 256 MB are left out and counted in that
+  line ("left out: 2 binary, 1 unreadable"). A link back up the tree is
+  not followed round and round; pipes and devices are not opened
+- [x] The window keeps working while a folder is searched: a thread of
+  its own does it. In a folder with a file of 30 MB, a word is found in
+  0.1 to 0.15 s and a pattern that has to read every character in 1.1
+  to 1.45 s, and the frames drawn meanwhile take about 1 ms at most;
+  typing, tabs and the
+  list work the whole time. A new search, Esc or the cross stops it
+- [x] A file that is open in a tab is searched as it is there, with what
+  was typed and not saved. A file that was edited after the search is
+  opened at the line, and the status line says that it has changed
+- [x] The list can be long: a file's lines fold away with a click on its
+  row, the wheel and a scroll bar move the list, and the keys go
+  through it (Down from a box, or Tab, which goes round the box, the
+  files box and the list; arrows, Page Up and Down, Home, End). Of a
+  file with more than 1,000 lines with hits the first 1,000 are listed
+  and all the hits counted
+- [x] Quick opener: Ctrl+P hangs a box below the tab bar, and a few
+  letters of a file's path typed into it (`apprs` for
+  `src/app/results.rs`) list the files below the folder of the file tree
+  that have those letters in that order, the best match first, with the
+  letters picked out. A space separates words that may be anywhere in
+  the path
+- [x] Up, Down, Page Up, Page Down, Ctrl+Home and Ctrl+End pick a file,
+  Enter or a click opens it: in a new tab, or in the tab that has it
+  already, as it is there. Esc or a click beside the opener closes it
+- [x] Go to line: Ctrl+G, or `:120` typed into the opener, goes to that
+  line of the text in front, and `apprs:120` opens the file at it. A
+  number that is past the end or 0, and what is no number, is said
+  under the box (`There is no line 640: sample.rs has 108 lines`,
+  `"12th" is not a line number`), and Enter leaves everything as it is
+- [x] The opener does not offer what git ignores: `.git` itself, what
+  the `.gitignore` files in the folder, below it and above it name,
+  what the repository's `info/exclude` names, and folders marked as
+  caches the way cargo marks `target`. It says how much it left out
+- [x] It answers at once in a big folder: with 20,038 files to open
+  beside 55,000 in `target` and `.git`, the list is complete 24 to 59 ms
+  after Ctrl+P and a key takes 1 to 3 ms on average, 14 ms at the most.
+  A thread lists the folder, again at every opening; the list from the
+  time before is offered meanwhile
 - [x] Script mode with screenshots (`--script`), for running without a
   keyboard, including held mouse drags
 
 ## Found along the way, not fixed yet
 
 Gaps that showed up while building the above. The three under "Do first"
-are the ones to do before anything else.
+are the ones to do before anything else; the three under "Found while
+find was built" are the ones that were put off in that round.
 
 ### Do first
 
@@ -183,6 +300,29 @@ are the ones to do before anything else.
 - [ ] No Open inside the editor. A file comes in through the tree or the
   command line, so one outside the tree's folder can only be named on the
   command line
+
+### Found while find was built
+
+Three that came up while find, replace, find in the whole folder and the
+quick opener were built, and were put off. The gaps of each of those are
+further down, under its name.
+
+- [ ] The count of a pattern such as `a+b|a` never finishes over
+  megabytes of `a` in one line. The time a pattern takes is bounded for
+  each hit, not for all of them: this one finds a short hit, reads far
+  ahead for a longer one that is not there, and reads that far again
+  after every hit. The window keeps answering, but the count does not
+  get to its end; on lines of ordinary length it is nothing. In find in
+  the whole folder such a pattern holds up every file after it, until
+  the search is stopped
+- [ ] A file that git ignores cannot be opened from the quick opener: it
+  is not in the list, and the opener has no option to take ignored
+  files in, as find in the whole folder has with "Ignored files". The
+  file tree opens it, and so does a line found with that option on
+- [ ] The frame after a replace all in a long file is slow: the colours
+  of the lines in view are found again from the first hit on. With the
+  end of a 30 MB file in view that frame took 92 ms, and so did the one
+  after Ctrl+Z
 
 ### Tabs and files
 
@@ -258,6 +398,117 @@ are the ones to do before anything else.
   everything between (about 60 ms for 15 MB, 1.4 s for 354 MB)
 - [ ] A line of several megabytes is read whole for every frame it is in
   view, about 3 ms a megabyte
+
+### Find
+
+- [ ] A pattern has no `\1`, no lookahead and lookbehind, no named
+  groups and no `(?i)`; `\d` is the ten digits of ASCII only
+- [ ] A pattern that has to go over every character takes 0.2 to 1.3 s
+  for 30 MB (`\d+`, `\w+`, `.*total.*`), against 0.05 to 0.1 s for text
+  and for patterns whose hits all start alike
+- [ ] A hit of a pattern takes 16 bytes of memory, twice what a hit of
+  text takes
+- [ ] A slice of the search for text takes up to 4.5 ms where it was
+  measured at 3.5: for a word that is no longer in the file while its
+  rarest letter is everywhere, as `total` is after every `total` was
+  replaced
+- [ ] Replace keeps no case (`Total` becomes `sum`), does not work
+  within a selection or across files, and shows nothing of what a hit
+  would become before it is replaced
+- [ ] The row for replacing goes when the bar is closed; Ctrl+H brings
+  it back, with what was in its box
+- [ ] In a bar under 36 cells wide the count is squeezed, and under 44
+  the arrow for the second row is left out
+- [ ] Nothing in the scroll bar shows where the hits are, and going
+  round the end of the text is not announced
+- [ ] The bar's text cannot be selected in part (only all of it, with
+  Ctrl+A), has no undo of its own, and earlier searches are not
+  remembered. The bar is not part of the session
+- [ ] While the bar has the keys, the keys that move the text's cursor
+  do nothing; a click in the text or Esc comes first
+- [ ] With the bar open, the first Esc closes it and only the second
+  drops a selection
+- [ ] No search within what is selected, and Ctrl+F always takes a
+  selection of one line as what to look for
+- [ ] Only the tab in front is searched. Coming back to a tab searches
+  it again from the top (0.05 to 0.14 s for 30 MB)
+- [ ] A hit takes 8 bytes of memory, so a single blank looked for in
+  30 MB (8 million hits) takes 64 MB and 0.25 s, and each edit made
+  then about 2 ms. Past 10 million hits the search stops: the count ends
+  in `+` and Enter goes round among those found
+- [ ] Without match case, a letter is found in its other case only if
+  both are equally long in UTF-8, which leaves out a few (the Kelvin
+  sign for `k`, `ẞ` for `ß`); accents always matter
+- [ ] Alt+C, Alt+W, Alt+R and Ctrl+Alt+Enter were only tried under
+  Xvfb; a desktop that keeps them for itself would leave the clicks
+
+### Find in the whole folder
+
+- [ ] What is ignored comes from git's files only: no setting for it,
+  `core.excludesFile` is not read, `[[:alpha:]]` in a rule is not
+  understood. "Ignored files" takes in all of it at once, `.git` too;
+  it cannot take in `target` and leave `.git` out, other than with the
+  files box (`!.git/`)
+- [ ] The files box is one for all folders, not one for each, and the
+  option beside it is not remembered. It is kept when a search is made
+  with it, not as it is typed
+- [ ] In the files box, the braces of other programs (`*.{rs,md}`) are
+  refused with a note on how to write it, not understood; capitals are
+  not small letters; and the order of the rules means nothing, where in
+  a `.gitignore` the last one wins
+- [ ] A filter does not make the walk through the folder shorter, only
+  the reading: `/packages/billing` in the folder of 20,000 files still
+  takes 42 to 47 ms, most of it going through the other packages
+- [ ] A file that is open in a tab is not searched if it is ignored or
+  outside the filter
+- [ ] No replacing across files
+- [ ] The search starts at Enter, not as the box is typed into, and the
+  list is not kept up to date afterwards: a file edited or saved since
+  is opened at the line with that number, with a note, not at the hit
+- [ ] At most 1,000 lines of one file are listed, and at 20,000 lines in
+  all the search stops and says that there may be more
+- [ ] A file is read whole: one of 250 MB takes about twice that in
+  memory while it is searched, and one over 256 MB is left out
+- [ ] A file open in a tab is searched only if it is below the folder,
+  and a text without a file not at all. A file reached through two
+  links is listed twice
+- [ ] The panel cannot be made higher or lower, a line too long for it
+  is cut at its edge, and its results, like its search box and its
+  options, are forgotten when minicode quits
+- [ ] A hit that runs over a line break is marked to the end of its
+  first line only
+- [ ] Opening a line of a big file reads the file on the window's
+  thread, as any opening does: 67 ms for 30 MB
+- [ ] The summing-up line is cut at the panel's edge when much was left
+  out, which with a filter and a `.gitignore` is the usual case in a
+  window 1,000 pixels wide; what the filter left out comes first. What
+  is wrong with a filter is cut too, beside its box, and is in full in
+  the status line only after Enter
+- [ ] Ctrl+Shift+F, F4 and Alt+I were only tried under Xvfb
+
+### Quick opener and go to line
+
+- [ ] Every key looks through all the files again, in one go, on the
+  window's thread: 1 to 14 ms with 20,000 files, 17 to 57 ms with
+  200,000. At most 500,000 files are listed
+- [ ] What to leave out comes from git's files only. There is no setting
+  for it, git's own list for the user (`core.excludesFile`) is not
+  read, and `[[:alpha:]]` in a rule is not understood
+- [ ] A file that is open in a tab but not below the folder is not in
+  the opener's list; its tab is the way to it
+- [ ] Nothing shows which of the files listed are open in a tab, and
+  with nothing typed the files come in the order of the tree, not the
+  last used first
+- [ ] A line number takes no column (`:120:8`), and a file with a colon
+  in its name cannot be asked for with the colon
+- [ ] Letters that are far apart still count as found, so a word of a
+  few common letters lists hundreds of files after the good ones
+- [ ] The line under the box is cut at the edge of the box when much was
+  left out, a path too long for its row ends in three dots, and what
+  was typed is forgotten when the opener closes
+- [ ] Opening a big file from the opener reads it on the window's
+  thread, as any opening does
+- [ ] Ctrl+P and Ctrl+G with real keys were only tried under Xvfb
 
 ### Themes
 
@@ -341,7 +592,9 @@ The five named for the project:
 - [ ] Tabs: reorder by dragging
 - [x] File tree: a side panel showing a folder, open files from it
 - [x] Syntax colouring: Rust, C, Python, JSON, Markdown
-- [ ] Search across a folder, with results to jump to
+- [x] Search across a folder, with results to jump to
+- [x] That search without what git ignores, as the quick opener, with an
+  option to take it in and a box to say which files to look in
 - [ ] Multiple cursors: add with Ctrl+click and Ctrl+Alt+Up/Down, select
   next match, column selection (the editing core already handles several
   cursors)
@@ -349,7 +602,10 @@ The five named for the project:
 Needed before it can replace an everyday editor, besides the gaps above (my
 suggestions, in the order I would do them):
 
-- [ ] Find and replace in the current file, find next/previous, go to line
+- [x] Find in the current file, find next/previous
+- [x] Replace in the current file, with patterns
+- [x] Go to line
+- [x] Open a file by typing part of its name
 - [ ] Notice when a file changed on disk; offer to reload
 - [ ] Keep unsaved work across a crash or power loss
 - [x] Remember open files and cursor positions between runs

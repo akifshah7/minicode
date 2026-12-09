@@ -67,6 +67,13 @@ theme! {
     /// The same for a bracket that has no partner.
     bracket_alone, "lone-bracket", 0xF9CFCB, 0x5A1F1F;
     bracket_alone_edge, "lone-bracket-edge", 0xD00000, 0xF14C4C;
+    /// Behind every place where the text of the find bar occurs.
+    find_hit, "find-hit", 0xFFEE99, 0x53360F;
+    /// Behind the one of them the cursor is at, with a line around it.
+    find_current, "current-find-hit", 0xFFC57A, 0x7D3218;
+    find_current_edge, "current-find-hit-edge", 0xD9730D, 0xE8A33D;
+    /// Behind an option of the find bar that is switched on.
+    find_on, "find-option-on", 0xCFE0F7, 0x33415A;
     gutter_bg, "line-numbers-background", 0xE8E8E8, 0x25262A;
     gutter_fg, "line-numbers", 0x7A7A7A, 0x7D8088;
     gutter_current, "current-line-number", 0x1A1A1A, 0xD6D6D6;
@@ -124,6 +131,10 @@ const HEADINGS: &[(&str, &str)] = &[
     (
         "bracket",
         "The bracket at the cursor and its partner, and one that has none.",
+    ),
+    (
+        "find-hit",
+        "What the find bar found, the hit the cursor is at, and an option that is on.",
     ),
     ("line-numbers-background", "The line numbers."),
     ("scroll-bar", "The scroll bars."),
@@ -450,7 +461,7 @@ mod tests {
                 .filter(|line| line.split('=').next().unwrap().trim() == *name);
             assert_eq!(lines.count(), 2, "{name}");
         }
-        assert_eq!(COLOURS.len(), 46);
+        assert_eq!(COLOURS.len(), 50);
         for (first, _) in HEADINGS {
             assert!(COLOURS.iter().any(|(name, _)| name == first), "{first}");
         }
@@ -650,11 +661,14 @@ mod tests {
                 ("quote", theme.quote),
             ];
             for (name, colour) in text {
-                // On the page, on the line of the cursor, and selected.
+                // On the page, on the line of the cursor, selected, and
+                // where the find bar found something.
                 for (ground, least) in [
                     (theme.bg, 4.5),
                     (theme.current_line, 4.0),
                     (theme.selection, 2.5),
+                    (theme.find_hit, 3.0),
+                    (theme.find_current, 2.5),
                 ] {
                     let ratio = contrast(colour, ground);
                     assert!(
@@ -679,6 +693,18 @@ mod tests {
                 ("text on the active file", theme.fg, theme.tree_active, 4.5),
                 ("text on a bracket", theme.fg, theme.bracket, 4.5),
                 ("text on a lone bracket", theme.fg, theme.bracket_alone, 4.5),
+                ("text on an option that is on", theme.fg, theme.find_on, 4.5),
+                ("an option that is off", theme.tab_fg, theme.status_bg, 4.5),
+                ("find-hit", theme.find_hit, theme.bg, 1.15),
+                // The hit the cursor is at is told from the others by the
+                // line around it more than by its ground.
+                ("current-find-hit", theme.find_current, theme.find_hit, 1.2),
+                (
+                    "current-find-hit-edge",
+                    theme.find_current_edge,
+                    theme.find_hit,
+                    2.0,
+                ),
                 ("cursor", theme.caret, theme.bg, 4.5),
                 ("selection", theme.selection, theme.bg, 1.3),
                 ("current-line", theme.current_line, theme.bg, 1.08),

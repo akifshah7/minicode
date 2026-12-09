@@ -1,0 +1,157 @@
+# The quick opener, in the small project that demo/quick-open.sh makes;
+# that script runs this one. `opener` prints the opener: what its box asks
+# for and what stands under the box, then the files in view, each by its
+# path below the folder, with `[` `]` around the letters that were typed
+# and `->` before the file that is picked out.
+
+# --- Ctrl+P opens the opener with every file of the folder in it, in the
+# --- order of the tree. What is in build/ and the log are left out, as
+# --- .gitignore says, and so is .git.
+key ctrl+p
+opener 01 Ctrl+P
+screenshot screenshots/quick-open/01-opened.png
+
+# --- Letters of the path, in order, with anything between them. The best
+# --- comes first: a name that starts with the letters, before a folder
+# --- that does, before letters from the middle of words.
+type s
+opener 02 "s"
+type a
+opener 03 "sa"
+key backspace 2
+type rc
+opener 04 "rc"
+key backspace 2
+type utst
+opener 05 "utst"
+screenshot screenshots/quick-open/02-letters.png
+
+# --- Enter opens the file that is picked out, in a tab, and the keys are
+# --- the text's again.
+key enter
+opener 06 Enter
+tabs 06
+status 06
+
+# --- Up and Down pick another one.
+key ctrl+p
+type md
+key down
+opener 07 "md" and Down
+key enter
+tabs 07
+
+# --- A file that is open is gone to in its tab: no second tab is made,
+# --- and the cursor is where it was left there.
+key ctrl+end
+status 08 Ctrl+End in guide.md
+key ctrl+p
+type strings
+key enter
+tabs 08 "strings" and Enter
+key ctrl+p
+type guide
+key enter
+tabs 09 "guide" and Enter
+status 09
+
+# --- Capitals and small letters are the same; a space separates words,
+# --- which are looked for one by one, in any order.
+key ctrl+p
+type README
+opener 10 "README"
+key ctrl+a
+type c ring
+opener 11 "c ring"
+key ctrl+a
+type zebra
+opener 12 "zebra"
+screenshot screenshots/quick-open/03-no-file.png
+key escape
+opener 13 Esc
+
+# --- Ctrl+G is the opener with a colon in it: the number of a line of
+# --- the text in front.
+click tab:1
+key ctrl+p
+type sample
+key enter
+key ctrl+g
+opener 14 Ctrl+G in sample.rs
+type 64
+opener 15 "64"
+screenshot screenshots/quick-open/04-go-to-line.png
+key enter
+opener 16 Enter
+status 16
+text 16
+screenshot screenshots/quick-open/05-at-the-line.png
+
+# --- A line that is not there, and what is no number, are said under the
+# --- box. Enter then does nothing, and the box can be put right.
+key ctrl+g
+type 640
+opener 17 ":640"
+screenshot screenshots/quick-open/06-no-such-line.png
+key enter
+opener 18 Enter
+status 18
+key backspace
+opener 19 Backspace
+key enter
+status 19 Enter
+key ctrl+g
+type 0
+opener 20 ":0"
+key ctrl+a
+type :12th
+opener 21 ":12th"
+screenshot screenshots/quick-open/07-not-a-number.png
+key enter
+opener 22 Enter
+key ctrl+a
+type :-3
+opener 23 ":-3"
+key ctrl+a
+type :99999999999999999999999
+opener 24 a very long number
+key escape
+status 24 Esc
+
+# --- A colon and a number after the letters of a file: the file, at
+# --- that line. For a line the file does not have, the file is opened
+# --- and the opener stays to say so.
+key ctrl+p
+type notes:40
+opener 25 "notes:40"
+key enter
+tabs 25 Enter
+status 25
+key ctrl+p
+type tally:400
+key enter
+opener 26 "tally:400" and Enter
+tabs 26
+screenshot screenshots/quick-open/08-file-and-no-such-line.png
+key backspace 2
+opener 27 Backspace twice
+key enter
+status 27 Enter
+
+# --- A click on a file opens it too; a click beside the opener closes it.
+key ctrl+p
+type w
+click opener:1
+tabs 28 a click on the first file for "w"
+key ctrl+p
+click 30:10
+opener 29 a click beside the opener
+status 29
+
+# --- The dark theme.
+key ctrl+t
+key ctrl+p
+type ut
+screenshot screenshots/quick-open/09-dark.png
+key escape
+key ctrl+t

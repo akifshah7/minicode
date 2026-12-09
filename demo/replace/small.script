@@ -1,0 +1,204 @@
+# Replace, and patterns, in the find bar, on a copy of demo/sample.rs;
+# demo/replace.sh runs this. `find` prints the find bar: what it asks for,
+# which hit the cursor is at and how many there are (or what is wrong with
+# the pattern), its three options, how many hits are marked in the lines
+# in view, what it replaces with, and where the keys go.
+
+# --- Ctrl+H opens the bar with a second row. Tab goes from the box for
+# --- what is looked for to the box for what replaces it.
+click 24:1
+key ctrl+h
+type entries
+find 01 Ctrl+H and typed "entries"
+key tab
+type rows
+find 02 Tab and typed "rows"
+status 02
+screenshot screenshots/replace/01-two-rows.png
+
+# --- Enter in that box replaces the hit the cursor is at, and goes to
+# --- the next one.
+key enter
+find 03 Enter
+status 03
+key enter 2
+find 04 Enter twice more
+status 04
+text 04
+screenshot screenshots/replace/02-three-replaced.png
+
+# --- Each of those is a step of undo. Ctrl+Z works from the bar.
+key ctrl+z
+find 05 Ctrl+Z
+status 05
+
+# --- Ctrl+Alt+Enter, or a click on "Replace all", replaces every hit
+# --- that is left: one step of undo, however many they are.
+key ctrl+alt+enter
+find 06 Ctrl+Alt+Enter
+status 06
+screenshot screenshots/replace/03-replace-all.png
+key ctrl+z
+find 07 Ctrl+Z
+status 07
+key ctrl+z 2
+find 08 Ctrl+Z twice more
+status 08
+key ctrl+z
+status 09 Ctrl+Z once too often
+
+# --- The options count for replacing as they do for finding: with
+# --- "Whole word" and "Match case", `Entry` and `entry` are two words.
+click find:text
+key ctrl+a
+type entry
+click find:replace
+key ctrl+a
+type item
+find 10 "entry" for "item"
+click find:word
+click find:case
+find 11 clicks on "Whole word" and "Match case"
+click find:all
+find 12 a click on "Replace all"
+status 12
+screenshot screenshots/replace/04-whole-words-with-their-case.png
+key ctrl+z
+status 13 Ctrl+Z
+click find:word
+click find:case
+
+# --- A pattern, with "Regex" on (Alt+R, or a click): a name, a dot and
+# --- `count`. `$1` in what replaces it is the name, which the first
+# --- pair of brackets in the pattern took.
+click find:regex
+click find:text
+key ctrl+a
+type (\w+)\.count\b
+find 14 a click on "Regex" and a pattern
+status 14
+click find:replace
+key ctrl+a
+type count_of($1)
+find 15 what replaces it
+screenshot screenshots/replace/05-pattern-and-groups.png
+key enter
+find 16 Enter
+status 16
+click find:all
+find 17 a click on "Replace all"
+status 17
+text 17
+screenshot screenshots/replace/06-groups-replaced.png
+key ctrl+z 2
+find 18 Ctrl+Z twice
+status 18
+
+# --- A pattern that cannot be read says what is wrong with it, where
+# --- the count stands. Nothing is marked, and nothing can be replaced.
+click find:text
+key ctrl+a
+type fn (\w+
+find 19 a group that is not closed
+status 19
+screenshot screenshots/replace/07-a-pattern-that-cannot-be-read.png
+key ctrl+alt+enter
+find 20 Ctrl+Alt+Enter
+status 20
+type )
+find 21 typed ")"
+key ctrl+a
+type [a-z
+find 22 "[a-z"
+key ctrl+a
+type entr*+
+find 23 "entr*+"
+key ctrl+a
+type e{3,1}
+find 24 "e{3,1}"
+key ctrl+a
+type (?=fn)
+find 25 "(?=fn)"
+key ctrl+a
+type (\w)\1
+find 26 "(\w)\1"
+key ctrl+a
+type entr\
+find 27 "entr\"
+key ctrl+a
+type ((((((((((a{9}){9}){9}){9}){9}){9}){9}){9}){9}){9})
+find 28 "a" nine times, ten times over
+status 28
+
+# --- Classes, alternatives, lazy repeats and the ends of words and
+# --- lines.
+key ctrl+a
+type "[^"]*"
+find 29 a string: "[^"]*"
+key ctrl+a
+type \b(let|for|if)\b
+find 30 one of three words: \b(let|for|if)\b
+key ctrl+a
+type <.+?>
+find 31 the shortest in angle brackets: <.+?>
+key ctrl+a
+type \w+\(\);$
+find 32 a call that ends a line: \w+\(\);$
+key ctrl+a
+type \d{2,}
+find 33 two digits or more: \d{2,}
+status 33
+
+# --- Hits without any text: the start of every line. Each is a thin
+# --- line; Enter goes from one to the next, and replacing puts text
+# --- there.
+key ctrl+a
+type ^
+find 34 "^"
+key enter 2
+find 35 Enter twice
+status 35
+click find:replace
+key ctrl+a
+type // 
+screenshot screenshots/replace/08-the-start-of-every-line.png
+key ctrl+alt+enter
+find 36 Ctrl+Alt+Enter
+status 36
+text 36
+screenshot screenshots/replace/09-every-line-a-comment.png
+key ctrl+z
+find 37 Ctrl+Z
+status 37
+
+# --- A hit can take in a line break: an opening bracket, the end of its
+# --- line and the blanks at the start of the next, replaced with the
+# --- bracket and one blank.
+click find:text
+key ctrl+a
+type \{\n\s+
+find 38 "\{\n\s+"
+status 38
+screenshot screenshots/replace/10-a-hit-over-a-line-break.png
+click find:replace
+key ctrl+a
+type { 
+key enter
+find 39 Enter in the box for replacing
+text 39
+key ctrl+z
+status 40 Ctrl+Z
+
+# --- The arrow at the left takes the second row away, Esc all of it.
+# --- Ctrl+H brings both back, here in the dark theme.
+click find:more
+find 41 a click on the arrow
+screenshot screenshots/replace/11-one-row-again.png
+key escape
+key ctrl+t
+key ctrl+h
+find 42 Esc, then Ctrl+H
+screenshot screenshots/replace/12-dark.png
+key escape
+find 43 Esc
+status 43

@@ -38,6 +38,30 @@
 //!                           and where its partner is
 //! theme [LABEL]             print which theme is in use and where it comes
 //!                           from
+//! find [LABEL]              print the find bar: what it asks for, which hit
+//!                           the cursor is at and how many there are (or
+//!                           what is wrong with the pattern), its options,
+//!                           how many hits are marked in the lines in view,
+//!                           what it replaces with, and where the keys go
+//! results [LABEL]           print the results panel of find in the whole
+//!                           folder: what its box asks for, what stands
+//!                           beside the box, its options and where the keys
+//!                           go; the line that sums up what was found; and
+//!                           the rows in view, `v` before a file whose lines
+//!                           are listed and `>` before one whose lines are
+//!                           folded away, every line with its number and
+//!                           `[` `]` around its hits, and `->` before the
+//!                           row that is picked out
+//! opener [LABEL]            print the quick opener: what its box asks for and
+//!                           what stands under the box; then the files in
+//!                           view, each by its path below the folder, with
+//!                           `[` `]` around the letters that were typed and
+//!                           `->` before the one that is picked out
+//! folder go-on|wait         `folder go-on`: the commands that follow do not
+//!                           wait for a search of the folder to finish, so
+//!                           that they run while it is going on; `folder
+//!                           wait` waits for it, and the commands after it
+//!                           wait again
 //! wait MILLISECONDS         pause for real; the editor's own clock, which
 //!                           only `hold` moves, stands still
 //! quit                      stop here
@@ -48,7 +72,25 @@
 //! a drag leaves it. `tab:N` is the Nth tab from the left and `close:N` the
 //! cross that closes it. `tree:NAME` is a row of the file tree, named by its
 //! path below the tree's folder (`tree:src/main.rs`; no spaces). These too
-//! must be in view.
+//! must be in view. `find:case`, `find:word` and `find:regex` are the three
+//! options of the find bar, `find:close` its cross, `find:text` the box its
+//! text is typed into and `find:more` the arrow that opens its second row;
+//! in that row `find:replace` is the box for what a hit is replaced with,
+//! and `find:one` and `find:all` are the two buttons. The bar must be open.
+//! `results:text` is the box of the results panel, `results:case`,
+//! `results:word` and `results:regex` its options, `results:files` its
+//! files box, `results:ignored` the option beside that, `results:close`
+//! its cross, and `results:N` the Nth of its rows in view, from 1. The
+//! panel must be open. `opener:text` is the box of the quick opener and
+//! `opener:N` the Nth of its files in view, from 1; it must be open too.
+//!
+//! After every command the find bar's search is left to finish, and so is
+//! a replacing of every hit, and a search of the folder, so that what a
+//! script prints and pictures does not depend on how fast it ran. Only
+//! after `folder go-on` is a search of the folder not waited for: what is
+//! printed and pictured until the next `folder wait` depends on how far the
+//! search has got. The listing of the folder that the quick opener asks
+//! for is always waited for.
 
 use crate::app::App;
 use crate::event::{Button, Event, Key, Mods};
@@ -60,19 +102,40 @@ pub enum Place {
     Tab(usize),
     TabClose(usize),
     Tree(String),
+    Find(String),
+    Results(String),
+    Opener(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Type(String),
-    Key { key: Key, mods: Mods, count: usize },
-    Click { at: Place, clicks: u8, mods: Mods },
-    Drag { from: Place, to: Place },
-    Press { at: Place, mods: Mods },
+    Key {
+        key: Key,
+        mods: Mods,
+        count: usize,
+    },
+    Click {
+        at: Place,
+        clicks: u8,
+        mods: Mods,
+    },
+    Drag {
+        from: Place,
+        to: Place,
+    },
+    Press {
+        at: Place,
+        mods: Mods,
+    },
     Move(Place),
     Hold(u64),
     Release,
-    Wheel { dx: i32, dy: i32, mods: Mods },
+    Wheel {
+        dx: i32,
+        dy: i32,
+        mods: Mods,
+    },
     Resize(i32, i32),
     Screenshot(String),
     Status(String),
@@ -82,6 +145,11 @@ pub enum Command {
     Colours(String),
     Bracket(String),
     Theme(String),
+    Find(String),
+    Results(String),
+    Opener(String),
+    /// Whether the commands that follow wait for a search of the folder.
+    FolderWait(bool),
     Wait(u64),
     Quit,
 }
@@ -101,6 +169,8 @@ pub enum Request {
     Screenshot(String),
     /// Print this line on standard output.
     Print(String),
+    /// Wait for a search of the folder after every command, or do not.
+    FolderWait(bool),
     Wait(u64),
     Quit,
 }
@@ -238,6 +308,27 @@ fn parse_line(line: &str) -> Result<Command, String> {
             words.clear();
             Command::Theme(rest.trim().to_string())
         }
+        "find" => {
+            words.clear();
+            Command::Find(rest.trim().to_string())
+        }
+        "results" => {
+            words.clear();
+            Command::Results(rest.trim().to_string())
+        }
+        "opener" => {
+            words.clear();
+            Command::Opener(rest.trim().to_string())
+        }
+        "folder" => match take(&mut words, "go-on or wait")? {
+            "go-on" => Command::FolderWait(false),
+            "wait" => Command::FolderWait(true),
+            other => {
+                return Err(format!(
+                    "folder is followed by go-on or wait, not {other:?}"
+                ));
+            }
+        },
         "wait" => Command::Wait(number(take(&mut words, "a time in milliseconds")?)?),
         "quit" => Command::Quit,
         other => return Err(format!("unknown command {other:?}")),
@@ -279,6 +370,38 @@ fn place(words: &mut Vec<&str>) -> Result<Place, String> {
             return Err("tree: needs the name of a file or folder".to_string());
         }
         return Ok(Place::Tree(name.to_string()));
+    }
+    if let Some(part) = first.strip_prefix("find:") {
+        let parts = [
+            "case", "word", "regex", "close", "text", "more", "replace", "one", "all",
+        ];
+        if !parts.contains(&part) {
+            return Err(format!(
+                "the find bar has case, word, regex, close, text, more, replace, one and all, \
+                 not {part:?}"
+            ));
+        }
+        return Ok(Place::Find(part.to_string()));
+    }
+    if let Some(part) = first.strip_prefix("results:") {
+        let parts = ["text", "files", "case", "word", "regex", "ignored", "close"];
+        let row = part.parse::<usize>().is_ok_and(|row| row > 0);
+        if !parts.contains(&part) && !row {
+            return Err(format!(
+                "the results panel has text, files, case, word, regex, ignored, close and its rows \
+                 from 1, not {part:?}"
+            ));
+        }
+        return Ok(Place::Results(part.to_string()));
+    }
+    if let Some(part) = first.strip_prefix("opener:") {
+        let row = part.parse::<usize>().is_ok_and(|row| row > 0);
+        if part != "text" && !row {
+            return Err(format!(
+                "the quick opener has text and its files from 1, not {part:?}"
+            ));
+        }
+        return Ok(Place::Opener(part.to_string()));
     }
     if let Some((line, col)) = first.split_once(':') {
         let (line, col): (usize, usize) = (number(line)?, number(col)?);
@@ -360,6 +483,23 @@ fn pixel(app: &App, place: &Place) -> Result<(i32, i32), String> {
         Place::Tree(ref name) => app
             .tree_pixel(name)
             .ok_or(format!("{name} is not in view in the file tree")),
+        Place::Find(ref part) => app.find_pixel(part).ok_or(match app.find_pixel("close") {
+            Some(_) => format!("the find bar does not show {part} as it is"),
+            None => "the find bar is not open".to_string(),
+        }),
+        Place::Results(ref part) => {
+            app.results_pixel(part)
+                .ok_or(match app.results_pixel("close") {
+                    Some(_) => format!("the results panel has no row {part} in view"),
+                    None => "the results panel is not open".to_string(),
+                })
+        }
+        Place::Opener(ref part) => app
+            .opener_pixel(part)
+            .ok_or(match app.opener_pixel("text") {
+                Some(_) => format!("the quick opener has no file {part} in view"),
+                None => "the quick opener is not open".to_string(),
+            }),
     }
 }
 
@@ -531,6 +671,30 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
             };
             return Ok(Request::Print(line));
         }
+        Command::Find(label) => {
+            let find = app.find_line();
+            let line = if label.is_empty() {
+                find
+            } else {
+                format!("{label}: {find}")
+            };
+            return Ok(Request::Print(line));
+        }
+        Command::Results(label) => {
+            let mut lines = app.results_lines();
+            if !label.is_empty() {
+                lines[0] = format!("{label}: {}", lines[0]);
+            }
+            return Ok(Request::Print(lines.join("\n")));
+        }
+        Command::Opener(label) => {
+            let mut lines = app.opener_lines();
+            if !label.is_empty() {
+                lines[0] = format!("{label}: {}", lines[0]);
+            }
+            return Ok(Request::Print(lines.join("\n")));
+        }
+        Command::FolderWait(wait) => return Ok(Request::FolderWait(*wait)),
         Command::Wait(ms) => return Ok(Request::Wait(*ms)),
         Command::Quit => return Ok(Request::Quit),
     }
@@ -1024,6 +1188,335 @@ mod tests {
                 "Light theme, built in",
                 "switched: Dark theme, built in",
             ]
+        );
+    }
+
+    #[test]
+    fn a_script_works_with_the_find_bar() {
+        assert_eq!(
+            commands(
+                "find\nfind after Enter \nclick find:case\nclick find:word\nclick find:close\nkey shift+f3"
+            ),
+            [
+                Command::Find(String::new()),
+                Command::Find("after Enter".to_string()),
+                Command::Click {
+                    at: Place::Find("case".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Click {
+                    at: Place::Find("word".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Click {
+                    at: Place::Find("close".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Key {
+                    key: Key::F(3),
+                    mods: Mods::SHIFT,
+                    count: 1
+                },
+            ]
+        );
+        assert_eq!(
+            parse("click find:next").unwrap_err(),
+            "line 1: the find bar has case, word, regex, close, text, more, replace, one and \
+             all, not \"next\""
+        );
+        let doc = Document::from_bytes(b"One two, one Two.\nNone; one\n".to_vec());
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        // Its parts cannot be clicked while it is closed.
+        let closed = parse("click find:case").unwrap();
+        assert_eq!(
+            run(&mut app, &closed[0].command).unwrap_err(),
+            "the find bar is not open"
+        );
+        let mut printed = Vec::new();
+        let source = "find\nkey ctrl+f\ntype one\nfind typed\nkey enter 2\nfind Enter twice\n\
+                      click find:word\nfind whole word\nclick find:case\nfind match case\n\
+                      text\nclick find:text\ntype s\nfind\nclick find:close\nfind";
+        for step in parse(source).unwrap() {
+            if let Request::Print(text) = run(&mut app, &step.command).unwrap() {
+                printed.push(text);
+            }
+        }
+        let options = |case: &str, word: &str, view: usize| {
+            format!(
+                "  |  match case {case}, whole word {word}, regex off  |  {view} marked in view  |  \
+                 keys go to the bar"
+            )
+        };
+        assert_eq!(
+            printed,
+            [
+                "the find bar is closed".to_string(),
+                format!("typed: Find \"one\": 1 of 4{}", options("off", "off", 4)),
+                format!(
+                    "Enter twice: Find \"one\": 3 of 4{}",
+                    options("off", "off", 4)
+                ),
+                format!(
+                    "whole word: Find \"one\": 3 of 3{}",
+                    options("off", "on", 3)
+                ),
+                format!("match case: Find \"one\": 2 of 2{}", options("on", "on", 2)),
+                "    One two, one Two.\n    None; [one]\n    ".to_string(),
+                format!("Find \"ones\": No results{}", options("on", "on", 0)),
+                "the find bar is closed".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_script_searches_the_folder_and_opens_what_it_finds() {
+        assert_eq!(
+            parse("results\nresults after Enter \nclick results:regex\nclick results:3\nfolder go-on\nfolder wait")
+                .unwrap()
+                .into_iter()
+                .map(|step| step.command)
+                .collect::<Vec<_>>(),
+            [
+                Command::Results(String::new()),
+                Command::Results("after Enter".to_string()),
+                Command::Click {
+                    at: Place::Results("regex".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Click {
+                    at: Place::Results("3".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::FolderWait(false),
+                Command::FolderWait(true),
+            ]
+        );
+        assert_eq!(
+            parse("click results:more").unwrap_err(),
+            "line 1: the results panel has text, files, case, word, regex, ignored, close and its rows \
+             from 1, not \"more\""
+        );
+        assert_eq!(
+            parse("click results:0").unwrap_err(),
+            "line 1: the results panel has text, files, case, word, regex, ignored, close and its rows \
+             from 1, not \"0\""
+        );
+        assert_eq!(
+            parse("folder stop").unwrap_err(),
+            "line 1: folder is followed by go-on or wait, not \"stop\""
+        );
+        assert_eq!(
+            parse("folder").unwrap_err(),
+            "line 1: expected go-on or wait"
+        );
+
+        let dir = TestDir::new("script-results");
+        crate::tree::tests::make(&dir, &["notes.txt", "src/main.rs"]);
+        std::fs::write(dir.file("notes.txt"), "one word\nand a Word more\n").unwrap();
+        std::fs::write(dir.file("src/main.rs"), "// no words\n").unwrap();
+        let mut app = App::new(
+            Editor::new(Document::empty()),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.set_tree(crate::tree::Tree::new(dir.0.clone()), true);
+        // Its parts cannot be clicked while it is closed.
+        let closed = parse("click results:case").unwrap();
+        assert_eq!(
+            run(&mut app, &closed[0].command).unwrap_err(),
+            "the results panel is not open"
+        );
+        let mut printed = Vec::new();
+        let source = "results\nkey ctrl+shift+f\ntype word\nkey enter\nresults Enter\n\
+                      click results:case\nresults match case\nclick results:4\ntabs\ntext\n\
+                      click results:close\nresults";
+        for step in parse(source).unwrap() {
+            let request = run(&mut app, &step.command).unwrap();
+            // As the loop that runs a script does: the search is left
+            // to finish.
+            while app.folder_searching() {
+                app.results_take(std::time::Duration::from_millis(50));
+            }
+            if let Request::Print(text) = request {
+                printed.push(text);
+            }
+        }
+        let options = |case: &str| {
+            format!(
+                "  |  match case {case}, whole word off, regex off  |  keys go to the box\n  \
+                 Files \"\": every file; or such as *.rs, !tests/  |  ignored files off"
+            )
+        };
+        assert_eq!(
+            printed,
+            [
+                "the results panel is closed".to_string(),
+                format!(
+                    "Enter: Find in folder \"word\": 3 results{}\n  \
+                     3 results in 2 of 2 files\n  \
+                     v src/main.rs (1)\n    1: // no [word]s\n  \
+                     v notes.txt (2)\n    1: one [word]\n    2: and a [Word] more",
+                    options("off")
+                ),
+                format!(
+                    "match case: Find in folder \"word\": 2 results{}\n  \
+                     2 results in 2 of 2 files\n  \
+                     v src/main.rs (1)\n    1: // no [word]s\n  \
+                     v notes.txt (1)\n    1: one [word]",
+                    options("on")
+                ),
+                "[notes.txt]".to_string(),
+                "    one [word]\n    and a Word more\n    ".to_string(),
+                "the results panel is closed".to_string(),
+            ]
+        );
+        // A row that is not there cannot be clicked.
+        let steps = parse("key ctrl+shift+f\nclick results:9").unwrap();
+        run(&mut app, &steps[0].command).unwrap();
+        assert_eq!(
+            run(&mut app, &steps[1].command).unwrap_err(),
+            "the results panel has no row 9 in view"
+        );
+    }
+
+    #[test]
+    fn a_script_opens_files_and_goes_to_lines_with_the_quick_opener() {
+        assert_eq!(
+            parse("opener\nopener after Ctrl+P \nclick opener:text\nclick opener:2")
+                .unwrap()
+                .into_iter()
+                .map(|step| step.command)
+                .collect::<Vec<_>>(),
+            [
+                Command::Opener(String::new()),
+                Command::Opener("after Ctrl+P".to_string()),
+                Command::Click {
+                    at: Place::Opener("text".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+                Command::Click {
+                    at: Place::Opener("2".to_string()),
+                    clicks: 1,
+                    mods: Mods::NONE
+                },
+            ]
+        );
+        for part in ["close", "0", ""] {
+            assert_eq!(
+                parse(&format!("click opener:{part}")).unwrap_err(),
+                format!("line 1: the quick opener has text and its files from 1, not {part:?}")
+            );
+        }
+
+        let dir = TestDir::new("script-opener");
+        crate::tree::tests::make(&dir, &["notes.txt", "src/main.rs", "src/more.rs"]);
+        std::fs::write(dir.file("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        let mut app = App::new(
+            Editor::new(Document::empty()),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.set_tree(crate::tree::Tree::new(dir.0.clone()), true);
+        // Its parts cannot be clicked while it is closed.
+        let closed = parse("click opener:1").unwrap();
+        assert_eq!(
+            run(&mut app, &closed[0].command).unwrap_err(),
+            "the quick opener is not open"
+        );
+        let mut printed = Vec::new();
+        let source = "opener\nkey ctrl+p\nopener Ctrl+P\ntype m\nopener m\nclick opener:2\ntabs\n\
+                      key ctrl+p\ntype notes:3\nkey enter\ntabs\ntext\nkey ctrl+g\ntype 9\n\
+                      opener\nclick opener:text\nkey backspace\ntype 2\nkey enter\ntext\nopener";
+        for step in parse(source).unwrap() {
+            let request = run(&mut app, &step.command).unwrap();
+            // As the loop that runs a script does: the listing of the
+            // folder is left to finish.
+            while app.opener_listing() {
+                app.opener_take(std::time::Duration::from_millis(50));
+            }
+            if let Request::Print(text) = request {
+                printed.push(text);
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "the quick opener is closed",
+                "Ctrl+P: Quick open \"\": 3 files\n->src/main.rs\n  src/more.rs\n  notes.txt",
+                "m: Quick open \"m\": 2 of 3 files\n->src/[m]ain.rs\n  src/[m]ore.rs",
+                "[more.rs]",
+                "more.rs  [notes.txt]",
+                "    one\n    two\n    |three\n    ",
+                "Quick open \":9\": There is no line 9: notes.txt has 4 lines",
+                "    one\n    |two\n    three\n    ",
+                "the quick opener is closed",
+            ]
+        );
+        // A file that is not there cannot be clicked.
+        let steps = parse("key ctrl+p\nclick opener:9").unwrap();
+        run(&mut app, &steps[0].command).unwrap();
+        assert_eq!(
+            run(&mut app, &steps[1].command).unwrap_err(),
+            "the quick opener has no file 9 in view"
+        );
+    }
+
+    #[test]
+    fn a_script_replaces_with_the_find_bar() {
+        let doc = Document::from_bytes(b"One two, one Two.\nNone; one\n".to_vec());
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        let mut printed = Vec::new();
+        let source = "key ctrl+h\ntype one\nclick find:replace\ntype 1\nfind typed\n\
+                      click find:one\nfind one\nclick find:regex\nclick find:all\nfind all\n\
+                      text\nclick find:more\nfind";
+        for step in parse(source).unwrap() {
+            if let Request::Print(text) = run(&mut app, &step.command).unwrap() {
+                printed.push(text);
+            }
+        }
+        let rest = |regex: &str, view: usize, keys: &str| {
+            format!(
+                "  |  match case off, whole word off, regex {regex}  |  {view} marked in view  |  \
+                 {keys}"
+            )
+        };
+        let boxed = "replace with \"1\"  |  keys go to the replace box";
+        assert_eq!(
+            printed,
+            [
+                format!("typed: Find \"one\": 1 of 4{}", rest("off", 4, boxed)),
+                format!("one: Find \"one\": 1 of 3{}", rest("off", 3, boxed)),
+                format!("all: Find \"one\": No results{}", rest("on", 0, boxed)),
+                "    1 two, 1| Two.\n    N1; 1\n    ".to_string(),
+                format!(
+                    "Find \"one\": No results{}",
+                    rest("on", 0, "keys go to the bar")
+                ),
+            ]
+        );
+        // The second row's parts cannot be clicked while it is away.
+        let away = parse("click find:all").unwrap();
+        assert_eq!(
+            run(&mut app, &away[0].command).unwrap_err(),
+            "the find bar does not show all as it is"
         );
     }
 }

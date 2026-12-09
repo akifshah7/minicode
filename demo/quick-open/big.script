@@ -1,0 +1,90 @@
+# The quick opener in the folder of 20,000 files that demo/quick-open.sh
+# makes; that script runs this one, with --timing.
+
+# --- Ctrl+P lists the files of the folder: the 20,000 of the packages
+# --- and the sources, without what is in target and in .git.
+key ctrl+p
+opener 30 Ctrl+P
+screenshot screenshots/quick-open/10-big-folder.png
+
+# --- A letter at a time, as it is typed.
+type a
+opener 31 "a"
+type p
+opener 32 "ap"
+type p
+opener 33 "app"
+type r
+opener 34 "appr"
+type s
+opener 35 "apprs"
+screenshot screenshots/quick-open/11-apprs.png
+key down
+opener 36 Down
+key enter
+tabs 36 Enter
+status 36
+
+# --- Names that target has twice over for every one in the packages.
+key ctrl+p
+type invpar
+opener 37 "invpar"
+key ctrl+a
+type billing invoice parser
+opener 38 "billing invoice parser"
+screenshot screenshots/quick-open/12-words.png
+key ctrl+a
+type bil/te/tok/wri
+opener 39 "bil/te/tok/wri"
+# --- What only target has: no file is found, where target has 20,000.
+key ctrl+a
+type query-cache
+opener 40 "query-cache"
+# --- What .git/info/exclude and .gitignore name.
+key ctrl+a
+type notes-to
+opener 41 "notes-to"
+key ctrl+a
+type .log
+opener 42 ".log"
+key escape
+
+# --- A file that is open: its tab, not a second one.
+key ctrl+p
+type main
+key enter
+tabs 45 "main" and Enter
+key ctrl+p
+type apprs
+key down
+key enter
+tabs 46 "apprs", Down and Enter
+
+# --- Go to line in a text of 200,000 lines.
+key ctrl+p
+type numbers:150000
+opener 47 "numbers:150000"
+key enter
+tabs 47 Enter
+status 47
+text 47
+key ctrl+g
+type 200001
+opener 48 Ctrl+G and "200001"
+screenshot screenshots/quick-open/13-big-go-to-line.png
+key enter
+status 48 Enter
+key ctrl+g
+type 200002
+opener 49 Ctrl+G and "200002"
+key enter
+opener 50 Enter
+key escape
+status 50 Esc
+
+# --- The folder is listed again every time the opener is opened. All the
+# --- files, when nothing is typed, and the last of them.
+key ctrl+p
+key ctrl+end
+opener 51 Ctrl+P and Ctrl+End
+key escape

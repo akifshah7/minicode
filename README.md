@@ -38,17 +38,74 @@ takes one back. With lines selected, Tab and Shift+Tab move them all a
 level in or out. A bracket or a quote typed while something is selected
 goes around it.
 
+Ctrl+F finds text in the file in front. A bar opens under the text; as
+you type, every place where the text occurs is marked and the bar says
+which one the cursor is at and how many there are ("3 of 17"). Enter goes
+to the next one and Shift+Enter to the one before; F3 and Shift+F3 do the
+same when the keys are in the text. "Match case" and "Whole word" are
+switched by a click or with Alt+C and Alt+W. A click in the text lets you
+edit with the bar still open, and Esc closes it.
+
+Ctrl+H opens the same bar with a second row for replacing. Tab goes to
+the box for what a hit is replaced with; Enter there, or "Replace",
+replaces the hit the cursor is at and goes to the next, and
+Ctrl+Alt+Enter, or "Replace all", replaces every hit. One Ctrl+Z takes a
+replace all back, however many hits there were, and works while the keys
+are still in the bar.
+
+"Regex" (Alt+R) makes what is looked for a pattern: `.`, `[a-z]`,
+`[^"]`, `\d`, `\w`, `\s`, groups in `( )`, `this|that`, the repeats `*`,
+`+`, `?` and `{2,5}` (lazy with a `?` after them), `^` and `$` for the
+ends of a line, `\b` for the ends of a word, `\n` for a line break. In
+what replaces a hit, `$1` is what the first group took and `$0` the
+whole hit. A pattern that cannot be read says why in the bar, such as
+"( is not closed". A pattern like `(a+)+b`, which brings engines that
+try one way after the other to a halt, is answered in half a second
+over five megabytes of `a`.
+
+Ctrl+Shift+F finds in the whole folder: the files under the folder of
+the file tree. A panel opens above the status line; type what to look
+for, switch the same three options, and press Enter. What is found is
+listed by file, each line that has a hit with its number. Down goes
+into the list, and Enter or a click on a line opens the file in a tab
+at the hit; F4 and Shift+F4 go to the next line and the one before
+from anywhere. Binary files and files that may not be read are left
+out, and the panel says how many. The search runs beside the window, so
+you can go on working; Esc closes the panel and stops it.
+
+What git ignores is not searched: `.git`, what `.gitignore` names,
+cargo's `target`, the same as Ctrl+P leaves out. "Ignored files"
+(Alt+I) searches those too. The "Files" box under the search box (Tab
+goes there) says which files to look in, as in `*.rs, !tests/`: names
+with commas between them, written as in a `.gitignore`, with `!` before
+what to leave out. A filter that cannot be read says why beside the
+box. The box is remembered: it says the same at the next start.
+
+Ctrl+P opens a file by a few letters of its name: type `apprs` and
+`src/app/results.rs` is in the list, the best match first, with the
+letters you typed picked out. Up and Down pick another, Enter opens it,
+or goes to its tab if it is open already. The files are those under the
+folder of the file tree, without what git ignores (`.git`, what
+`.gitignore` names, cargo's `target`). Ctrl+G goes to a line: type the
+number and press Enter. It is the same box with a colon in it, so
+`apprs:120` opens the file at line 120. A number the text does not
+have, or something that is no number, is said under the box.
+
 Started with no file, minicode brings back the session it last quit with:
 the same tabs, each with its cursor and scroll position, and the same file
-tree. `--no-session` starts empty and keeps no session (the theme is
-remembered all the same); `--session FILE` keeps the session in FILE
+tree. `--no-session` starts empty and keeps no session (the theme and
+the files box of find in the whole folder are remembered all the same); `--session FILE` keeps the session in FILE
 instead of `~/.local/state/minicode/session`.
 
 Keys: arrows, Home/End, Page Up/Down, Ctrl+arrows by word, Shift to select,
 Ctrl+A/C/X/V (Ctrl+C and Ctrl+X take the whole line when nothing is
 selected), Ctrl+S to save, Ctrl+Shift+S to save under another name,
 Ctrl+Z to undo, Ctrl+Y or Ctrl+Shift+Z to redo, Ctrl+/ to comment or
-uncomment lines, Tab and Shift+Tab to indent and outdent, Ctrl+T to switch
+uncomment lines, Tab and Shift+Tab to indent and outdent, Ctrl+F to find,
+F3 and Shift+F3 for the next and the previous hit, Ctrl+H to replace,
+Ctrl+Shift+F to find in the whole folder, F4 and Shift+F4 for the next
+and the previous line found there, Ctrl+P to open a file by its name,
+Ctrl+G to go to a line, Ctrl+T to switch
 theme, Ctrl+Plus/Minus to zoom, Ctrl+Q to quit.
 Tabs: Ctrl+Tab and Ctrl+Shift+Tab to switch, Ctrl+N for a new one, Ctrl+W to
 close. A dot marks a tab with unsaved changes; closing it asks first.
@@ -111,6 +168,42 @@ after each; then it runs both files. Pictures go to `screenshots/indent/`.
 theme, the theme coming back on the next start, a theme file that changes
 some colours, and one with wrong lines. Pictures go to
 `screenshots/themes/`.
+
+`demo/find.sh` works with the find bar: in a small file, typing, stepping
+through the hits, the two options, text that is not there and editing
+with the bar open; then in a file of 30 MB, with the time each key and
+the search took. Pictures go to `screenshots/find/`.
+
+`demo/replace.sh` replaces with the find bar: in a small file, one hit
+at a time and all at once, with undo, whole words, a pattern with groups
+and patterns that cannot be read; the same file saved and compared with
+what `sed` makes of the pattern; then every hit of a word and of a
+pattern in a file of 30 MB, each taken back with one Ctrl+Z; and
+`(a+)+b` over one line of 5 MB of `a`. Pictures go to
+`screenshots/replace/`.
+
+`demo/find-in-folder.sh` finds in the whole folder: in a small project
+with binary files, a file and a folder that may not be read and a link
+that leads round in a circle, lines opened by Enter, by a click and by
+F4, the options, a pattern, an unsaved edit that is found; then the same
+project with a file of 30 MB in it, with how long each search took and
+the text typed into while one was going on. Pictures go to
+`screenshots/find-in-folder/`.
+
+`demo/quick-open.sh` opens files by a few letters and goes to lines: in
+a small project, with the list at each letter, files opened and gone
+back to, lines that are there and that are not; then in a folder of
+20,000 files with a `target` and a `.git` of 55,000 more beside them,
+with how long listing the folder and matching each letter took.
+Pictures go to `screenshots/quick-open/`.
+
+`demo/find-files.sh` shows which files find in the whole folder looks
+in: in a small project, what git ignores left out and taken in, the
+files box with filters that work, one that names no file and several
+that cannot be read, and the next start with the box remembered; then
+in this repository and in the folder of 20,000 files, with how long
+each search took with and without `target` and `.git`. Pictures go to
+`screenshots/find-files/`.
 
 `demo/file-cases.sh` runs the awkward file cases (a path that does not exist,
 a folder, a binary file, saves that must fail, the editor killed while saving)

@@ -1,0 +1,15 @@
+# Every hit of a pattern replaced and the file saved, on a copy of
+# demo/sample.rs; demo/replace.sh runs this and compares the file with
+# what `sed` makes of the same pattern.
+key ctrl+h
+key alt+r
+key alt+c
+type (\w+)\.count\b
+key tab
+type count_of($1)
+find 50 a pattern, and what replaces it
+key ctrl+alt+enter
+find 51 Ctrl+Alt+Enter
+status 51
+key ctrl+s
+status 52 Ctrl+S

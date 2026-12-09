@@ -5,8 +5,15 @@ mod colour;
 mod document;
 mod editor;
 mod event;
+mod files;
+mod filter;
+mod find;
+mod folder;
 mod font;
+mod fuzzy;
+mod ignore;
 mod png;
+mod regex;
 mod rope;
 mod script;
 mod sdl;
@@ -20,7 +27,7 @@ use app::{App, Clipboard};
 use document::Document;
 use editor::{Editor, Fit, Place};
 use event::Event;
-use script::{Request, Step};
+use script::{Command, Request, Step};
 use sdl::{SystemClipboard, Window};
 use session::Session;
 use settings::Settings;
@@ -55,13 +62,20 @@ usage: minicode [FILE...] [options]
                    run with --script reads none. Ctrl+T switches theme
   --print-themes   print the built-in themes as a theme file to start
                    from, and exit
-  --settings FILE  remember which theme is in use in FILE. Otherwise in
-                   minicode/settings under $XDG_STATE_HOME or
+  --settings FILE  remember in FILE which theme is in use and what the
+                   files box of find in the whole folder says. Otherwise
+                   in minicode/settings under $XDG_STATE_HOME or
                    ~/.local/state, and a run with --script remembers
                    nothing
   --timing         print how long loading and drawing took, and how much
                    text the frames read, for syntax colouring and to
-                   find the partner of the bracket at the cursor
+                   find the partner of the bracket at the cursor; after
+                   a search with the find bar, also how long the keys
+                   and the slices of the search took; after a search of
+                   the folder, how long that took, and the frames drawn
+                   meanwhile; after the quick opener, how long it took
+                   to list the files of the folder and to look through
+                   them for what was typed
   --help           show this text
 ";
 
@@ -145,6 +159,93 @@ struct Timing {
     /// the bracket at the cursor, and the most read by any frame after it.
     first_read: u64,
     most_read: u64,
+    /// The script commands that type, press a key or click.
+    inputs: u32,
+    inputs_total: Duration,
+    slowest_input: Duration,
+    /// The line of the script that the slowest of them is on.
+    slowest_input_line: usize,
+    /// The slices of the find bar's search, done between inputs.
+    slices: u32,
+    slices_total: Duration,
+    slowest_slice: Duration,
+    /// Bytes of text those slices searched.
+    slice_bytes: u64,
+    /// When the search that is going on was asked for, and the longest
+    /// that any took from then until it had been through the text.
+    search_start: Option<Instant>,
+    longest_search: Duration,
+    /// The same for replacing every hit, from the key that asked for it
+    /// until the new text was in place.
+    replace_start: Option<Instant>,
+    longest_replace: Duration,
+    /// When the search of the folder that is going on was asked for,
+    /// and for every one that came to its end: what it looked for, how
+    /// long it took from the key that asked for it until the last of
+    /// what it found was taken, and how many files and bytes of text it
+    /// read.
+    folder_start: Option<Instant>,
+    folder_searches: Vec<(String, Duration, usize, u64)>,
+    /// The frames drawn while the folder was being searched, and the
+    /// keys and clicks of the script that came in meanwhile.
+    folder_frames: u32,
+    folder_slowest_frame: Duration,
+    folder_inputs: u32,
+    folder_slowest_input: Duration,
+}
+
+impl Timing {
+    /// Notes whether a search or a replacing of every hit is going on,
+    /// after the input that came in at `since` and the slice that
+    /// followed it.
+    fn search(&mut self, since: Instant, app: &App) {
+        let replacing = app.replacing();
+        let searching = app.searching() && !replacing;
+        match (self.replace_start, replacing) {
+            (None, true) => self.replace_start = Some(since),
+            (Some(start), false) => {
+                self.longest_replace = self.longest_replace.max(start.elapsed());
+                self.replace_start = None;
+                // The search of the new text starts here.
+                self.search_start = searching.then(Instant::now);
+            }
+            _ => {}
+        }
+        match (self.search_start, searching) {
+            (None, true) => self.search_start = Some(since),
+            (Some(start), false) => {
+                self.longest_search = self.longest_search.max(start.elapsed());
+                self.search_start = None;
+            }
+            _ => {}
+        }
+        match (self.folder_start, app.folder_searching()) {
+            (None, true) => self.folder_start = Some(since),
+            (Some(start), false) => {
+                let (files, bytes) = app.folder_read();
+                self.folder_searches
+                    .push((app.folder_asked(), start.elapsed(), files, bytes));
+                self.folder_start = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A `Tick`, which does a slice of whatever work is waiting. A slice of
+/// the find bar's search is timed.
+fn tick(app: &mut App, timing: &mut Timing) {
+    if !app.searching() {
+        app.handle(Event::Tick);
+        return;
+    }
+    let (start, read_before) = (Instant::now(), app.find_read());
+    app.handle(Event::Tick);
+    let took = start.elapsed();
+    timing.slice_bytes += app.find_read() - read_before;
+    timing.slices += 1;
+    timing.slices_total += took;
+    timing.slowest_slice = timing.slowest_slice.max(took);
 }
 
 /// Draws the window if anything changed and shows it.
@@ -160,6 +261,10 @@ fn frame(app: &mut App, window: &mut Window, timing: &mut Timing) {
             timing.total += took;
             timing.slowest = timing.slowest.max(took);
             timing.most_read = timing.most_read.max(read);
+        }
+        if timing.folder_start.is_some() {
+            timing.folder_frames += 1;
+            timing.folder_slowest_frame = timing.folder_slowest_frame.max(took);
         }
         window.present(&app.canvas);
     }
@@ -180,11 +285,13 @@ fn run_interactive(app: &mut App, window: &mut Window, timing: &mut Timing) {
             app.wait_ms()
         };
         let events = window.wait_events(wait);
+        let since = Instant::now();
         app.set_time(start.elapsed().as_millis() as u64);
         for event in events {
             app.handle(event);
         }
-        app.handle(Event::Tick);
+        tick(app, timing);
+        timing.search(since, app);
     }
 }
 
@@ -210,11 +317,62 @@ fn run_script(
     app.blink = false;
     pump(app, window);
     frame(app, window, timing);
+    // Whether every command waits for a search of the folder to finish.
+    let mut folder_wait = true;
     for step in steps {
+        let start = Instant::now();
         let request = script::run(app, &step.command)
             .map_err(|e| format!("script line {}: {e}", step.line))?;
+        if matches!(
+            step.command,
+            Command::Type(_) | Command::Key { .. } | Command::Click { .. }
+        ) {
+            let took = start.elapsed();
+            timing.inputs += 1;
+            timing.inputs_total += took;
+            if took > timing.slowest_input {
+                timing.slowest_input = took;
+                timing.slowest_input_line = step.line;
+            }
+            if timing.folder_start.is_some() {
+                timing.folder_inputs += 1;
+                timing.folder_slowest_input = timing.folder_slowest_input.max(took);
+            }
+        }
+        // In a window the find bar's search goes on between inputs. Here
+        // it is left to finish, so that a script finds the same every time.
+        timing.search(start, app);
+        while app.searching() {
+            tick(app, timing);
+            timing.search(start, app);
+        }
+        if let Request::FolderWait(wait) = request {
+            folder_wait = wait;
+        }
+        // So is a search of the folder, which its own thread does: the
+        // window is drawn as it would be meanwhile, whenever more has
+        // been found.
+        while folder_wait && app.folder_searching() {
+            app.results_take(Duration::from_millis(10));
+            tick(app, timing);
+            pump(app, window);
+            frame(app, window, timing);
+            timing.search(start, app);
+        }
+        if app.folder_searching() {
+            // Not waited for: what it has found so far is taken, as a
+            // window does between inputs.
+            tick(app, timing);
+        }
+        // The files of the folder are listed by a thread too, for the
+        // quick opener, which a script always waits for.
+        while app.opener_listing() {
+            app.opener_take(Duration::from_millis(10));
+            pump(app, window);
+            frame(app, window, timing);
+        }
         match request {
-            Request::Nothing => {}
+            Request::Nothing | Request::FolderWait(_) => {}
             Request::Resize(w, h) => {
                 window.set_size(w, h);
                 // Give the display a moment to carry out the resize.
@@ -371,6 +529,7 @@ fn set_themes(app: &mut App, files: &ThemeFiles) -> Vec<String> {
         Some(Ok(settings)) => settings,
         None => Settings::default(),
     };
+    app.set_find_files(settings.find_files);
     let wrong = match app.set_themes(files.themes.clone(), settings.theme, files.settings.clone()) {
         Source::Broken(..) => true,
         // A theme file that was asked for by name should be there.
@@ -553,6 +712,78 @@ fn run(options: Options) -> Result<(), String> {
             timing.slowest,
             timing.most_read
         );
+        let searched_folder = !timing.folder_searches.is_empty();
+        let opener = app.opener_times().clone();
+        if (timing.slices > 0 || searched_folder || opener.rankings > 0) && timing.inputs > 0 {
+            eprintln!(
+                "ran {} commands that type, press a key or click: average {:.2?}, slowest {:.2?} \
+                 (line {} of the script)",
+                timing.inputs,
+                timing.inputs_total / timing.inputs,
+                timing.slowest_input,
+                timing.slowest_input_line
+            );
+        }
+        if timing.slices > 0 {
+            eprintln!(
+                "searched {} bytes for the find bar, {} of them in {} slices between inputs: \
+                 {:.2?} in all, slowest {:.2?}; the longest search took {:.2?} from the key \
+                 that asked for it",
+                app.find_read(),
+                timing.slice_bytes,
+                timing.slices,
+                timing.slices_total,
+                timing.slowest_slice,
+                timing.longest_search
+            );
+        }
+        if timing.longest_replace > Duration::ZERO {
+            eprintln!(
+                "replacing every hit took {:.2?} at the longest, from the key that asked for \
+                 it until the new text was in place",
+                timing.longest_replace
+            );
+        }
+        if searched_folder {
+            eprintln!(
+                "searched the folder {} times, each timed from the key that asked for it until \
+                 the last of what it found was in the list:",
+                timing.folder_searches.len()
+            );
+            for (asked, took, files, bytes) in &timing.folder_searches {
+                eprintln!("  {asked}: {took:.2?} for {files} files with {bytes} bytes of text");
+            }
+            eprintln!(
+                "while the folder was being searched {} frames were drawn, slowest {:.2?}, and \
+                 {} commands that type, press a key or click were run, slowest {:.2?}",
+                timing.folder_frames,
+                timing.folder_slowest_frame,
+                timing.folder_inputs,
+                timing.folder_slowest_input
+            );
+        }
+        if !opener.listings.is_empty() {
+            eprintln!(
+                "listed the files of the folder for the quick opener {} times, each timed from \
+                 the key that opened it until the last file was in the list:",
+                opener.listings.len()
+            );
+            for (took, files) in &opener.listings {
+                eprintln!("  {took:.2?} for {files} files");
+            }
+        }
+        if opener.rankings > 0 {
+            eprintln!(
+                "looked through the files {} times for what was typed into the quick opener, \
+                 and put those that answered in order: average {:.2?}, slowest {:.2?} (for \
+                 {:?} among {} files)",
+                opener.rankings,
+                opener.ranking_total / opener.rankings,
+                opener.slowest_ranking,
+                opener.slowest_asked,
+                opener.slowest_files
+            );
+        }
     }
     result
 }
@@ -1034,6 +1265,29 @@ mod tests {
         // Switched back, and that is remembered too.
         key(&mut app, Key::Char('t'), Mods::CTRL, 1);
         assert_eq!(run(&named).theme_line(), "Light theme, built in");
+
+        // So is the files box of find in the whole folder, from the
+        // search it was last used in.
+        let ctrl_shift = Mods {
+            shift: true,
+            ..Mods::CTRL
+        };
+        let mut app = run(&named);
+        key(&mut app, Key::Char('f'), ctrl_shift, 1);
+        app.handle(Event::Text("notes".to_string()));
+        key(&mut app, Key::Tab, Mods::NONE, 1);
+        app.handle(Event::Text("*.txt, !old/".to_string()));
+        assert!(app.results_lines()[1].starts_with("  Files \"*.txt, !old/\"  |  "));
+        key(&mut app, Key::Enter, Mods::NONE, 1);
+        drop(app);
+        let mut app = run(&options(&[]));
+        assert_eq!(app.theme_line(), "Light theme, built in");
+        key(&mut app, Key::Char('f'), ctrl_shift, 1);
+        assert!(app.results_lines()[1].starts_with("  Files \"*.txt, !old/\"  |  "));
+        assert_eq!(
+            std::fs::read_to_string(dir.file("state/minicode/settings")).unwrap(),
+            "minicode settings 1\ntheme light\nfind-files *.txt, !old/\n"
+        );
     }
 
     #[test]

@@ -7,7 +7,10 @@ redo. The session comes back on the next start. Syntax colouring for Rust,
 C, Python, JSON and Markdown. Help with typing code: brackets and quotes
 closed, new lines indented, Tab and Backspace by the level, selected
 lines indented and outdented, Ctrl+/ for comments, the matching bracket
-shown. A light and a dark theme, with colours the user can change.
+shown. A light and a dark theme, with colours the user can change. Find
+and replace in the current file, with patterns. Find in the whole folder,
+without what git ignores and with a box that says which files. A quick
+opener for files, and go to line.
 
 ### Added
 
@@ -124,7 +127,7 @@ shown. A light and a dark theme, with colours the user can change.
 - **Themes.** A light and a dark theme, switched with Ctrl+T. All of the
   window changes: text, tabs, file tree, line numbers, scroll bars and
   status line.
-- **Theme file.** Any of the 46 colours of either theme can be changed in
+- **Theme file.** Any of the 50 colours of either theme can be changed in
   `minicode/themes` under `$XDG_CONFIG_HOME` or `~/.config`, or in the file
   `--themes FILE` names: a line `[light]` or `[dark]`, and under it lines
   such as `comment = #7F9F7F`. Colours that are left out stay as built in.
@@ -138,13 +141,138 @@ shown. A light and a dark theme, with colours the user can change.
   switched to, whether or not files are named. It is kept in
   `minicode/settings` beside the session (`--settings FILE` keeps it
   elsewhere) and written at the switch.
+- **Find.** Ctrl+F opens a find bar under the text. As its text is typed,
+  every place where it occurs in the file is marked and the first one
+  from the cursor is selected; the bar says which hit that is and how many
+  there are, as in "3 of 17", or "No results". Enter goes to the next hit
+  and Shift+Enter to the one before, round the ends of the file; a hit
+  that is out of view is brought to the middle of it. F3 and Shift+F3 do
+  the same from anywhere, also after the bar was closed. Esc closes the
+  bar; it keeps its text for the next time.
+- **Match case and whole word.** Two options in the bar, switched by a
+  click or by Alt+C and Alt+W. Without match case, capitals and small
+  letters of any alphabet are the same. Whole word leaves out hits that a
+  letter, a digit or `_` goes on beside.
+- **Editing with the bar open.** A click in the text takes the keys there
+  and leaves the bar open: the marks and the count follow every edit, and
+  F3 still steps. A click in the bar or Ctrl+F gives it the keys back.
+  Ctrl+F with something selected within one line looks for that.
+- **Find in big files.** The file is searched between keys, a slice at a
+  time, and the lines in view are marked without waiting for it. In a
+  30 MB file a key in the bar takes 0.3 ms on average and at most about
+  1 ms, the search of the whole file 50 to 140 ms in slices of under
+  4 ms, and an edit with the bar open a few microseconds.
+- **Replace.** Ctrl+H opens the find bar with a second row: a box for
+  what a hit is replaced with, "Replace" and "Replace all". Tab goes
+  from one box to the other. Enter in the second box, or "Replace",
+  replaces the hit the cursor is at and goes to the next one; with the
+  cursor at no hit it goes to the next first. An arrow at the left of
+  the bar opens and closes the row.
+- **Replace all.** Ctrl+Alt+Enter, or the button, replaces every hit.
+  It is one step of undo, however many hits there were, and Ctrl+Z,
+  Ctrl+Y and Ctrl+Shift+Z work with the keys still in the bar. The
+  status line says in how many places.
+- **Patterns.** "Regex" in the bar, switched by a click or by Alt+R,
+  takes what is looked for as a pattern: `.`, sets like `[a-z_]` and
+  `[^"]`, `\d`, `\w`, `\s` and their opposites, groups with `( )` and
+  `(?: )`, `this|that`, `*`, `+`, `?`, `{3}`, `{2,}`, `{2,5}` and the
+  lazy forms of them all, `^` and `$` for the ends of a line, `\b` and
+  `\B`, `\n`, `\t`, `\xHH` and `\u{H}`. A hit can be empty, like `^`,
+  which is marked as a thin line, and it can run over line breaks. Match
+  case and whole word apply to patterns too. The engine is written here
+  (`regex.rs`).
+- **Groups in what replaces a hit.** With "Regex" on, `$1` to `$99` are
+  what the groups took, `$0` and `$&` the whole hit, `$$` a `$`, `\n` a
+  line break and `\t` a tab.
+- **Patterns that cannot be read.** The bar says what is wrong where the
+  count stands, in the warning colour: `( is not closed`,
+  `* repeats nothing`, `{ } is backwards`, `\1 not supported`. Nothing is
+  marked and nothing can be replaced until the pattern can be read.
+- **Patterns that take for ever elsewhere.** The engine goes through the
+  text once for a hit, with every way the pattern could still fit kept
+  side by side, so `(a+)+b` over one line of 5 MB of `a` is answered in
+  0.3 to 0.6 s. A pattern is searched in slices like text, and a pattern
+  whose hits all start alike about as fast as text.
+- **Replacing in big files.** Replace all waits for the search, puts the
+  new text together in slices of 4 to 6 ms at most, and swaps it in
+  whole; a key or a click before that stops it with nothing changed. In
+  a 30 MB file, 480,000 hits of a word are replaced 0.1 s after the key,
+  120,000 hits of a pattern with two groups 0.2 s after it and 7.3
+  million blanks 0.5 s after it. What no hit was in is shared with the
+  text from before, which undo keeps.
+- **Find in the whole folder.** Ctrl+Shift+F opens a panel above the
+  status line with a box and the find bar's three options. Enter
+  searches the files under the folder of the file tree, as text, as a
+  whole word, with or without regard to case, or as a pattern. What is
+  found is listed by file, each line that has a hit with its number and
+  the hits marked, under a line that says how many hits there are in how
+  many files and how many files were searched.
+- **Which files are searched.** Those the quick opener offers, found by
+  the same walk through the folder: not `.git`, not what `.gitignore`
+  files and the repository's `info/exclude` name, not folders marked as
+  caches, as cargo's `target` is. The line that sums up says what was
+  left out. "Ignored files" in the panel's second row (Alt+I, or a
+  click) takes all of it in and searches again; it is off at every
+  start. In a folder of 20,038 files with 55,000 more in `target` and
+  `.git`, a word is found in 0.13 to 0.27 s, and in 0.46 to 0.63 s with
+  "Ignored files" on; in this repository in 11 to 17 ms, and in 66 to
+  97 ms.
+- **Files box.** A second box, under the first, names the files to look
+  in: `*.rs, !tests/`. Rules are written as in a `.gitignore`, with
+  commas between them: a name at any depth, a path from the folder
+  (`src/app`, `/src`), `tests/` for folders only, `*`, `?`, `[a-z]` and
+  `**`. A rule that starts with `!` leaves out, and what is left out
+  stays out whatever else names it. A folder that is left out is not
+  gone into and a file that is not named is not read. Enter in either
+  box searches; the line that sums up says how much was outside the
+  filter.
+- **A filter that cannot be read** says what is wrong with it beside the
+  box as it is typed, and Enter searches nothing and says so in the
+  status line: a set of letters that is not closed or runs backwards, a
+  backslash with nothing after it, a `!` with no name, `..`, and the
+  braces of other programs (`*.{rs,md}`), with how to write it instead.
+- **The files box is remembered.** What the folder was last searched
+  with is in the box at the next start. It is kept in the settings file
+  (`find-files *.rs, !tests/`), beside the theme.
+- **Opening what was found.** Enter or a click on a line opens the file
+  in a tab, with the hit selected and in view; F4 and Shift+F4 go to the
+  next line and the one before from anywhere. Down goes from a box into
+  the list, Tab goes round the box, the files box and the list, a click on a file's row folds its lines away, and
+  Esc closes the panel, which keeps what it found.
+- **What is left out.** Binary files, files and folders that may not be
+  read and files over 256 MB are not searched, and the panel says how
+  many of each there were. Links are followed, but no folder is gone
+  through twice.
+- **Searching without holding up the window.** A thread of its own goes
+  through the folder, so typing, tabs and the list itself work while it
+  does, and a new search, Esc or the cross stops it. In a folder with a
+  file of 30 MB a word is found 480,000 times in 0.1 to 0.15 s and a
+  pattern that reads every character takes 1.1 to 1.45 s; the frames
+  drawn meanwhile take about 1 ms at most. Of a file with more than 1,000 lines with hits,
+  the first 1,000 are listed and every hit is counted.
+- **Open files are searched as they are open.** A tab's text, saved or
+  not, stands for its file. A file that was edited after the search is
+  opened at the line with that number, and the status line says so.
 - **Script mode.** `click tab:N` and `click close:N` click a tab and its
   cross; `click tree:NAME` clicks a row of the file tree. `tabs` prints the
   tab bar, `tree` the file tree and `text` the lines in view with the cursor
   and the selection marked. `colours` prints the lines in view with a
   letter under every coloured character, `bracket` which bracket at the
-  cursor is picked out and where its partner is, and `theme` which theme
-  is in use and where it comes from.
+  cursor is picked out and where its partner is, `theme` which theme
+  is in use and where it comes from, and `find` the find bar: what it
+  asks for, which hit the cursor is at, how many there are and how many
+  are marked in view, what is wrong with its pattern and what it
+  replaces with. `click find:case`, `find:word`, `find:regex`,
+  `find:close`, `find:text`, `find:more`, `find:replace`, `find:one` and
+  `find:all` click the parts of the bar. A script waits for a replace
+  all to finish, as it does for a search. `results` prints the results
+  panel of find in the whole folder, and `click results:text`,
+  `results:case`, `results:word`, `results:regex`, `results:files`,
+  `results:ignored`, `results:close` and `results:N` (a row) click its
+  parts. A script waits for a search of
+  the folder too, except between `folder go-on` and `folder wait`.
+  `--timing` reports every search of the folder, and the frames drawn
+  while one was going on.
 - **Demos.** `demo/tabs.sh`, 15 stops with pictures in `screenshots/tabs/`;
   `demo/file-tree.sh`, 13 pictures in `screenshots/file-tree/`;
   `demo/undo.sh`, 21 stops, four of them with pictures in
@@ -160,7 +288,59 @@ shown. A light and a dark theme, with colours the user can change.
   with wrong lines, with 10 pictures in `screenshots/themes/`;
   `demo/indent.sh`, a Python file of four spaces and a C file of tabs with
   Tab, Backspace, Shift+Tab and brackets around selections, each followed
-  by one Ctrl+Z, with 12 pictures in `screenshots/indent/`.
+  by one Ctrl+Z, with 12 pictures in `screenshots/indent/`;
+  `demo/find.sh`, the find bar in a file of 108 lines and in one of
+  30 MB, with how long the keys and the search took, and 16 pictures in
+  `screenshots/find/`; `demo/replace.sh`, replacing and patterns in a
+  file of 108 lines, a file saved and compared with what `sed` makes of
+  it, replace all and its undo in the file of 30 MB, and `(a+)+b` over
+  5 MB of `a`, with 18 pictures in `screenshots/replace/`;
+  `demo/find-in-folder.sh`, a small project with files that are left
+  out and a link that leads round in a circle, then the same project
+  with a file of 30 MB in it, typed into while it is searched, with 10
+  pictures in `screenshots/find-in-folder/`; `demo/find-files.sh`, which
+  files are searched: what git ignores left out and taken in, the files
+  box, filters that cannot be read and the box remembered at the next
+  start, in a small project, then in this repository and in the folder
+  of 20,038 files with how long each search took, with 10 pictures in
+  `screenshots/find-files/`.
+
+- **Quick opener.** Ctrl+P hangs a box below the tab bar, over the text.
+  A few letters of a file's path list the files below the folder of the
+  file tree that have those letters in that order (`apprs` finds
+  `src/app/results.rs`), the best match first: letters that start the
+  file's name, a folder's name or a word count for more than letters
+  inside one, letters next to each other for more than letters apart,
+  and of two that are as good the shorter path comes first. The letters
+  are picked out in the list, which shows each file's name and then its
+  folder. A space separates words that may be anywhere in the path.
+  Up, Down, Page Up, Page Down, Ctrl+Home and Ctrl+End pick a file;
+  Enter or a click opens it, in the tab that has it or in a new one;
+  Esc or a click beside the opener closes it.
+- **Go to line.** Ctrl+G, or a colon and a number in the opener (`:120`),
+  goes to that line of the text in front; after the letters of a file
+  (`apprs:120`) it opens the file at that line. The line under the box
+  says where Enter will go, and for a number past the end, 0, or
+  anything that is not a number it says so there, in the colour of
+  warnings, and Enter changes nothing.
+- **What the opener leaves out.** `.git`; what the `.gitignore` files
+  name (in the folder, in the folders below it, and in those above it
+  up to the top of the repository) and the repository's `info/exclude`;
+  folders marked as caches by a `CACHEDIR.TAG`, as cargo marks
+  `target`. The line under the box says how much that was. The folder
+  is listed by a thread every time the opener is opened, and the list
+  from the last time is offered until the new one is complete.
+- **Script mode** has `opener` to print the opener, and `opener:text`
+  and `opener:N` to click into its box and on its files. `--timing`
+  says how long each listing of the folder took and how long looking
+  through the files for what was typed.
+- **Demo.** `demo/quick-open.sh`: a small project, then a folder of
+  20,038 files with 55,000 more in `target` and `.git`, with how long
+  listing and matching took, and 13 pictures in
+  `screenshots/quick-open/`. That folder is made by
+  `demo/quick-open/big-folder.sh` from files of its own: nothing in it
+  is copied from this repository's sources or its README, so its
+  pictures stay the same when those change.
 
 ### Changed
 
@@ -207,6 +387,65 @@ shown. A light and a dark theme, with colours the user can change.
   cursor is next to a bracket, which is now picked out with its partner.
   What the demos print is the same.
 
+- With the find bar open, Esc closes the bar; a selection is dropped by
+  the Esc after that.
+- The themes have 50 colours where they had 46: the marks of the find
+  bar, the hit the cursor is at with the line around it, and an option
+  that is on (`find-hit`, `current-find-hit`, `current-find-hit-edge`,
+  `find-option-on`). A theme file written before still works.
+- `--timing` also reports, after a search with the find bar, how long
+  the keys and the slices of the search took.
+- When find was added, none of the pictures of the older demos changed.
+- The find bar has an arrow at its left and a third option, "Regex".
+  What stands before its box moved a cell to the right, and the options
+  have their short names in a bar under 80 cells wide where it was 76.
+  The 16 pictures of `demo/find.sh` were taken again; no other picture
+  changed.
+- Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z used to do nothing while the find bar
+  had the keys. They now undo and redo in the text.
+- What `find` prints in a script names the third option (`regex off`)
+  and, with the second row, what the bar replaces with.
+- `--timing` also reports how long replacing every hit took, and which
+  line of the script the slowest command is on.
+- While a hit of a pattern was being looked for by one byte of its
+  start, a hit that began in the last few bytes of a stretch of text
+  copied out of the rope was lost: 20 of 120,000 in the 30 MB file, after
+  an undo. Found by the demo before it was by a test; there is a test
+  for it now.
+- A search for a pattern with no place to start in the text went through
+  all of it in one slice, 42 ms for 30 MB. It now stops at its budget.
+
+- Find in the whole folder used to read every file under the folder. It
+  now leaves out what the quick opener leaves out, unless "Ignored
+  files" is on: in a folder of 20,038 files beside 55,000 in `target`
+  and `.git`, a word takes 0.13 to 0.27 s where it took 0.46 to 0.63 s,
+  and in this repository 11 to 17 ms where it took 66 to 97 ms.
+- The quick opener's list and the search of the folder go through the
+  folder with the same code (`files::Walk`), where each had its own.
+  The opener lists what it listed before: the comparison with
+  `git ls-files` on 300 random folders was run again.
+- The results panel has a second row, and is 22 pixels higher at zoom 1.
+  Tab in its box used to go into the list; it now goes to the files box
+  and from there into the list, and Shift+Tab goes back. Down goes into
+  the list as before. What `results` prints in a script has a line more,
+  for the files box and its option. The 10 pictures of
+  `demo/find-in-folder.sh` were taken again, and that script presses
+  Down where it pressed Tab.
+- The settings file has a line for the files box when there is one to
+  remember. A file written before is read as it was.
+- `--timing` says of each search of the folder which files box and
+  option it was made with.
+- `demo/quick-open.sh` used to copy this repository's `README.md` and
+  `src/` into its big folder. Two of its pictures, which show that
+  README behind the opener, changed when the README grew by 18 lines:
+  the status line counts the lines and the scroll bar is drawn by them.
+  With a README of the 180 lines it had before, the program as it is now
+  draws both old pictures again, byte for byte. The folder is now made
+  from files that do not change, and the three pictures that show one
+  of them (10 to 12) were taken again; the lists in them are the same.
+- No picture of any other demo changed, and five runs of the three demos
+  of this round drew the same pictures every time.
+
 ### Known gaps
 
 `FEATURES.md` has the full list. The ones that matter most:
@@ -234,6 +473,39 @@ shown. A light and a dark theme, with colours the user can change.
   not coloured. A comment opened far up in a very big file, followed at
   once by a jump to its end, reads everything between before the next
   frame: about 60 ms for 15 MB, 1.4 s for 354 MB.
+- **Find and replace.** Patterns have no `\1`, no lookahead and no
+  named groups. A pattern that has to go over every character takes 0.2
+  to 1.3 s for 30 MB. One that finds short hits while reading far ahead
+  for longer ones that are not there (`a+b|a` over megabytes of `a` in
+  one line) reads that far again after every hit and does not get to its
+  end, though the window keeps answering. After a replace all in a long
+  file with its end in view, the next frame finds the colours again from
+  the first hit on: 92 ms for 30 MB. Replace does not keep case, does not
+  work within a selection or across files, and shows no preview. Nothing
+  in the scroll bar shows where the hits are. Only the tab in front is
+  searched. The bar's text cannot be selected in part and earlier
+  searches are not remembered. A hit takes 8 bytes of memory, of a
+  pattern 16, so one blank looked for in 30 MB takes 64 MB, and past 10
+  million hits the search stops and the count ends in `+`.
+- **Find in the whole folder.** What is ignored comes from git's files
+  only and cannot be set; "Ignored files" takes in all of it at once.
+  The files box is one for all folders, refuses the braces of other
+  programs, and does not make the walk through the folder shorter, only
+  the reading. The option beside it is not remembered. No replacing
+  across files. The
+  search starts at Enter and the list is not kept up to date after it.
+  At most 1,000 lines of a file are listed, and the search stops at
+  20,000 lines in all. A file is read whole, and one over 256 MB is left
+  out. A pattern that does not come to an end on one line of megabytes
+  (see above) holds up the files after it. The panel cannot be resized
+  and is not part of the session.
+- **Quick opener.** Every key looks through all the files again on the
+  window's thread: 1 to 14 ms with 20,000 files, 17 to 57 ms with
+  200,000. What it leaves out comes from git's files only and cannot be
+  set, and a file that git ignores cannot be opened from it: the opener
+  has no option to take those in, as find in the whole folder has, and
+  the file tree is the way to them. Nothing shows which files are open in a tab, and the files used
+  last do not come first. A line number takes no column.
 - **Themes.** The theme file is not watched: a change shows at the next
   switch or start. There are two themes and no more, and minicode does not
   follow the desktop's light or dark setting.

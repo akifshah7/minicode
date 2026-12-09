@@ -1,0 +1,9 @@
+# The start after demo/find-files/small.script, with the settings file
+# that run kept: the files box says what the folder was last searched
+# with, and the option beside it is off again.
+key ctrl+shift+f
+results 20 Ctrl+Shift+F
+type word
+key enter
+results 21 "word" and Enter
+screenshot screenshots/find-files/07-the-next-start.png

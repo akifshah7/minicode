@@ -12,7 +12,9 @@ use crate::colour::{Painted, SLICE_BYTES};
 use crate::document::Document;
 use crate::editor::{Editor, Fit, Motion, Pair, Place};
 use crate::event::{Button, Event, Key, Mods};
+use crate::find::{Query, ReplaceAll};
 use crate::font::{CELL_H, CELL_W, Font};
+use crate::regex::{self, Part};
 use crate::session::{Session, Tab};
 use crate::settings::Settings;
 use crate::syntax::{self, Lang};
@@ -20,6 +22,12 @@ use crate::theme::{self, Source, Theme, Which};
 use crate::tree::{Kind, Tree};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+mod opener;
+mod results;
+use opener::{OPENER_POLL_MS, Opener, draw_opener};
+use results::{Pen, Results, draw_results};
 
 pub trait Clipboard {
     fn get(&mut self) -> Option<String>;
@@ -64,6 +72,11 @@ pub struct Layout {
     pub vbar: Rect,
     pub hbar: Rect,
     pub corner: Rect,
+    /// The find bar, below the text; no height while it is closed.
+    pub find: Rect,
+    /// The results panel of find in the whole folder, below the find
+    /// bar and above the status line; no height while it is closed.
+    pub results: Rect,
     pub status: Rect,
 }
 
@@ -99,6 +112,14 @@ enum Drag {
     TreeBar {
         grab: i32,
     },
+    /// And for the one of the results panel.
+    ResultsBar {
+        grab: i32,
+    },
+    /// And for the one of the quick opener.
+    OpenerBar {
+        grab: i32,
+    },
 }
 
 /// Where one tab is in the window. With more tabs than fit, part or all of
@@ -110,17 +131,16 @@ pub struct TabSpot {
     pub close: Rect,
 }
 
-/// A file name being typed into the status line for Save As.
-struct Prompt {
+/// One line of text being typed, with a caret: the file name of Save As,
+/// and what the find bar looks for.
+#[derive(Default)]
+struct Field {
     text: String,
     /// Byte offset of the caret in `text`.
     caret: usize,
-    /// Enter was pressed on the name of a file that exists; pressing it
-    /// again replaces that file.
-    replace_armed: bool,
 }
 
-impl Prompt {
+impl Field {
     fn insert(&mut self, text: &str) {
         self.text.insert_str(self.caret, text);
         self.caret += text.len();
@@ -136,6 +156,127 @@ impl Prompt {
             self.caret - prev.map_or(0, char::len_utf8)
         }
     }
+
+    /// A key that moves the caret or takes a character out. Returns
+    /// whether `key` was one of those.
+    fn key(&mut self, key: Key) -> bool {
+        match key {
+            Key::Left => self.caret = self.step(false),
+            Key::Right => self.caret = self.step(true),
+            Key::Home => self.caret = 0,
+            Key::End => self.caret = self.text.len(),
+            Key::Backspace => {
+                let from = self.step(false);
+                self.text.replace_range(from..self.caret, "");
+                self.caret = from;
+            }
+            Key::Delete => {
+                let to = self.step(true);
+                self.text.replace_range(self.caret..to, "");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The first line of `text` without its control characters: what a
+    /// paste puts into a field, which holds one line.
+    fn one_line(text: &str) -> String {
+        let line = text.lines().next().unwrap_or("");
+        line.chars().filter(|c| !c.is_control()).collect()
+    }
+}
+
+/// A file name being typed into the status line for Save As.
+struct Prompt {
+    field: Field,
+    /// Enter was pressed on the name of a file that exists; pressing it
+    /// again replaces that file.
+    replace_armed: bool,
+}
+
+/// The find bar: what is looked for in the tab in front, and how.
+#[derive(Default)]
+struct Find {
+    /// The bar is on show, and what it finds is marked in the text.
+    shown: bool,
+    /// The keyboard is the bar's: what is typed goes into `field`.
+    focus: bool,
+    /// What is looked for.
+    field: Field,
+    /// What a hit is replaced with.
+    with: Field,
+    /// The bar has its second row, for replacing.
+    replacing: bool,
+    /// With `focus`: what is typed goes into `with`, not into `field`.
+    in_with: bool,
+    /// All of the box that has the keys is picked out, as after Ctrl+F:
+    /// what is typed next takes its place.
+    all: bool,
+    /// Capitals and small letters are told apart.
+    case: bool,
+    /// Only whole words are found.
+    word: bool,
+    /// What is looked for is a pattern (`regex.rs`), and `$1` in what
+    /// replaces a hit is what its first group took.
+    regex: bool,
+    /// Every hit is being replaced.
+    job: Option<AllJob>,
+    /// A hit to go to as soon as the search has got far enough to say
+    /// which one it is.
+    wanted: Option<Wanted>,
+    /// When the bar was last drawn with a search still going on, so that
+    /// the count is shown growing without a frame for every slice.
+    progress_ms: u64,
+}
+
+/// Replace all, under way. It is done in slices, as the search is, and
+/// goes into the text in one piece at its end; anything the user does
+/// before that stops it.
+enum AllJob {
+    /// The search has to get to the end of the text first.
+    Waits,
+    Runs(ReplaceAll),
+}
+
+#[derive(Clone, Copy)]
+enum Wanted {
+    /// The first hit that starts here or later, and past the last hit of
+    /// the text the first one.
+    From(usize),
+    /// The last hit that starts before here, and before the first hit of
+    /// the text the last one.
+    Before(usize),
+}
+
+/// Where the parts of the find bar are in the window.
+struct FindSpots {
+    /// The box the text looked for is typed into.
+    field: Rect,
+    /// Where the count of hits is written, and where its room ends.
+    count_x: i32,
+    count_end: i32,
+    case: Rect,
+    word: Rect,
+    regex: Rect,
+    /// What the three options are called: in full, or short in a narrow
+    /// bar.
+    case_label: &'static str,
+    word_label: &'static str,
+    regex_label: &'static str,
+    /// What stands before the box: nothing in a very narrow bar.
+    label: &'static str,
+    close: Rect,
+    /// The arrow that opens and closes the second row.
+    more: Rect,
+    /// The second row: the box for what a hit is replaced with, what
+    /// stands before it, and the two buttons. Of no size without it.
+    with: Rect,
+    with_label: &'static str,
+    one: Rect,
+    all: Rect,
+    one_label: &'static str,
+    all_label: &'static str,
 }
 
 /// What the last input left waiting for a second, confirming request.
@@ -147,6 +288,27 @@ struct Armed {
 
 const PROMPT_LABEL: &str = "Save as: ";
 const PROMPT_HINT: &str = "Enter saves, Esc cancels";
+const FIND_LABEL: &str = "Find";
+const REPLACE_LABEL: &str = "Replace";
+/// Cells of the find bar kept free for the count of hits, so that the
+/// box beside it does not change its width as the count does.
+const FIND_COUNT_CELLS: i32 = 18;
+/// The text the find bar looks for has a box of at most this many cells.
+/// With fewer than the second number left for it, the count gets only the
+/// room it needs, and the box what is left, down to the third.
+const FIND_FIELD_CELLS: (i32, i32, i32) = (40, 10, 6);
+/// A find bar of fewer cells than this has short names on its options,
+/// and one of fewer than the second number has no "Find" before its box.
+const FIND_WIDE_CELLS: (i32, i32) = (80, 44);
+/// How much text is searched right when the find bar asks for something,
+/// before the key that asked returns: all of a file of ordinary size.
+const FIND_FIRST_BYTES: usize = 256 * 1024;
+/// How much of the rest is searched at each `Tick`.
+const FIND_SLICE_BYTES: usize = 1024 * 1024;
+/// While a search is going on, the count in the bar is drawn this often.
+const FIND_PROGRESS_MS: u64 = 100;
+/// More selected text than this is not taken for what Ctrl+F looks for.
+const FIND_SEED_MOST: usize = 1000;
 /// Longer file names are cut to this many characters on their tab.
 const TAB_NAME_MAX: usize = 28;
 /// Width of the file tree in character cells, window permitting.
@@ -155,6 +317,9 @@ const TREE_CELLS: i32 = 28;
 const TREE_INDENT: i32 = 2;
 const BLINK_MS: u64 = 530;
 const AUTOSCROLL_MS: u64 = 50;
+/// While the folder is being searched, the window looks this often at
+/// what has been found so far.
+const RESULTS_POLL_MS: u64 = 25;
 const WHEEL_LINES: i32 = 3;
 const WHEEL_COLS: i32 = 6;
 const MAX_SCALE: i32 = 4;
@@ -187,6 +352,9 @@ pub struct App {
     /// Where the choice of theme is kept for the next start, if this run
     /// keeps it.
     settings_file: Option<PathBuf>,
+    /// The files box of find in the whole folder as the settings have
+    /// it: as it was when the folder was last searched.
+    kept_find_files: String,
     scale: i32,
     width: i32,
     height: i32,
@@ -212,6 +380,11 @@ pub struct App {
     /// Pixels by which the row of tabs is moved left, when they do not all fit.
     tab_scroll: i32,
     prompt: Option<Prompt>,
+    find: Find,
+    /// Find in the whole folder: its panel, and what was found.
+    results: Results,
+    /// The quick opener, and go to line.
+    opener: Opener,
     /// The file tree, if a folder was given to show.
     tree: Option<Tree>,
     tree_shown: bool,
@@ -296,6 +469,24 @@ fn draw_text(
     x
 }
 
+/// The triangle before a folder in the file tree, and before a file in
+/// the results panel: pointing down when what belongs to it is listed
+/// below it, right when it is not.
+fn draw_triangle(canvas: &mut Canvas, x: i32, y: i32, scale: i32, open: bool, color: u32) {
+    let rows = if open { 4 } else { 7i32 };
+    for r in 0..rows {
+        let (dx, dy, len) = if open {
+            (r, 7 + r, 7 - 2 * r)
+        } else {
+            (2, 5 + r, 4 - (3 - r).abs())
+        };
+        canvas.fill(
+            Rect::new(x + dx * scale, y + dy * scale, len * scale, scale),
+            color,
+        );
+    }
+}
+
 impl App {
     pub fn new(editor: Editor, clipboard: Box<dyn Clipboard>, width: i32, height: i32) -> App {
         let message = if editor.doc.is_new && editor.doc.path.is_some() {
@@ -316,6 +507,7 @@ impl App {
             themes_file: None,
             theme_source: Source::BuiltIn,
             settings_file: None,
+            kept_find_files: String::new(),
             scale: 1,
             width,
             height,
@@ -333,6 +525,9 @@ impl App {
             close_armed: false,
             tab_scroll: 0,
             prompt: None,
+            find: Find::default(),
+            results: Results::default(),
+            opener: Opener::default(),
             tree: None,
             tree_shown: false,
             tree_clicked: None,
@@ -474,7 +669,24 @@ impl App {
         let (x, w) = (panel_w, w - panel_w);
         let tabs = Rect::new(x, 0, w, (lh + 8).min(status.y));
         let body_y = tabs.bottom();
-        let body_h = status.y - body_y;
+        // The results panel takes its height off the bottom of the text,
+        // and above it the find bar its own: a row, or two with the one
+        // for replacing.
+        let results_h = if self.results.shown {
+            let room = status.y - body_y;
+            self.results_height(room).min(room)
+        } else {
+            0
+        };
+        let results = Rect::new(x, status.y - results_h, w, results_h);
+        let find_h = if self.find.shown {
+            let rows = 1 + i32::from(self.find.replacing);
+            (rows * (lh + 6) + 2).min(results.y - body_y)
+        } else {
+            0
+        };
+        let find = Rect::new(x, results.y - find_h, w, find_h);
+        let body_h = find.y - body_y;
 
         let digits = self.editor().doc.text.line_count().to_string().len().max(3) as i32;
         let gutter_w = ((digits + 2) * cw).min(w);
@@ -494,6 +706,8 @@ impl App {
             vbar: Rect::new(text.right(), body_y, vbar_w, text.h),
             hbar: Rect::new(text.x, text.bottom(), text.w, hbar_h),
             corner: Rect::new(text.right(), text.bottom(), vbar_w, hbar_h),
+            find,
+            results,
             status,
         }
     }
@@ -515,6 +729,7 @@ impl App {
         self.editor_mut().scroll_by(0, 0);
         self.reveal_tab();
         self.clamp_tree();
+        self.clamp_results();
         self.dirty = true;
     }
 
@@ -781,7 +996,8 @@ impl App {
     }
 
     pub fn pointer(&self) -> Pointer {
-        if self.layout().text.contains(self.mouse.0, self.mouse.1) {
+        let (x, y) = self.mouse;
+        if self.layout().text.contains(x, y) && !self.opener_at(x, y) {
             Pointer::Text
         } else {
             Pointer::Arrow
@@ -804,13 +1020,21 @@ impl App {
     /// How long the window may sleep before the next `Tick` is due; `None`
     /// when nothing happens until there is input.
     pub fn wait_ms(&self) -> Option<u64> {
-        if self.autoscrolling() {
+        let wait = if self.autoscrolling() {
             Some(AUTOSCROLL_MS)
         } else if self.blink {
             Some(BLINK_MS - self.now_ms.saturating_sub(self.last_input_ms) % BLINK_MS)
         } else {
             None
-        }
+        };
+        // The threads that search the folder and list its files do not
+        // wake the window; the window looks in on them.
+        let look = match (self.opener_listing(), self.folder_searching()) {
+            (true, _) => OPENER_POLL_MS,
+            (false, true) => RESULTS_POLL_MS,
+            (false, false) => return wait,
+        };
+        Some(wait.map_or(look, |ms| ms.min(look)))
     }
 
     pub fn needs_redraw(&self) -> bool {
@@ -823,11 +1047,28 @@ impl App {
         self.tabs.iter().map(|tab| tab.colours.read).sum()
     }
 
-    /// There is colouring left to do in the tab in front, which each
-    /// `Tick` does a slice of: the window should not sleep but come back
-    /// for the next slice as soon as it has looked for input.
+    /// There is colouring or searching left to do in the tab in front,
+    /// which each `Tick` does a slice of: the window should not sleep but
+    /// come back for the next slice as soon as it has looked for input.
     pub fn has_work(&self) -> bool {
-        self.editor().colours.pending()
+        self.editor().colours.pending() || self.searching()
+    }
+
+    /// The find bar's search has not been through the whole text yet, or
+    /// it is replacing every hit and has not done them all.
+    pub fn searching(&self) -> bool {
+        self.editor().found.pending() || self.find.job.is_some()
+    }
+
+    /// Every hit is being replaced, and the new text is not in place yet.
+    pub fn replacing(&self) -> bool {
+        self.find.job.is_some()
+    }
+
+    /// How many bytes of text the find bar's searches have read so far;
+    /// for timing reports.
+    pub fn find_read(&self) -> u64 {
+        self.tabs.iter().map(|tab| tab.found.read).sum()
     }
 
     fn caret_on(&self) -> bool {
@@ -853,12 +1094,19 @@ impl App {
 
     pub fn handle(&mut self, event: Event) {
         self.sync_view();
+        let at_tick = matches!(event, Event::Tick);
         match event {
             Event::Key { key, mods } => {
                 let armed = self.begin_input();
+                self.opener.clicked_shut = false;
                 if self.prompt.is_some() {
                     self.prompt_key(key, mods);
-                } else {
+                } else if self.opener.shown {
+                    self.opener_key(key, mods);
+                } else if !self.results_key(key, mods) && !self.find_key(key, mods) {
+                    // A key for the text: the cursor is where the user
+                    // puts it, not at a hit still being looked for.
+                    self.find.wanted = None;
                     self.key(key, mods, armed);
                 }
             }
@@ -869,9 +1117,15 @@ impl App {
                     _ if text.is_empty() => {}
                     Some(prompt) => {
                         prompt.replace_armed = false;
-                        prompt.insert(&text);
+                        prompt.field.insert(&text);
                     }
-                    None => self.editor_mut().type_text(&text),
+                    None if self.opener.shown => self.opener_type(&text),
+                    None if self.results.shown && self.results.focus => self.results_type(&text),
+                    None if self.find.shown && self.find.focus => self.find_type(&text),
+                    None => {
+                        self.find.wanted = None;
+                        self.editor_mut().type_text(&text);
+                    }
                 }
             }
             Event::MouseDown {
@@ -891,7 +1145,20 @@ impl App {
                     close: armed.close && clicks <= 1,
                     ..armed
                 };
+                // The opener is over everything else: a click on it is
+                // its own, and one beside it closes it and then does
+                // what it does without it. When a click on a row has
+                // opened a file, the second click of a double click
+                // does nothing.
+                let on_opener = self.opener_at(x, y);
+                let after_opener = std::mem::take(&mut self.opener.clicked_shut) && clicks > 1;
+                if self.opener.shown && !on_opener {
+                    self.close_opener(false);
+                }
                 match button {
+                    _ if after_opener => {}
+                    Button::Left if on_opener => self.opener_click(x, y, clicks),
+                    _ if on_opener => {}
                     Button::Left => self.mouse_down(x, y, clicks, mods, armed),
                     Button::Middle => {
                         if let Some((index, _)) = self.tab_at(x, y) {
@@ -914,6 +1181,8 @@ impl App {
             Event::Wheel { dx, dy, mods } => {
                 if mods.ctrl {
                     self.set_scale(self.scale + dy.signum());
+                } else if self.opener_at(self.mouse.0, self.mouse.1) {
+                    self.opener_wheel(dy);
                 } else if self.layout().panel.contains(self.mouse.0, self.mouse.1) {
                     // Over the file tree the wheel moves its rows.
                     if let Some(tree) = &mut self.tree {
@@ -921,6 +1190,8 @@ impl App {
                         tree.top = top.max(0) as usize;
                     }
                     self.clamp_tree();
+                } else if self.layout().results.contains(self.mouse.0, self.mouse.1) {
+                    self.results_wheel(dy);
                 } else if self.layout().tabs.contains(self.mouse.0, self.mouse.1) {
                     // Over the tab bar the wheel moves the row of tabs.
                     let by = (dx - dy) * WHEEL_COLS * self.cell_w();
@@ -939,6 +1210,7 @@ impl App {
                 self.editor_mut().scroll_by(0, 0);
                 self.reveal_tab();
                 self.clamp_tree();
+                self.clamp_results();
             }
             Event::Redraw => {}
             Event::Tick => {
@@ -947,12 +1219,20 @@ impl App {
                 // its colours ready. Nothing in view changes by it.
                 let ed = &mut self.tabs[self.active];
                 ed.colours.catch_up(&ed.doc, SLICE_BYTES);
+                // The find bar's search goes on in the same way.
+                let mut found_more = self.find_work();
+                // What the search of the folder has found since is taken
+                // from its thread.
+                found_more |= self.results_take(Duration::ZERO);
+                // And the files of the folder from the thread that
+                // lists them for the opener.
+                found_more |= self.opener_take(Duration::ZERO);
                 if self.autoscrolling()
                     && self.now_ms.saturating_sub(self.last_autoscroll_ms) >= AUTOSCROLL_MS
                 {
                     self.last_autoscroll_ms = self.now_ms;
                     self.mouse_drag(false);
-                } else if self.caret_on() == self.caret_drawn {
+                } else if !found_more && self.caret_on() == self.caret_drawn {
                     return;
                 }
             }
@@ -962,6 +1242,9 @@ impl App {
                 self.ask_to_quit(armed);
             }
         }
+        // Whatever this did to the text, the tabs or the find bar, the
+        // bar's search is of the text in front as it is now.
+        self.find_keep_up(at_tick);
         self.dirty = true;
     }
 
@@ -970,6 +1253,9 @@ impl App {
     fn begin_input(&mut self) -> Armed {
         self.last_input_ms = self.now_ms;
         self.message.clear();
+        if self.find.job.take().is_some() {
+            self.note("Replace all was stopped");
+        }
         Armed {
             quit: std::mem::take(&mut self.quit_armed),
             close: std::mem::take(&mut self.close_armed),
@@ -1012,11 +1298,13 @@ impl App {
             Key::Insert if ctrl => self.copy(),
             Key::Insert if shift => self.paste(),
             Key::Escape => ed.collapse(),
+            Key::F(3) => self.find_step(!shift),
             Key::Char('=' | '+') if ctrl => self.set_scale(self.scale + 1),
             Key::Char('-') if ctrl => self.set_scale(self.scale - 1),
             Key::Char('0') if ctrl => self.set_scale(1),
             Key::Char('s') if ctrl && shift => self.ask_save_as(),
             Key::Char('z') if ctrl && shift => self.redo(),
+            Key::Char('f') if ctrl && shift => self.open_results(),
             Key::Char('/') if ctrl => {
                 if !ed.toggle_comment() {
                     self.note("Plain text has no comments to make of these lines");
@@ -1032,6 +1320,10 @@ impl App {
                 'y' => self.redo(),
                 'n' => self.new_tab(),
                 'b' => self.toggle_tree(),
+                'f' => self.open_find(false),
+                'h' => self.open_find(true),
+                'p' => self.open_opener(false),
+                'g' => self.open_opener(true),
                 't' => self.switch_theme(),
                 'w' => self.close_tab(self.active, armed.close),
                 'q' => self.ask_to_quit(armed.quit),
@@ -1083,19 +1375,26 @@ impl App {
         self.dirty = true;
     }
 
+    /// Writes what is remembered from one run to the next where it is
+    /// kept, if this run keeps it.
+    fn keep_settings(&self) -> Result<(), String> {
+        match &self.settings_file {
+            Some(file) => Settings {
+                theme: self.which_theme,
+                find_files: self.kept_find_files.clone(),
+            }
+            .save(file),
+            None => Ok(()),
+        }
+    }
+
     /// Ctrl+T: the other theme. The theme file is read again for it, so
     /// that this is also how a change made to the file comes into the
     /// window, and the choice is kept for the next start at once.
     fn switch_theme(&mut self) {
         self.which_theme = self.which_theme.other();
         self.read_themes();
-        let kept = match &self.settings_file {
-            Some(file) => Settings {
-                theme: self.which_theme,
-            }
-            .save(file),
-            None => Ok(()),
-        };
+        let kept = self.keep_settings();
         let words = self.theme_line();
         if let Err(why) = kept {
             self.warn(format!("{words}. It will not be remembered: {why}"));
@@ -1126,6 +1425,10 @@ impl App {
         if index != self.active {
             // What is typed after coming back is a new step of undo.
             self.editor_mut().seal_undo();
+            // Only the tab in front is searched; the one that comes to
+            // the front is searched from its top.
+            self.editor_mut().found.clear();
+            self.find.wanted = None;
             self.active = index;
             self.drag = Drag::None;
             self.sync_view();
@@ -1164,6 +1467,7 @@ impl App {
             return;
         }
         self.tabs.remove(index);
+        self.find.wanted = None;
         if self.tabs.is_empty() {
             self.tabs.push(Editor::new(Document::empty()));
         }
@@ -1254,6 +1558,716 @@ impl App {
         }
     }
 
+    // ---- the find bar -----------------------------------------------------
+
+    /// What the find bar asks for in the tab in front: nothing while it
+    /// is closed or empty.
+    fn find_query(&self) -> Option<Query> {
+        let find = &self.find;
+        (find.shown && !find.field.text.is_empty()).then(|| Query {
+            text: find.field.text.clone(),
+            case: find.case,
+            word: find.word,
+            regex: find.regex,
+        })
+    }
+
+    /// Tells the search of the tab in front what the bar asks for, which
+    /// also brings it up to date with the text of the tab as it is now.
+    fn find_follow(&mut self) {
+        let query = self.find_query();
+        let ed = &mut self.tabs[self.active];
+        ed.found.set(&ed.doc.text, query.as_ref());
+    }
+
+    /// Searches up to `budget` more bytes, and goes to the hit that was
+    /// asked for if it is known by now.
+    fn find_search(&mut self, budget: usize) {
+        self.find_follow();
+        self.tabs[self.active].found.work(budget);
+        self.find_settle();
+    }
+
+    /// After every key and click: the search is of the text in front as
+    /// it is now, and the start of that text has been searched. For a
+    /// file of ordinary size that is all of it, so its hits are complete
+    /// before the next frame; the rest of a long one is left to `Tick`.
+    /// The same goes for replacing every hit, except at a `Tick`, which
+    /// has done its slice of that (`at_tick`).
+    fn find_keep_up(&mut self, at_tick: bool) {
+        self.find_follow();
+        if !at_tick {
+            self.replace_work(FIND_FIRST_BYTES);
+        }
+        let start = FIND_FIRST_BYTES.saturating_sub(self.editor().found.upto());
+        self.find_search(start);
+        // What is wrong with a pattern stands in the bar where the count
+        // would. If there is no room for all of it there, the status
+        // line has it too.
+        if self.message.is_empty()
+            && self.prompt.is_none()
+            && let Some(error) = self.editor().found.error()
+        {
+            let spots = self.find_spots(&self.layout());
+            let room = (spots.count_end - spots.count_x) / self.cell_w();
+            if error.chars().count() as i32 > room {
+                let error = error.to_string();
+                self.warn(error);
+            }
+        }
+    }
+
+    /// A slice of the search, or of replacing every hit, at a `Tick`.
+    /// Returns whether the window is to be drawn again for it: when it
+    /// has come to its end or has gone to a hit, and now and then to show
+    /// the count growing.
+    fn find_work(&mut self) -> bool {
+        if !self.searching() {
+            return false;
+        }
+        let before = self.editor().cursor();
+        self.find_search(FIND_SLICE_BYTES);
+        self.replace_work(FIND_SLICE_BYTES);
+        let due = self.now_ms.saturating_sub(self.find.progress_ms) >= FIND_PROGRESS_MS;
+        if due {
+            self.find.progress_ms = self.now_ms;
+        }
+        due || !self.searching() || self.editor().cursor() != before
+    }
+
+    /// Goes to the hit that is wanted, if the search has got far enough
+    /// to know which one that is: selects it and brings it into view.
+    fn find_settle(&mut self) {
+        let Some(wanted) = self.find.wanted else {
+            return;
+        };
+        let ed = &mut self.tabs[self.active];
+        let (hits, done) = (ed.found.hits(), !ed.found.pending());
+        let last = hits.len().checked_sub(1);
+        let hit = match wanted {
+            Wanted::From(from) => match hits.partition_point(|&hit| hit < from) {
+                index if index < hits.len() => Some(index),
+                // None from there on: round to the first of all.
+                _ if done => last.map(|_| 0),
+                _ => return,
+            },
+            Wanted::Before(before) => {
+                if !done && ed.found.upto() < before {
+                    return;
+                }
+                match hits.partition_point(|&hit| hit < before).checked_sub(1) {
+                    Some(index) => Some(index),
+                    // None before there: round to the last of all.
+                    None if done => last,
+                    None => return,
+                }
+            }
+        };
+        self.find.wanted = None;
+        if let Some(hit) = hit {
+            let range = ed.found.hit(hit);
+            ed.show(range);
+        }
+    }
+
+    /// The line the cursor is on is in view.
+    fn cursor_in_view(&self) -> bool {
+        let ed = self.editor();
+        let (line, _) = ed.line_col(ed.cursor().head);
+        line >= ed.top && line < ed.top + ed.rows
+    }
+
+    /// After the bar came, went or changed its height, which it takes
+    /// off the last lines of the view: the cursor is not left behind it
+    /// if it was in view before.
+    fn bar_resized(&mut self, in_view: bool) {
+        self.view_changed();
+        if in_view {
+            self.editor_mut().reveal_cursor();
+        }
+    }
+
+    /// Ctrl+F: opens the find bar, or goes back to it, with all of its
+    /// text picked out so that typing replaces it. What is selected in
+    /// the text, if it is within one line, is what the bar asks for.
+    /// Ctrl+H is the same with the row for replacing (`replace`).
+    fn open_find(&mut self, replace: bool) {
+        let ed = self.editor();
+        let range = ed.cursor().range();
+        // A hit that was gone to is selected too, but is no new question.
+        let is_hit = self.find.shown && ed.found.index_of(&range).is_some();
+        let seed = (!range.is_empty() && range.len() <= FIND_SEED_MOST && !is_hit)
+            .then(|| ed.doc.text.slice(range))
+            .filter(|text| !text.contains('\n'));
+        let in_view = self.cursor_in_view();
+        if let Some(text) = seed {
+            // As a pattern, what is selected is still what is looked for.
+            self.find.field.text = match self.find.regex {
+                true => regex::escape(&text),
+                false => text,
+            };
+        }
+        let was_shown = std::mem::replace(&mut self.find.shown, true);
+        let was_replacing = self.find.replacing;
+        self.find.replacing |= replace;
+        self.find.focus = true;
+        self.results.focus = false;
+        self.find.in_with = false;
+        self.find.field.caret = self.find.field.text.len();
+        self.find.all = !self.find.field.text.is_empty();
+        self.find.wanted = None;
+        self.drag = Drag::None;
+        if !was_shown || self.find.replacing != was_replacing {
+            self.bar_resized(in_view);
+        }
+    }
+
+    /// A click on the arrow at the left of the bar: the row for
+    /// replacing comes or goes.
+    fn toggle_replacing(&mut self) {
+        let in_view = self.cursor_in_view();
+        self.find.replacing = !self.find.replacing;
+        if std::mem::take(&mut self.find.in_with) {
+            self.find.all = false;
+        }
+        self.bar_resized(in_view);
+    }
+
+    /// Esc: closes the find bar and takes the marks off the text. What
+    /// is selected stays selected, and the bar keeps what it asked for
+    /// and what it replaced with until it is opened again.
+    fn close_find(&mut self) {
+        self.find.shown = false;
+        self.find.focus = false;
+        self.find.replacing = false;
+        self.find.in_with = false;
+        self.find.all = false;
+        self.find.wanted = None;
+        self.find.job = None;
+        for ed in &mut self.tabs {
+            ed.found.clear();
+        }
+        self.view_changed();
+    }
+
+    /// After the bar's text or one of its options changed: searches for
+    /// what it asks for now, and goes to the first hit from where the
+    /// cursor, or what is selected, starts. A hit that is selected and
+    /// still is one therefore stays, while more of it is typed.
+    fn find_changed(&mut self) {
+        let from = self.editor().cursor().start();
+        self.find.wanted = self.find_query().map(|_| Wanted::From(from));
+    }
+
+    /// The box of the bar that has the keys.
+    fn bar_field(&mut self) -> &mut Field {
+        match self.find.in_with {
+            true => &mut self.find.with,
+            false => &mut self.find.field,
+        }
+    }
+
+    /// After the text of that box changed. What a hit is replaced with
+    /// changes nothing about the hits.
+    fn bar_changed(&mut self) {
+        if !self.find.in_with {
+            self.find_changed();
+        }
+    }
+
+    /// Text typed into the bar.
+    fn find_type(&mut self, text: &str) {
+        let all = std::mem::take(&mut self.find.all);
+        let field = self.bar_field();
+        if all {
+            *field = Field::default();
+        }
+        field.insert(text);
+        self.bar_changed();
+    }
+
+    /// Enter, Shift+Enter, F3 and Shift+F3: goes to the next hit after
+    /// the cursor, or to the one before it, and round at the ends of
+    /// the text. F3 also brings back a bar that was closed.
+    fn find_step(&mut self, forward: bool) {
+        if !std::mem::replace(&mut self.find.shown, true) {
+            self.view_changed();
+        }
+        if self.find.field.text.is_empty() {
+            // Nothing to look for yet: the bar waits for it.
+            self.find.focus = true;
+            self.results.focus = false;
+            self.find.in_with = false;
+            return;
+        }
+        let ed = self.editor();
+        let cursor = ed.cursor();
+        // A hit without text that the cursor is at is not the next one.
+        let at_empty_hit = cursor.is_empty() && ed.found.index_of(&cursor.range()).is_some();
+        self.find.wanted = Some(if forward {
+            Wanted::From(cursor.end() + usize::from(at_empty_hit))
+        } else {
+            Wanted::Before(cursor.start())
+        });
+    }
+
+    /// What every hit is replaced with, as the bar has it: text as it
+    /// stands, or with a pattern, text in which `$1` is what the first
+    /// group took.
+    fn replace_parts(&self) -> Vec<Part> {
+        let ed = self.editor();
+        let with = ed.doc.clean_input(&self.find.with.text);
+        match self.find.regex {
+            true => regex::template(&with, ed.found.groups()),
+            false if with.is_empty() => Vec::new(),
+            false => vec![Part::Text(with.into_owned())],
+        }
+    }
+
+    /// Whether there is something to replace hits of: the bar asks for
+    /// something, and it can be read. If not, the status line says so,
+    /// unless the bar does already.
+    fn can_replace(&mut self) -> bool {
+        self.find_follow();
+        if self.find_query().is_none() {
+            self.note("Nothing to replace: the bar asks for nothing");
+            return false;
+        }
+        self.editor().found.error().is_none()
+    }
+
+    /// Enter in the box for replacing, or a click on "Replace": the hit
+    /// the cursor is at is replaced, as one step of undo, and the next
+    /// one is gone to. With the cursor somewhere else, it only goes to
+    /// the next hit, so that what is replaced has been seen first.
+    fn replace_one(&mut self) {
+        if !self.can_replace() {
+            return;
+        }
+        let parts = self.replace_parts();
+        let ed = &mut self.tabs[self.active];
+        let range = ed.cursor().range();
+        let Some(index) = ed.found.index_of(&range) else {
+            return self.find_step(true);
+        };
+        let with = ed.found.replacement(index, &parts);
+        // After a hit without text, the next one starts a character on.
+        let on = match range.is_empty() {
+            true => ed.doc.text.char_at(range.start).map_or(1, char::len_utf8),
+            false => 0,
+        };
+        ed.replace(range, &with);
+        self.find.wanted = Some(Wanted::From(ed.cursor().head + on));
+    }
+
+    /// Ctrl+Alt+Enter, or a click on "Replace all": every hit is
+    /// replaced, and one Ctrl+Z takes all of it back.
+    fn replace_all(&mut self) {
+        if !self.find.replacing {
+            // What the hits would be replaced with is not on show.
+            return self.open_find(true);
+        }
+        if self.can_replace() {
+            self.find.wanted = None;
+            self.find.job = Some(AllJob::Waits);
+        }
+    }
+
+    /// Goes on with replacing every hit, for about as long as a search
+    /// of `budget` bytes takes: first the search has to be through the
+    /// text, then the new text is put together a slice at a time, and
+    /// when it is whole it takes the place of the old one in one edit.
+    fn replace_work(&mut self, budget: usize) {
+        let parts = match self.find.job {
+            Some(AllJob::Waits) if !self.editor().found.pending() => self.replace_parts(),
+            Some(AllJob::Runs(_)) => Vec::new(),
+            _ => return,
+        };
+        let ed = &mut self.tabs[self.active];
+        let Some(job) = &mut self.find.job else {
+            return;
+        };
+        if let AllJob::Waits = job {
+            if ed.found.hits().is_empty() {
+                self.find.job = None;
+                return self.note("Nothing to replace");
+            }
+            *job = AllJob::Runs(ed.found.replace_all(parts, ed.cursor().head));
+        }
+        let AllJob::Runs(run) = job else {
+            return;
+        };
+        match ed.found.replace_more(run, budget) {
+            Some(false) => {}
+            Some(true) => {
+                let more = match ed.found.cut_short() {
+                    true => "; there may be more",
+                    false => "",
+                };
+                if let Some(AllJob::Runs(run)) = self.find.job.take()
+                    && let Some((text, caret, count)) = ed.found.replaced(run)
+                {
+                    ed.replace_text(text, caret);
+                    let places = if count == 1 { "place" } else { "places" };
+                    self.note(format!(
+                        "Replaced in {} {places}{more}",
+                        grouped(count as u64)
+                    ));
+                }
+            }
+            None => {
+                self.find.job = None;
+                self.note("Replace all was stopped");
+            }
+        }
+    }
+
+    /// A key pressed while the find bar is open. Returns whether the bar
+    /// took it; if not, it is a key like any other.
+    fn find_key(&mut self, key: Key, mods: Mods) -> bool {
+        if !self.find.shown {
+            return false;
+        }
+        let (ctrl, shift, alt) = (mods.ctrl, mods.shift, mods.alt);
+        // These work wherever the keyboard is.
+        match key {
+            Key::Escape => self.close_find(),
+            Key::F(3) => self.find_step(!shift),
+            Key::Char('c') if alt && !ctrl => {
+                self.find.case = !self.find.case;
+                self.find_changed();
+            }
+            Key::Char('w') if alt && !ctrl => {
+                self.find.word = !self.find.word;
+                self.find_changed();
+            }
+            Key::Char('r') if alt && !ctrl => {
+                self.find.regex = !self.find.regex;
+                self.find_changed();
+            }
+            Key::Enter if ctrl && alt => self.replace_all(),
+            _ if !self.find.focus => return false,
+            // From here on the keyboard is the bar's.
+            _ if alt => {}
+            Key::Enter if self.find.in_with && !shift => self.replace_one(),
+            Key::Enter => self.find_step(!shift),
+            // From one box to the other, with all of its text picked out.
+            Key::Tab if !ctrl && self.find.replacing => {
+                self.find.in_with = !self.find.in_with;
+                let field = self.bar_field();
+                field.caret = field.text.len();
+                self.find.all = !self.bar_field().text.is_empty();
+            }
+            Key::Char('a') if ctrl && !shift => {
+                self.find.all = !self.bar_field().text.is_empty();
+            }
+            Key::Char('v') if ctrl && !shift => self.find_paste(),
+            Key::Insert if shift && !ctrl => self.find_paste(),
+            // What works on the window and its tabs, not on the text, is
+            // not the bar's to take. Nor are undo and redo: what was
+            // replaced from here is taken back from here.
+            Key::Char(
+                's' | 'w' | 'q' | 'n' | 'b' | 't' | 'f' | 'h' | 'p' | 'g' | 'z' | 'y' | '=' | '+'
+                | '-' | '0',
+            )
+            | Key::Tab
+                if ctrl =>
+            {
+                return false;
+            }
+            Key::Left | Key::Right | Key::Home | Key::End if !ctrl => {
+                let all = std::mem::take(&mut self.find.all);
+                let field = self.bar_field();
+                if all {
+                    // Out of all the text, to one end of it.
+                    let to_start = matches!(key, Key::Left | Key::Home);
+                    field.caret = if to_start { 0 } else { field.text.len() };
+                } else {
+                    field.key(key);
+                }
+            }
+            Key::Backspace | Key::Delete if !ctrl => {
+                let all = std::mem::take(&mut self.find.all);
+                let field = self.bar_field();
+                if all {
+                    *field = Field::default();
+                } else {
+                    field.key(key);
+                }
+                self.bar_changed();
+            }
+            // Nothing else reaches the text while the bar has the keys.
+            _ => {}
+        }
+        true
+    }
+
+    /// Ctrl+V in the bar: the first line of the clipboard.
+    fn find_paste(&mut self) {
+        let text = self.clipboard.get().unwrap_or_else(|| self.copied.clone());
+        let line = Field::one_line(&text);
+        if !line.is_empty() {
+            self.find_type(&line);
+        }
+    }
+
+    /// Where the parts of the find bar are.
+    fn find_spots(&self, lay: &Layout) -> FindSpots {
+        let (cw, lh) = (self.cell_w(), self.line_h());
+        let bar = lay.find;
+        let replacing = self.find.replacing;
+        // Boxes stand clear of the edges of their row by three pixels.
+        let row_h = (lh + 8).min(bar.h);
+        let (top, height) = (bar.y + 3, (row_h - 6).max(0));
+        let cells = bar.w / cw;
+        let wide = cells >= FIND_WIDE_CELLS.0;
+        let (case_label, word_label, regex_label) = match wide {
+            true => ("Match case", "Whole word", "Regex"),
+            false => ("Aa", "Word", ".*"),
+        };
+        let (label, with_label) = match cells >= FIND_WIDE_CELLS.1 {
+            true => (FIND_LABEL, REPLACE_LABEL),
+            false => ("", ""),
+        };
+        // From the left: the arrow, then what the box is called; with
+        // both rows, as wide as the longer of the two names. A very
+        // narrow bar has neither.
+        let named = match replacing {
+            true => label.len().max(with_label.len()),
+            false => label.len(),
+        } as i32;
+        let more = Rect::new(bar.x, bar.y, 2 * cw * i32::from(named > 0), row_h);
+        let field_x = bar.x + cw + (named + 2 * i32::from(named > 0)) * cw;
+        // From the right: the cross, the three options, the count; the
+        // box for the text gets what is left.
+        let close = Rect::new(bar.right() - 3 * cw, bar.y, 3 * cw, row_h);
+        let boxed = |right: i32, top: i32, label: &str| {
+            let w = (label.len() as i32 + 2) * cw;
+            Rect::new(right - w, top, w, height)
+        };
+        let regex = boxed(close.x, top, regex_label);
+        let word = boxed(regex.x - cw, top, word_label);
+        let case = boxed(word.x - cw, top, case_label);
+        // Cells for the box and the count, with one between them and one
+        // after them.
+        let room = (case.x - field_x) / cw - 2;
+        let (most, easy, least) = FIND_FIELD_CELLS;
+        let count_cells = if room >= easy + FIND_COUNT_CELLS {
+            FIND_COUNT_CELLS
+        } else {
+            let needed = self.find_count().0.chars().count() as i32;
+            needed.min(room - least).max(0)
+        };
+        let field_cells = (room - count_cells).clamp(least, most);
+        let field = Rect::new(field_x, top, field_cells * cw, height);
+        // The second row: a box as wide as the first, then the buttons.
+        let (one_label, all_label) = match wide {
+            true => ("Replace", "Replace all"),
+            false => ("One", "All"),
+        };
+        let none = Rect::new(bar.x, bar.y, 0, 0);
+        let (with, one, all) = match replacing {
+            true => {
+                let second = top + lh + 6;
+                let with = Rect::new(field_x, second, field.w, height);
+                let after = |left: i32, label: &str| {
+                    let right = left + (label.len() as i32 + 2) * cw;
+                    boxed(right, second, label)
+                };
+                let one = after(with.right() + cw, one_label);
+                (with, one, after(one.right() + cw, all_label))
+            }
+            false => (none, none, none),
+        };
+        FindSpots {
+            field,
+            count_x: field.right() + cw,
+            count_end: case.x - cw,
+            case,
+            word,
+            regex,
+            case_label,
+            word_label,
+            regex_label,
+            label,
+            close,
+            more,
+            with,
+            with_label,
+            one,
+            all,
+            one_label,
+            all_label,
+        }
+    }
+
+    /// How many characters of the text of a box of the bar are out of
+    /// it on the left, so that the caret is in it.
+    fn field_shift(&self, field: &Field, boxed: Rect) -> usize {
+        let room = (boxed.w / self.cell_w()).max(2) as usize - 1;
+        let typed = &field.text[..field.caret];
+        (typed.chars().count() + 1).saturating_sub(room)
+    }
+
+    /// A click in the find bar: on an option, a button, the arrow or the
+    /// cross, or into one of the two texts, where it puts the caret. All
+    /// but the last two give the bar the keys.
+    fn find_click(&mut self, x: i32, y: i32, clicks: u8) {
+        let spots = self.find_spots(&self.layout());
+        if spots.close.contains(x, y) {
+            return self.close_find();
+        }
+        if spots.more.contains(x, y) {
+            return self.toggle_replacing();
+        }
+        self.find.focus = true;
+        self.results.focus = false;
+        if spots.case.contains(x, y) {
+            self.find.case = !self.find.case;
+            self.find_changed();
+        } else if spots.word.contains(x, y) {
+            self.find.word = !self.find.word;
+            self.find_changed();
+        } else if spots.regex.contains(x, y) {
+            self.find.regex = !self.find.regex;
+            self.find_changed();
+        } else if spots.one.contains(x, y) {
+            self.replace_one();
+        } else if spots.all.contains(x, y) {
+            self.replace_all();
+        } else {
+            let (boxed, in_with) = match spots.with.contains(x, y) {
+                true => (spots.with, true),
+                false if spots.field.contains(x, y) => (spots.field, false),
+                false => return,
+            };
+            self.find.in_with = in_with;
+            // The nearest gap between two characters.
+            let cw = self.cell_w();
+            let typed = match in_with {
+                true => &self.find.with,
+                false => &self.find.field,
+            };
+            let shift = self.field_shift(typed, boxed) as i32;
+            let cell = (x - boxed.x).max(0) / cw + shift;
+            let field = self.bar_field();
+            let chars = field.text.char_indices().map(|(at, _)| at);
+            field.caret = chars
+                .chain([field.text.len()])
+                .nth(cell as usize)
+                .unwrap_or(field.text.len());
+            // A double click picks out all of it.
+            self.find.all = clicks >= 2 && !self.bar_field().text.is_empty();
+        }
+    }
+
+    /// Where to click on a part of the find bar, for scripts: `case`,
+    /// `word`, `regex`, `close`, `text`, `more`, and with the row for
+    /// replacing `replace`, `one` and `all`.
+    pub fn find_pixel(&self, part: &str) -> Option<(i32, i32)> {
+        if !self.find.shown {
+            return None;
+        }
+        let spots = self.find_spots(&self.layout());
+        let rect = match part {
+            "case" => spots.case,
+            "word" => spots.word,
+            "regex" => spots.regex,
+            "close" => spots.close,
+            "text" => spots.field,
+            "more" => spots.more,
+            "replace" => spots.with,
+            "one" => spots.one,
+            "all" => spots.all,
+            _ => return None,
+        };
+        (rect.w > 0).then_some((rect.x + rect.w / 2, rect.y + rect.h / 2))
+    }
+
+    /// What the bar says about the hits: which one the cursor is at and
+    /// how many there are, or what is wrong with the pattern, and whether
+    /// that is to be read as a warning.
+    fn find_count(&self) -> (String, bool) {
+        let ed = self.editor();
+        if self.find.field.text.is_empty() {
+            return (String::new(), false);
+        }
+        if let Some(error) = ed.found.error() {
+            return (error.to_string(), true);
+        }
+        let (count, searching) = (ed.found.hits().len() as u64, ed.found.pending());
+        if let Some(job) = &self.find.job {
+            let done = match job {
+                AllJob::Runs(run) => run.done() as u64,
+                AllJob::Waits => 0,
+            };
+            return (format!("Replacing {}%", done * 100 / count.max(1)), false);
+        }
+        // While the search goes on there may be more, and so there may
+        // when it stopped at the most hits it keeps.
+        let more = if searching || ed.found.cut_short() {
+            "+"
+        } else {
+            ""
+        };
+        match ed.found.index_of(&ed.cursor().range()) {
+            Some(index) => (
+                format!("{} of {}{more}", grouped(index as u64 + 1), grouped(count)),
+                false,
+            ),
+            None if count == 0 && searching => ("Searching".to_string(), false),
+            None if count == 0 => ("No results".to_string(), true),
+            None if count == 1 && more.is_empty() => ("1 result".to_string(), false),
+            None => (format!("{}{more} results", grouped(count)), false),
+        }
+    }
+
+    /// The find bar in words, for scripts: what it asks for, what it
+    /// found or what is wrong with it, its options, how many hits are
+    /// marked in the lines in view, what it replaces with if that row is
+    /// there, and whether the keys go to it or to the text.
+    pub fn find_line(&mut self) -> String {
+        if !self.find.shown {
+            return "the find bar is closed".to_string();
+        }
+        self.find_keep_up(false);
+        let (count, _) = self.find_count();
+        let on = |on: bool| if on { "on" } else { "off" };
+        let ed = &mut self.tabs[self.active];
+        // The lines in view, without the break that ends the last one.
+        let text = &ed.doc.text;
+        let below = ed.top + ed.rows;
+        let end = match below < text.line_count() {
+            true => text.line_to_byte(below) - 1,
+            false => text.len(),
+        };
+        let mut marked = Vec::new();
+        ed.found
+            .hits_in(text.line_to_byte(ed.top)..end, &mut marked);
+        let with = match self.find.replacing {
+            true => format!("replace with {:?}  |  ", self.find.with.text),
+            false => String::new(),
+        };
+        format!(
+            "Find {:?}: {}  |  match case {}, whole word {}, regex {}  |  {} marked in view  |  {with}keys go to the {}",
+            self.find.field.text,
+            if count.is_empty() {
+                "nothing asked for"
+            } else {
+                &count
+            },
+            on(self.find.case),
+            on(self.find.word),
+            on(self.find.regex),
+            marked.len(),
+            match (self.find.focus, self.find.in_with) {
+                (true, true) => "replace box",
+                (true, false) => "bar",
+                (false, _) => "text",
+            },
+        )
+    }
+
     // ---- the file name prompt ---------------------------------------------
 
     /// Asks in the status line for a file name to save the active tab
@@ -1264,8 +2278,10 @@ impl App {
             None => String::new(),
         };
         self.prompt = Some(Prompt {
-            caret: text.len(),
-            text,
+            field: Field {
+                caret: text.len(),
+                text,
+            },
             replace_armed: false,
         });
         self.drag = Drag::None;
@@ -1285,27 +2301,14 @@ impl App {
         match key {
             Key::Escape => self.prompt = None,
             Key::Enter => self.save_as(replace_armed),
-            Key::Left => prompt.caret = prompt.step(false),
-            Key::Right => prompt.caret = prompt.step(true),
-            Key::Home => prompt.caret = 0,
-            Key::End => prompt.caret = prompt.text.len(),
-            Key::Backspace => {
-                let from = prompt.step(false);
-                prompt.text.replace_range(from..prompt.caret, "");
-                prompt.caret = from;
-            }
-            Key::Delete => {
-                let to = prompt.step(true);
-                prompt.text.replace_range(prompt.caret..to, "");
-            }
             _ if paste => {
                 let text = self.clipboard.get().unwrap_or_else(|| self.copied.clone());
                 // A file name is one line.
-                let line = text.lines().next().unwrap_or("");
-                let clean: String = line.chars().filter(|c| !c.is_control()).collect();
-                prompt.insert(&clean);
+                prompt.field.insert(&Field::one_line(&text));
             }
-            _ => {}
+            _ => {
+                prompt.field.key(key);
+            }
         }
     }
 
@@ -1316,7 +2319,7 @@ impl App {
         let Some(prompt) = &self.prompt else {
             return;
         };
-        let typed = prompt.text.trim().to_string();
+        let typed = prompt.field.text.trim().to_string();
         if typed.is_empty() {
             self.warn("Type a file name first, or press Esc to cancel");
             return;
@@ -1482,6 +2485,10 @@ impl App {
             }
         } else if lay.tabs.contains(x, y) {
             // The empty part of the tab bar.
+        } else if lay.find.contains(x, y) {
+            self.find_click(x, y, clicks);
+        } else if lay.results.contains(x, y) {
+            self.results_click(x, y, clicks);
         } else if let Some(bar) = self.tree_bar().filter(|bar| bar.contains(x, y)) {
             let (fit, rows, top) = match &self.tree {
                 Some(tree) => (self.tree_fit(), tree.rows.len(), tree.top),
@@ -1533,6 +2540,11 @@ impl App {
                 self.drag = Drag::HBar { grab: at - off };
             }
         } else if lay.text.contains(x, y) || (lay.gutter.contains(x, y) && y < lay.text.bottom()) {
+            // The keyboard goes with the click: to the text, also while
+            // the find bar and the results panel stay open.
+            self.find.focus = false;
+            self.results.focus = false;
+            self.find.wanted = None;
             // A click on a line number selects the whole line.
             let unit = match clicks {
                 _ if x < lay.text.x => Unit::Line,
@@ -1598,6 +2610,8 @@ impl App {
                     tree.top = thumb_to_pos(bar.h, fit, tree.rows.len(), y - bar.y - grab);
                 }
             }
+            Drag::ResultsBar { grab } => self.results_drag(grab, y),
+            Drag::OpenerBar { grab } => self.opener_drag(grab, y),
         }
     }
 
@@ -1672,7 +2686,7 @@ impl App {
             } else {
                 &self.message
             };
-            format!("{PROMPT_LABEL}{}  |  {words}", prompt.text)
+            format!("{PROMPT_LABEL}{}  |  {words}", prompt.field.text)
         } else if self.message.is_empty() {
             format!("{name}  |  {right}")
         } else {
@@ -1759,9 +2773,33 @@ impl App {
 
     /// Draws the whole window into `canvas`.
     pub fn render(&mut self) {
+        self.draw_window();
+        // The opener is drawn last, over what is under it.
+        if self.opener.shown {
+            let view = self.opener_view(&self.layout());
+            let pen = Pen {
+                canvas: &mut self.canvas,
+                font: &self.font,
+                theme: &self.theme,
+                scale: self.scale,
+                mouse: self.mouse,
+                caret_on: self.caret_drawn,
+            };
+            draw_opener(pen, &self.opener, &view);
+        }
+    }
+
+    /// Draws everything but the opener.
+    fn draw_window(&mut self) {
         self.sync_view();
         self.editor_mut().scroll_by(0, 0);
+        // The hits are those of the text as it is now.
+        self.find_follow();
         let lay = self.layout();
+        let bar_spots = self.find_spots(&lay);
+        let (find_count, find_alarm) = self.find_count();
+        let find_shift = self.field_shift(&self.find.field, bar_spots.field) as i32;
+        let with_shift = self.field_shift(&self.find.with, bar_spots.with) as i32;
         let (cw, lh, scale) = (self.cell_w(), self.line_h(), self.scale);
         let caret_on = self.caret_on();
         self.caret_drawn = caret_on;
@@ -1780,6 +2818,7 @@ impl App {
         let tree_fit = self.tree_fit();
         let held_tree = matches!(self.drag, Drag::TreeBar { .. });
         let shown_tree = self.tree_shown;
+        let results_view = self.results.shown.then(|| self.results_view(&lay));
         let App {
             canvas,
             tabs,
@@ -1792,6 +2831,9 @@ impl App {
             mouse,
             tree,
             painted,
+            find,
+            results,
+            opener,
             ..
         } = self;
 
@@ -1835,19 +2877,7 @@ impl App {
                 let x = list.x + cw / 2 + row.depth as i32 * TREE_INDENT * cw;
                 let color = match row.kind {
                     Kind::Folder { open } => {
-                        // Pointing down when open, right when closed.
-                        let rows = if open { 4 } else { 7i32 };
-                        for r in 0..rows {
-                            let (dx, dy, len) = if open {
-                                (r, 7 + r, 7 - 2 * r)
-                            } else {
-                                (2, 5 + r, 4 - (3 - r).abs())
-                            };
-                            canvas.fill(
-                                Rect::new(x + dx * scale, y + dy * scale, len * scale, scale),
-                                theme.tab_fg,
-                            );
-                        }
+                        draw_triangle(canvas, x, y, scale, open, theme.tab_fg);
                         theme.fg
                     }
                     Kind::File => theme.fg,
@@ -1999,6 +3029,28 @@ impl App {
             .colours
             .paint(&editor.doc, top, shown_rows, &wide, painted);
 
+        // Where the find bar's text occurs in the lines in view, and which
+        // of those hits the cursor is at: the one that is selected.
+        // Of a very long line, again, only those in the part in view.
+        let mut marks = Vec::new();
+        for line in top..line_count.min(top + shown_rows) {
+            let range = text.line_range(line);
+            let part = match wide.iter().find(|(long, _)| *long == line) {
+                Some((_, part)) => range.start + part.start..range.end.min(range.start + part.end),
+                None => range,
+            };
+            editor.found.hits_in(part, &mut marks);
+        }
+        // A hit without text is a line before the character it is at,
+        // thicker for the one the cursor is at, drawn like a cursor on
+        // top of the text: where each is, and whether it is that one.
+        let mut thin: Vec<(i32, i32, bool)> = Vec::new();
+        let current = editor
+            .found
+            .index_of(&cursor.range())
+            .map(|_| cursor.start());
+        let mut mark = 0;
+
         let mut widest = editor.widest;
         for row in 0..shown_rows {
             let line = top + row;
@@ -2027,6 +3079,36 @@ impl App {
                                 Rect::new(x_of(col), y, width as i32 * cw, lh),
                                 theme.selection,
                             );
+                        }
+                        // The marks come in order, as the text does.
+                        while marks.get(mark).is_some_and(|hit| {
+                            hit.end <= at && !(hit.is_empty() && hit.start == at)
+                        }) {
+                            mark += 1;
+                        }
+                        if let Some(hit) = marks.get(mark).filter(|hit| hit.start <= at) {
+                            let cell = Rect::new(x_of(col), y, width as i32 * cw, lh);
+                            if hit.is_empty() {
+                                thin.push((cell.x, y, current == Some(hit.start)));
+                                mark += 1;
+                            } else if current == Some(hit.start) {
+                                // With a line around the whole hit: along
+                                // every cell, and down its two ends.
+                                let first = (at == hit.start) as i32;
+                                let last = (at + ch.len_utf8() == hit.end) as i32;
+                                canvas.fill(cell, theme.find_current_edge);
+                                canvas.fill(
+                                    Rect::new(
+                                        cell.x + first * scale,
+                                        y + scale,
+                                        cell.w - (first + last) * scale,
+                                        lh - 2 * scale,
+                                    ),
+                                    theme.find_current,
+                                );
+                            } else {
+                                canvas.fill(cell, theme.find_hit);
+                            }
                         }
                         if let Some(pair) = pair
                             && (at == pair.at || Some(at) == pair.partner)
@@ -2082,13 +3164,42 @@ impl App {
                 if range.end < text.len() && is_selected(range.end) && col >= left {
                     canvas.fill(Rect::new(x_of(col), y, cw, lh), theme.selection);
                 }
+                // So does a line break that is part of a hit, and a hit
+                // without text at the end of the line is a line there.
+                while marks.get(mark).is_some_and(|hit| {
+                    hit.end <= range.end && !(hit.is_empty() && hit.start == range.end)
+                }) {
+                    mark += 1;
+                }
+                if let Some(hit) = marks.get(mark).filter(|hit| hit.start <= range.end)
+                    && col >= left
+                {
+                    if hit.is_empty() {
+                        thin.push((x_of(col), y, current == Some(hit.start)));
+                        mark += 1;
+                    } else {
+                        let ground = match current == Some(hit.start) {
+                            true => theme.find_current,
+                            false => theme.find_hit,
+                        };
+                        canvas.fill(Rect::new(x_of(col), y, cw, lh), ground);
+                    }
+                }
             }
         }
         editor.widest = widest;
+        for (x, y, current) in thin {
+            let w = if current { 2 * scale + 1 } else { scale + 1 };
+            canvas.fill(Rect::new(x - 1, y, w, lh), theme.find_current_edge);
+        }
 
         // Cursors: a bar in the gap before the character. While a file name
-        // is being typed the only cursor shown is the one in the prompt.
-        if caret_on && prompt.is_none() {
+        // is being typed the only cursor shown is the one in the prompt,
+        // and while the find bar or the results panel has the keys, the
+        // one there.
+        let find_has_keys = find.shown && find.focus && prompt.is_none() && !opener.shown;
+        let results_have_keys = results_view.as_ref().is_some_and(|view| view.has_keys);
+        if caret_on && prompt.is_none() && !find_has_keys && !results_have_keys && !opener.shown {
             for sel in &editor.sels {
                 let (line, col) = if *sel == cursor {
                     (cursor_line, cursor_col)
@@ -2135,6 +3246,183 @@ impl App {
             );
         }
 
+        // The find bar: an arrow for its second row, the text looked for
+        // in a box, the count of hits or what is wrong with the pattern,
+        // the three options and a cross to close it; in the second row
+        // what a hit is replaced with, and the two buttons.
+        if find.shown {
+            let bar = lay.find;
+            canvas.fill(bar, theme.status_bg);
+            canvas.fill(Rect::new(bar.x, bar.y, bar.w, 1), theme.status_edge);
+            canvas.set_clip(bar);
+            let text_y = |boxed: Rect| boxed.y + (boxed.h - lh) / 2;
+            let inside = |rect: Rect| Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2);
+            let cells = |text: &str| text.chars().count() as i32;
+            let first_y = text_y(bar_spots.field);
+            // The arrow points down while the second row is there.
+            let arrow = if find.replacing { 'v' } else { '>' };
+            if bar_spots.more.contains(mouse.0, mouse.1) {
+                canvas.fill(
+                    Rect::new(bar.x + 2, bar_spots.field.y, 2 * cw - 4, bar_spots.field.h),
+                    theme.tab_hover,
+                );
+            }
+            if bar_spots.more.w > 0 {
+                canvas.glyph(
+                    font.glyph(arrow),
+                    bar.x + cw / 2,
+                    first_y,
+                    scale,
+                    theme.tab_fg,
+                );
+            }
+            // The two boxes. The one the keys go to has the accent's
+            // colour around it, and the caret.
+            let boxes = [
+                (
+                    bar_spots.field,
+                    bar_spots.label,
+                    &find.field,
+                    find_shift,
+                    false,
+                ),
+                (
+                    bar_spots.with,
+                    bar_spots.with_label,
+                    &find.with,
+                    with_shift,
+                    true,
+                ),
+            ];
+            for (boxed, label, field, shift, is_with) in boxes {
+                if boxed.w <= 0 {
+                    continue;
+                }
+                let y = text_y(boxed);
+                draw_text(
+                    canvas,
+                    font,
+                    scale,
+                    bar.x + 2 * cw,
+                    y,
+                    label,
+                    theme.status_fg,
+                );
+                let has_keys = find_has_keys && find.in_with == is_with;
+                let edge = if has_keys {
+                    theme.tab_accent
+                } else {
+                    theme.tab_edge
+                };
+                canvas.fill(boxed, edge);
+                canvas.fill(inside(boxed), theme.bg);
+                canvas.set_clip(inside(boxed).intersect(bar));
+                let x = boxed.x + cw / 2 - shift * cw;
+                if find.all && has_keys {
+                    let all = Rect::new(x, y, cells(&field.text) * cw, lh);
+                    canvas.fill(all, theme.selection);
+                }
+                draw_text(canvas, font, scale, x, y, &field.text, theme.fg);
+                if has_keys && caret_on {
+                    let before = cells(&field.text[..field.caret]);
+                    canvas.fill(
+                        Rect::new(x + before * cw - 1, y, scale + 1, lh),
+                        theme.caret,
+                    );
+                }
+                canvas.set_clip(bar);
+            }
+            let count_w = bar_spots.count_end - bar_spots.count_x;
+            canvas.set_clip(Rect::new(bar_spots.count_x, bar.y, count_w, bar.h));
+            let color = if find_alarm {
+                theme.status_alarm
+            } else {
+                theme.status_fg
+            };
+            draw_text(
+                canvas,
+                font,
+                scale,
+                bar_spots.count_x,
+                first_y,
+                &cut_to(&find_count, (count_w / cw).max(0) as usize),
+                color,
+            );
+            canvas.set_clip(bar);
+            // Options are lit while they are on; buttons only under the
+            // mouse.
+            for (rect, label, on) in [
+                (bar_spots.case, bar_spots.case_label, find.case),
+                (bar_spots.word, bar_spots.word_label, find.word),
+                (bar_spots.regex, bar_spots.regex_label, find.regex),
+            ] {
+                let (edge, ground, color) = if on {
+                    (theme.tab_accent, theme.find_on, theme.fg)
+                } else {
+                    (theme.tab_edge, theme.status_bg, theme.tab_fg)
+                };
+                canvas.fill(rect, edge);
+                canvas.fill(inside(rect), ground);
+                draw_text(canvas, font, scale, rect.x + cw, text_y(rect), label, color);
+            }
+            for (rect, label) in [
+                (bar_spots.one, bar_spots.one_label),
+                (bar_spots.all, bar_spots.all_label),
+            ] {
+                if rect.w <= 0 {
+                    continue;
+                }
+                let ground = if rect.contains(mouse.0, mouse.1) {
+                    theme.tab_hover
+                } else {
+                    theme.status_bg
+                };
+                canvas.fill(rect, theme.tab_edge);
+                canvas.fill(inside(rect), ground);
+                draw_text(
+                    canvas,
+                    font,
+                    scale,
+                    rect.x + cw,
+                    text_y(rect),
+                    label,
+                    theme.fg,
+                );
+            }
+            let cross = bar_spots.close;
+            if cross.contains(mouse.0, mouse.1) {
+                canvas.fill(
+                    Rect::new(
+                        cross.x + cw / 2,
+                        bar_spots.field.y,
+                        2 * cw,
+                        bar_spots.field.h,
+                    ),
+                    theme.tab_hover,
+                );
+            }
+            canvas.glyph(
+                font.glyph('x'),
+                cross.x + cw,
+                first_y - scale,
+                scale,
+                theme.tab_fg,
+            );
+            canvas.reset_clip();
+        }
+
+        if let Some(view) = &results_view {
+            let pen = Pen {
+                canvas: &mut *canvas,
+                font: &*font,
+                theme: &*theme,
+                scale,
+                mouse: *mouse,
+                caret_on,
+            };
+            draw_results(pen, results, view);
+        }
+
         // Status line: file and messages on the left, position on the right.
         canvas.fill(lay.status, theme.status_bg);
         canvas.fill(
@@ -2151,7 +3439,7 @@ impl App {
         if let Some(prompt) = prompt {
             // A file name being typed has the line to itself, with what to
             // press, or what went wrong, at the right end.
-            let asked = format!("{PROMPT_LABEL}{}", prompt.text);
+            let asked = format!("{PROMPT_LABEL}{}", prompt.field.text);
             let (words, words_color) = if message.is_empty() {
                 (PROMPT_HINT, theme.gutter_fg)
             } else {
@@ -2178,7 +3466,8 @@ impl App {
                 draw_text(canvas, font, scale, x, text_y, words, words_color);
             }
             // A name longer than the line is shown up to the caret.
-            let caret_cell = PROMPT_LABEL.len() + prompt.text[..prompt.caret].chars().count();
+            let typed = &prompt.field.text[..prompt.field.caret];
+            let caret_cell = PROMPT_LABEL.len() + typed.chars().count();
             let shift = (caret_cell + 1).saturating_sub(room);
             canvas.set_clip(Rect::new(
                 cw - 1,
@@ -3845,7 +5134,11 @@ mod tests {
     fn ask_save_as(app: &mut App, name: &str) {
         key(app, Key::Char('s'), CTRL_SHIFT);
         key(app, Key::End, NONE);
-        while app.prompt.as_ref().is_some_and(|p| !p.text.is_empty()) {
+        while app
+            .prompt
+            .as_ref()
+            .is_some_and(|p| !p.field.text.is_empty())
+        {
             key(app, Key::Backspace, NONE);
         }
         typed(app, name);
@@ -3928,7 +5221,7 @@ mod tests {
         let mut app = app("text");
         app.clipboard.set("pasted\nsecond line");
         key(&mut app, Key::Char('s'), CTRL);
-        let name = |app: &App| app.prompt.as_ref().unwrap().text.clone();
+        let name = |app: &App| app.prompt.as_ref().unwrap().field.text.clone();
         typed(&mut app, "néw.txt");
         key(&mut app, Key::Home, NONE);
         key(&mut app, Key::Delete, NONE);
@@ -4867,7 +6160,7 @@ mod tests {
         keys(&mut app, "name");
         press_key(&mut app, UNDO);
         press_key(&mut app, REDO);
-        assert_eq!(app.prompt.as_ref().unwrap().text, "name");
+        assert_eq!(app.prompt.as_ref().unwrap().field.text, "name");
         assert!(text(&app).ends_with("the end"));
         key(&mut app, Key::Escape, NONE);
         press_key(&mut app, UNDO);
@@ -5307,7 +6600,10 @@ mod tests {
         // The choice is kept at once, not when the window closes.
         assert_eq!(
             Settings::load(&settings),
-            Ok(Settings { theme: Which::Dark })
+            Ok(Settings {
+                theme: Which::Dark,
+                ..Settings::default()
+            })
         );
 
         // The file is changed while the window is open: the next switch,
@@ -5394,5 +6690,1337 @@ mod tests {
             status.contains("Dark theme, built in. It will not be remembered: "),
             "{status}"
         );
+    }
+
+    // ---- the find bar -----------------------------------------------------
+
+    const FIND: (Key, Mods) = (Key::Char('f'), CTRL);
+    const ALT: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+
+    const TOTALS: &str = "let total = 0;\nfor n in list {\n    total += n; // Total so far\n}\n\
+                          print(total, subtotal);\n";
+
+    /// Where the find bar's hits are, each as line and column from 1.
+    fn hits(app: &App) -> Vec<(usize, usize)> {
+        let ed = app.editor();
+        let place = |&hit: &usize| {
+            let (line, col) = ed.line_col(hit);
+            (line + 1, col + 1)
+        };
+        ed.found.hits().iter().map(place).collect()
+    }
+
+    /// What the bar says about its hits.
+    fn count(app: &mut App) -> String {
+        app.find_count().0
+    }
+
+    /// Where what is selected starts, as line and column from 1.
+    fn selected_at(app: &App) -> (usize, usize) {
+        let (line, col) = app.editor().line_col(app.editor().cursor().start());
+        (line + 1, col + 1)
+    }
+
+    /// How many character cells of the text area hold pixels of `color`.
+    fn cells_of(app: &App, color: u32) -> usize {
+        let ed = app.editor();
+        let cells =
+            (0..ed.rows as i32).flat_map(|line| (0..ed.cols as i32).map(move |c| (line, c)));
+        cells
+            .filter(|&(line, col)| cell_colors(app, line, col, [color])[0] > 0)
+            .count()
+    }
+
+    fn find_query_of(app: &App) -> String {
+        app.find.field.text.clone()
+    }
+
+    #[test]
+    fn ctrl_f_opens_a_bar_that_marks_every_hit_and_goes_to_the_first_from_the_cursor() {
+        let mut app = app(TOTALS);
+        click(&mut app, 2, 1);
+        assert_eq!((app.layout().find.h, app.editor().rows), (0, 22));
+        press_key(&mut app, FIND);
+        // The bar takes its height off the bottom of the text.
+        let lay = app.layout();
+        assert_eq!(lay.find, Rect::new(0, 378, 640, 24));
+        assert_eq!((lay.hbar.bottom(), lay.gutter.bottom()), (378, 378));
+        assert_eq!(app.editor().rows, 21);
+        assert_eq!(
+            app.find_line(),
+            "Find \"\": nothing asked for  |  match case off, whole word off, regex off  |  \
+             0 marked in view  |  keys go to the bar"
+        );
+
+        // What is typed goes into the bar, not into the text.
+        keys(&mut app, "total");
+        assert_eq!(text(&app), TOTALS);
+        assert_eq!(hits(&app), [(1, 5), (3, 5), (3, 20), (5, 7), (5, 17)]);
+        // The first hit from where the cursor was is selected.
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((3, 5), "total")
+        );
+        assert_eq!(
+            app.find_line(),
+            "Find \"total\": 2 of 5  |  match case off, whole word off, regex off  |  \
+             5 marked in view  |  keys go to the bar"
+        );
+        assert!(!app.has_work());
+
+        // Every hit is marked, and the one the cursor is at differently.
+        app.render();
+        let theme = Theme::light();
+        assert_eq!(cells_of(&app, theme.find_hit), 4 * 5);
+        assert_eq!(cells_of(&app, theme.find_current), 5);
+        assert_eq!(cells_of(&app, theme.find_current_edge), 5);
+        assert!(cell_colors(&app, 0, 4, [theme.find_hit])[0] > 80);
+        assert_eq!(cell_colors(&app, 0, 3, [theme.find_hit])[0], 0);
+        assert_eq!(cell_colors(&app, 0, 9, [theme.find_hit])[0], 0);
+        assert!(cell_colors(&app, 2, 4, [theme.find_current])[0] > 60);
+        assert!(cell_colors(&app, 2, 19, [theme.find_hit])[0] > 80, "Total");
+        assert!(
+            cell_colors(&app, 4, 16, [theme.find_hit])[0] > 80,
+            "subtotal"
+        );
+        // The text is still in its colour on the marks.
+        assert!(cell_colors(&app, 0, 4, [theme.fg])[0] > 0);
+        // The only cursor on show is the one in the bar.
+        assert_eq!(count_color(&app, lay.text, theme.caret), 0);
+        assert_eq!(count_color(&app, lay.find, theme.caret), 2 * 16);
+    }
+
+    #[test]
+    fn enter_and_shift_enter_step_through_the_hits_and_round_the_ends() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, FIND);
+        keys(&mut app, "total");
+        let mut seen = vec![(selected_at(&app), count(&mut app))];
+        for (step, mods) in [
+            (Key::Enter, NONE),
+            (Key::Enter, NONE),
+            (Key::Enter, NONE),
+            (Key::Enter, NONE),
+            (Key::Enter, NONE),
+            (Key::Enter, SHIFT),
+            (Key::Enter, SHIFT),
+            (Key::F(3), NONE),
+            (Key::F(3), SHIFT),
+        ] {
+            key(&mut app, step, mods);
+            seen.push((selected_at(&app), count(&mut app)));
+            assert_eq!(selection(&app).to_lowercase(), "total");
+        }
+        let expected = [
+            ((1, 5), "1 of 5"),
+            ((3, 5), "2 of 5"),
+            ((3, 20), "3 of 5"),
+            ((5, 7), "4 of 5"),
+            ((5, 17), "5 of 5"),
+            // Past the last hit, the first again; and back before it.
+            ((1, 5), "1 of 5"),
+            ((5, 17), "5 of 5"),
+            ((5, 7), "4 of 5"),
+            ((5, 17), "5 of 5"),
+            ((5, 7), "4 of 5"),
+        ];
+        let seen: Vec<((usize, usize), &str)> = seen
+            .iter()
+            .map(|(at, count)| (*at, count.as_str()))
+            .collect();
+        assert_eq!(seen, expected);
+        assert_eq!(text(&app), TOTALS);
+
+        // From a cursor that is at no hit: the next one after it, or the
+        // last one before it.
+        click(&mut app, 3, 12);
+        assert_eq!(count(&mut app), "5 results");
+        key(&mut app, Key::F(3), NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 20), "3 of 5")
+        );
+        click(&mut app, 3, 12);
+        key(&mut app, Key::F(3), SHIFT);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 5), "2 of 5")
+        );
+    }
+
+    #[test]
+    fn a_hit_out_of_view_is_brought_to_the_middle_of_it() {
+        let mut lines: Vec<String> = (1..=300).map(|n| format!("line {n}")).collect();
+        lines[149] = format!("{}here it is", " ".repeat(200));
+        lines[155] = "and here".to_string();
+        let mut app = app(&lines.join("\n"));
+        press_key(&mut app, FIND);
+        keys(&mut app, "here");
+        // Line 150 with ten lines above it, and far enough to the right
+        // to show the hit with the four columns kept clear beside it.
+        let ed = app.editor();
+        assert_eq!((selected_at(&app), ed.top + 1), ((150, 201), 140));
+        assert_eq!(ed.left, 204 + 4 + 1 - ed.cols);
+        // The next one is in view already: nothing moves up or down, and
+        // the view goes back to the start of the lines.
+        key(&mut app, Key::Enter, NONE);
+        let ed = app.editor();
+        assert_eq!((selected_at(&app), ed.top + 1, ed.left), ((156, 5), 140, 0));
+        // Round to the first again, which is still in view.
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!((selected_at(&app), app.editor().top + 1), ((150, 201), 140));
+        app.render();
+        let (x, _) = app.cell_to_pixel(150, 201).expect("the hit is in view");
+        assert!(x < app.layout().text.right());
+    }
+
+    #[test]
+    fn match_case_and_whole_word_are_switched_by_key_and_by_click() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, FIND);
+        keys(&mut app, "total");
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 7), "4 of 5")
+        );
+
+        // Alt+C: `Total` is no hit any more. The hit the cursor is at
+        // still is one, and stays.
+        key(&mut app, Key::Char('c'), ALT);
+        assert_eq!(hits(&app), [(1, 5), (3, 5), (5, 7), (5, 17)]);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 7), "3 of 4")
+        );
+        // A click on "Whole word": not the one in `subtotal`.
+        let (x, y) = app.find_pixel("word").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(hits(&app), [(1, 5), (3, 5), (5, 7)]);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 7), "3 of 3")
+        );
+        assert_eq!(
+            app.find_line(),
+            "Find \"total\": 3 of 3  |  match case on, whole word on, regex off  |  \
+             3 marked in view  |  keys go to the bar"
+        );
+        // Both are drawn as switched on, and neither when they are off.
+        app.render();
+        let theme = Theme::light();
+        let lay = app.layout();
+        let spots = app.find_spots(&lay);
+        assert!(count_color(&app, spots.case, theme.find_on) > 500);
+        assert!(count_color(&app, spots.word, theme.find_on) > 500);
+        let (x, y) = app.find_pixel("case").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        key(&mut app, Key::Char('w'), ALT);
+        app.render();
+        assert_eq!(count_color(&app, lay.find, theme.find_on), 0);
+        assert_eq!(hits(&app).len(), 5);
+
+        // When the hit the cursor is at stops being one, the next one is
+        // gone to: here, round to the first.
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 17), "5 of 5")
+        );
+        key(&mut app, Key::Char('w'), ALT);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 5), "1 of 4")
+        );
+        assert_eq!(hits(&app), [(1, 5), (3, 5), (3, 20), (5, 7)]);
+        // The options are not typed into the bar or the text.
+        assert_eq!(
+            (find_query_of(&app).as_str(), text(&app).as_str()),
+            ("total", TOTALS)
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_there_gives_no_results_and_moves_nothing() {
+        let mut app = app(TOTALS);
+        click(&mut app, 4, 1);
+        press_key(&mut app, FIND);
+        keys(&mut app, "tot");
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 7), "4 of 5")
+        );
+        keys(&mut app, "em");
+        assert_eq!(count(&mut app), "No results");
+        assert!(app.find_count().1, "said as a warning");
+        assert_eq!(
+            app.find_line(),
+            "Find \"totem\": No results  |  match case off, whole word off, regex off  |  \
+             0 marked in view  |  keys go to the bar"
+        );
+        // What was selected stays selected, and the view where it was.
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((5, 7), "tot")
+        );
+        app.render();
+        let theme = Theme::light();
+        let lay = app.layout();
+        assert_eq!(cells_of(&app, theme.find_hit), 0);
+        assert_eq!(cells_of(&app, theme.find_current), 0);
+        assert!(count_color(&app, lay.find, theme.status_alarm) > 50);
+        // Enter finds nothing to go to either.
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Enter, SHIFT);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 7), "No results")
+        );
+        assert_eq!(text(&app), TOTALS);
+
+        // Taken back to text that is there, the hits are there again.
+        key(&mut app, Key::Backspace, NONE);
+        key(&mut app, Key::Backspace, NONE);
+        assert_eq!(count(&mut app), "4 of 5");
+        app.render();
+        assert_eq!(count_color(&app, lay.find, theme.status_alarm), 0);
+        // An empty bar asks for nothing and says nothing.
+        key(&mut app, Key::Char('a'), CTRL);
+        key(&mut app, Key::Delete, NONE);
+        assert_eq!(
+            (find_query_of(&app).as_str(), count(&mut app).as_str()),
+            ("", "")
+        );
+        app.render();
+        assert_eq!(
+            cells_of(&app, theme.find_hit) + cells_of(&app, theme.find_current),
+            0
+        );
+    }
+
+    #[test]
+    fn esc_closes_the_bar_which_remembers_what_it_asked_for() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, FIND);
+        keys(&mut app, "total");
+        key(&mut app, Key::Char('c'), ALT);
+        key(&mut app, Key::Escape, NONE);
+        // The bar and the marks are gone; the hit stays selected.
+        assert_eq!((app.layout().find.h, app.editor().rows), (0, 22));
+        assert_eq!(app.find_line(), "the find bar is closed");
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((1, 5), "total")
+        );
+        app.render();
+        let theme = Theme::light();
+        assert_eq!(
+            cells_of(&app, theme.find_hit) + cells_of(&app, theme.find_current),
+            0
+        );
+        assert!(app.editor().found.hits().is_empty() && !app.has_work());
+        // A second Esc is the one that drops the selection.
+        key(&mut app, Key::Escape, NONE);
+        assert_eq!(selection(&app), "");
+        // The keys are the text's again.
+        keys(&mut app, "s");
+        assert!(text(&app).starts_with("let totals = 0;"));
+        press_key(&mut app, UNDO);
+
+        // Opened again, the bar has the same text and options, and the
+        // text is picked out: typing takes its place.
+        press_key(&mut app, FIND);
+        assert_eq!(
+            app.find_line(),
+            "Find \"total\": 4 results  |  match case on, whole word off, regex off  |  \
+             4 marked in view  |  keys go to the bar"
+        );
+        app.render();
+        assert!(count_color(&app, app.layout().find, theme.selection) > 5 * 8 * 10);
+        keys(&mut app, "n");
+        assert_eq!(find_query_of(&app), "n");
+        // F3 opens a closed bar too, and goes on from the cursor, which
+        // stays in the text.
+        key(&mut app, Key::Escape, NONE);
+        key(&mut app, Key::Escape, NONE);
+        key(&mut app, Key::F(3), NONE);
+        assert_eq!(
+            app.find_line(),
+            "Find \"n\": 2 of 4  |  match case on, whole word off, regex off  |  \
+             4 marked in view  |  keys go to the text"
+        );
+    }
+
+    #[test]
+    fn what_is_selected_is_what_ctrl_f_asks_for() {
+        let mut app = app(TOTALS);
+        press(&mut app, 3, 6, 2, NONE);
+        release(&mut app);
+        assert_eq!(selection(&app), "total");
+        press_key(&mut app, FIND);
+        assert_eq!(
+            app.find_line(),
+            "Find \"total\": 2 of 5  |  match case off, whole word off, regex off  |  \
+             5 marked in view  |  keys go to the bar"
+        );
+        // More than a line is not asked for: the bar keeps what it had.
+        click(&mut app, 1, 1);
+        key(&mut app, Key::Down, SHIFT);
+        press_key(&mut app, FIND);
+        assert_eq!(find_query_of(&app), "total");
+        assert_eq!(selection(&app), "let total = 0;\n");
+        // Nor is the hit the cursor is at, which is only selected
+        // because it was gone to: `Total`, found without regard to case.
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(selection(&app), "Total");
+        let at = app.cell_to_pixel(1, 1).unwrap();
+        click_at(&mut app, at, Button::Right);
+        press_key(&mut app, FIND);
+        assert_eq!(find_query_of(&app), "total");
+        assert_eq!(count(&mut app), "3 of 5");
+    }
+
+    #[test]
+    fn the_text_can_be_edited_while_the_bar_is_open_and_the_hits_follow() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, FIND);
+        keys(&mut app, "total");
+        // A click in the text takes the keys there; the bar stays.
+        click(&mut app, 4, 2);
+        assert_eq!(
+            app.find_line(),
+            "Find \"total\": 5 results  |  match case off, whole word off, regex off  |  \
+             5 marked in view  |  keys go to the text"
+        );
+        app.render();
+        let theme = Theme::light();
+        let lay = app.layout();
+        assert_eq!(count_color(&app, lay.find, theme.caret), 0);
+        assert_eq!(count_color(&app, lay.text, theme.caret), 2 * 16);
+        assert_eq!(cells_of(&app, theme.find_hit), 5 * 5);
+
+        keys(&mut app, " // totals");
+        assert_eq!(count(&mut app), "6 results");
+        assert_eq!(
+            hits(&app),
+            [(1, 5), (3, 5), (3, 20), (4, 6), (5, 7), (5, 17)]
+        );
+        app.render();
+        assert_eq!(cells_of(&app, theme.find_hit), 6 * 5);
+        // A hit that is typed into is one no longer.
+        click(&mut app, 1, 7);
+        keys(&mut app, "-");
+        assert_eq!(hits(&app), [(3, 5), (3, 20), (4, 6), (5, 7), (5, 17)]);
+        press_key(&mut app, UNDO);
+        press_key(&mut app, UNDO);
+        assert_eq!(
+            (text(&app).as_str(), count(&mut app).as_str()),
+            (TOTALS, "5 results")
+        );
+        // F3 steps from the text, where Enter is a line break.
+        key(&mut app, Key::F(3), NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 7), "4 of 5")
+        );
+        // What is typed over a hit takes its place.
+        keys(&mut app, "sum");
+        assert_eq!(count(&mut app), "4 results");
+        assert!(text(&app).ends_with("print(sum, subtotal);\n"));
+
+        // A click in the bar gives it the keys back, with the caret
+        // where the click was: between `to` and `tal`.
+        let spots = app.find_spots(&lay);
+        click_at(
+            &mut app,
+            (spots.field.x + 4 + 2 * 8 + 3, spots.field.y + 5),
+            Button::Left,
+        );
+        keys(&mut app, "-");
+        assert_eq!(find_query_of(&app), "to-tal");
+        assert!(text(&app).ends_with("print(sum, subtotal);\n"));
+        assert_eq!(
+            app.find_line(),
+            "Find \"to-tal\": No results  |  match case off, whole word off, regex off  |  \
+             0 marked in view  |  keys go to the bar"
+        );
+    }
+
+    #[test]
+    fn the_bar_is_typed_into_like_a_line_and_keeps_other_keys_from_the_text() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, FIND);
+        keys(&mut app, "abc");
+        key(&mut app, Key::Left, NONE);
+        key(&mut app, Key::Backspace, NONE);
+        assert_eq!(find_query_of(&app), "ac");
+        key(&mut app, Key::Home, NONE);
+        key(&mut app, Key::Delete, NONE);
+        key(&mut app, Key::End, NONE);
+        keys(&mut app, "d");
+        assert_eq!(find_query_of(&app), "cd");
+        // Ctrl+A picks out all of it, and typing or a paste replaces it;
+        // of a paste, the first line.
+        key(&mut app, Key::Char('a'), CTRL);
+        keys(&mut app, "x");
+        assert_eq!(find_query_of(&app), "x");
+        app.clipboard.set("to\ttal\nmore");
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(find_query_of(&app), "xtotal");
+        // An arrow key leaves all of it for one of its ends.
+        key(&mut app, Key::Char('a'), CTRL);
+        key(&mut app, Key::Left, NONE);
+        key(&mut app, Key::Delete, NONE);
+        // (The cursor went to the first `a` when that was typed.)
+        assert_eq!(find_query_of(&app), "total");
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 5), "2 of 5")
+        );
+
+        // Keys that edit the text or move its cursor do nothing here.
+        let before = app.editor().cursor();
+        for (k, mods) in [
+            (Key::Up, NONE),
+            (Key::Down, SHIFT),
+            (Key::PageDown, NONE),
+            (Key::Tab, NONE),
+            (Key::Char('z'), CTRL),
+            (Key::Char('x'), CTRL),
+            (Key::Char('/'), CTRL),
+            (Key::End, CTRL),
+        ] {
+            key(&mut app, k, mods);
+        }
+        assert_eq!(
+            (text(&app).as_str(), app.editor().cursor()),
+            (TOTALS, before)
+        );
+        assert_eq!(find_query_of(&app), "total");
+        // Keys that work on the window still do.
+        key(&mut app, Key::Char('t'), CTRL);
+        assert!(app.theme_line().starts_with("Dark theme"));
+        key(&mut app, Key::Char('n'), CTRL);
+        assert_eq!(app.tabs.len(), 2);
+    }
+
+    #[test]
+    fn the_bar_searches_the_tab_in_front() {
+        let mut app = app_with(&["a.txt", "b.txt"]);
+        app.tabs[0] = named("a.txt", "one two one\n");
+        app.tabs[1] = named("b.txt", "two; two\ntwo\n");
+        press_key(&mut app, FIND);
+        keys(&mut app, "two");
+        assert_eq!(count(&mut app), "1 of 1");
+        // The other tab has its own hits, and its cursor is where it was.
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!(app.active, 1);
+        assert_eq!(
+            app.find_line(),
+            "Find \"two\": 3 results  |  match case off, whole word off, regex off  |  \
+             3 marked in view  |  keys go to the bar"
+        );
+        assert!(app.tabs[0].found.hits().is_empty());
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 6), "2 of 3")
+        );
+        // Back in the first, the hit that was gone to is still selected.
+        click_tab(&mut app, 1);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 5), "1 of 1")
+        );
+        app.render();
+        assert_eq!(cells_of(&app, Theme::light().find_current), 3);
+        // A tab that is closed leaves the bar to the one that follows.
+        key(&mut app, Key::Char('w'), CTRL);
+        assert_eq!((app.tabs.len(), count(&mut app).as_str()), (1, "2 of 3"));
+    }
+
+    #[test]
+    fn a_long_text_is_searched_a_slice_at_a_time() {
+        let mut lines: Vec<String> = (1..=150_000)
+            .map(|n| format!("an ordinary line, number {n}"))
+            .collect();
+        lines[99].push_str(" with a needle in it");
+        lines[149_990].push_str(" with a Needle in it");
+        let mut app = app(&lines.join("\n"));
+        let size = app.editor().doc.text.len();
+        assert!(size > 4 * FIND_SLICE_BYTES);
+        key(&mut app, Key::End, CTRL);
+        press_key(&mut app, FIND);
+        typed(&mut app, "needle");
+        // The key returns with only the start of the text searched: one
+        // hit so far, and the one to go to is not known yet.
+        assert!(app.searching() && app.has_work());
+        assert_eq!(app.editor().found.upto(), FIND_FIRST_BYTES);
+        assert_eq!(count(&mut app), "1+ results");
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((150_000, 32), "")
+        );
+        // The lines in view show their hit all the same.
+        app.render();
+        let theme = Theme::light();
+        assert_eq!(cells_of(&app, theme.find_hit), 6);
+        assert!(app.find_line().contains("1+ results  |"));
+        assert!(app.find_line().contains("1 marked in view"));
+
+        // Each `Tick` searches another slice.
+        let mut slices = 0;
+        while app.searching() {
+            let before = app.editor().found.upto();
+            app.handle(Event::Tick);
+            slices += 1;
+            assert!(app.editor().found.upto() - before <= FIND_SLICE_BYTES + 64 * 1024);
+        }
+        assert_eq!(slices, size.div_ceil(FIND_SLICE_BYTES));
+        // Now the hit is known: none after the cursor, so the first.
+        assert_eq!(hits(&app), [(100, 37), (149_991, 40)]);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((100, 37), "1 of 2")
+        );
+        assert_eq!(app.editor().top + 1, 90);
+        assert!(!app.has_work());
+
+        // Backwards from the first hit is the last, known at once, since
+        // the search is done; an edit does not start it again.
+        key(&mut app, Key::Enter, SHIFT);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((149_991, 40), "2 of 2")
+        );
+        click(&mut app, 149_995, 1);
+        keys(&mut app, "needles ");
+        assert_eq!(count(&mut app), "3 results");
+        assert!(!app.searching());
+
+        // A click in the text while a hit is still being looked for is
+        // not overruled when the hit turns up.
+        key(&mut app, Key::Home, CTRL);
+        press_key(&mut app, FIND);
+        typed(&mut app, "number 149000");
+        assert!(app.searching());
+        click(&mut app, 3, 4);
+        while app.searching() {
+            app.handle(Event::Tick);
+        }
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 4), "1 result")
+        );
+    }
+
+    #[test]
+    fn a_narrow_bar_keeps_room_for_the_count() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, FIND);
+        keys(&mut app, "total");
+        // Wide enough for everything: the options by their full names,
+        // and room for a long count whatever the count is.
+        let spots = app.find_spots(&app.layout());
+        assert_eq!((spots.label, spots.case_label), ("Find", "Match case"));
+        assert_eq!(spots.count_end - spots.count_x, 18 * 8);
+        assert_eq!(spots.field.w, 17 * 8);
+        // Narrower: short names, and the box gives way to the count.
+        app.handle(Event::Resize { w: 360, h: 300 });
+        let spots = app.find_spots(&app.layout());
+        assert_eq!(
+            (
+                spots.label,
+                spots.case_label,
+                spots.word_label,
+                spots.regex_label
+            ),
+            ("Find", "Aa", "Word", ".*")
+        );
+        assert_eq!(spots.count_end - spots.count_x, "1 of 5".len() as i32 * 8);
+        assert_eq!(spots.field.w, 11 * 8);
+        // Narrower still: nothing before the box, not even the arrow.
+        app.handle(Event::Resize { w: 280, h: 300 });
+        let lay = app.layout();
+        let spots = app.find_spots(&lay);
+        assert_eq!((spots.label, spots.field.x, spots.field.w), ("", 8, 7 * 8));
+        assert_eq!((spots.more.w, app.find_pixel("more")), (0, None));
+        assert_eq!(spots.count_end - spots.count_x, "1 of 5".len() as i32 * 8);
+        assert_eq!(spots.close.right(), lay.find.right());
+        // Everything is still where a click finds it.
+        app.render();
+        let (x, y) = app.find_pixel("word").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(count(&mut app), "1 of 4");
+        let (x, y) = app.find_pixel("close").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(app.find_line(), "the find bar is closed");
+    }
+
+    #[test]
+    fn hits_in_a_very_long_line_are_marked_where_it_is_in_view() {
+        let mut app = app(&"ab, ".repeat(300_000));
+        press_key(&mut app, FIND);
+        keys(&mut app, "ab");
+        while app.searching() {
+            app.handle(Event::Tick);
+        }
+        assert_eq!(count(&mut app), "1 of 300,000");
+        app.render();
+        let theme = Theme::light();
+        let cols = app.editor().cols;
+        assert_eq!(cols % 4, 0);
+        assert_eq!(cells_of(&app, theme.find_hit), cols / 2 - 2);
+        assert_eq!(cells_of(&app, theme.find_current), 2);
+        // The last hit, at the far end of the line.
+        key(&mut app, Key::Enter, SHIFT);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 1_199_997), "300,000 of 300,000")
+        );
+        app.render();
+        assert!(app.editor().left > 1_199_900);
+        assert_eq!(cells_of(&app, theme.find_current), 2);
+        assert!(cells_of(&app, theme.find_hit) >= cols / 2 - 6);
+    }
+
+    #[test]
+    fn past_the_most_hits_that_are_kept_the_bar_says_there_may_be_more() {
+        let mut app = app("a b a c a d a e a f a\n");
+        app.editor_mut().found.keep_at_most(3);
+        press_key(&mut app, FIND);
+        keys(&mut app, "a");
+        // Three are kept, counted and stepped through; nothing is left
+        // waiting to be searched.
+        assert_eq!(hits(&app), [(1, 1), (1, 5), (1, 9)]);
+        assert_eq!(count(&mut app), "1 of 3+");
+        assert!(!app.searching() && !app.has_work());
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 9), "3 of 3+")
+        );
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 1), "1 of 3+")
+        );
+        click(&mut app, 1, 3);
+        assert_eq!(count(&mut app), "3+ results");
+        // All six are marked all the same.
+        app.render();
+        assert_eq!(cells_of(&app, Theme::light().find_hit), 6);
+        assert!(app.find_line().contains("3+ results  |"));
+        assert!(app.find_line().contains("6 marked in view"));
+    }
+
+    // ---- replacing, and patterns --------------------------------------------
+
+    const REPLACE: (Key, Mods) = (Key::Char('h'), CTRL);
+    const CTRL_ALT: Mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: true,
+    };
+
+    /// Ctrl+H, what to look for, Tab, what to replace it with.
+    fn replacing(app: &mut App, find: &str, with: &str) {
+        press_key(app, REPLACE);
+        keys(app, find);
+        key(app, Key::Tab, NONE);
+        keys(app, with);
+    }
+
+    #[test]
+    fn ctrl_h_adds_a_row_for_replacing_and_tab_goes_between_the_two_boxes() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, REPLACE);
+        // Two rows off the bottom of the text.
+        assert_eq!(app.layout().find, Rect::new(0, 356, 640, 46));
+        assert_eq!(app.editor().rows, 19);
+        assert_eq!(
+            app.find_line(),
+            "Find \"\": nothing asked for  |  match case off, whole word off, regex off  |  \
+             0 marked in view  |  replace with \"\"  |  keys go to the bar"
+        );
+        // What is typed goes into the first box, and after Tab into the
+        // second; nothing of it into the text.
+        keys(&mut app, "total");
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "sum");
+        assert_eq!(
+            (find_query_of(&app).as_str(), app.find.with.text.as_str()),
+            ("total", "sum")
+        );
+        assert_eq!(text(&app), TOTALS);
+        assert_eq!(
+            app.find_line(),
+            "Find \"total\": 1 of 5  |  match case off, whole word off, regex off  |  \
+             5 marked in view  |  replace with \"sum\"  |  keys go to the replace box"
+        );
+        // The caret is in the box that has the keys, and that box has
+        // the accent's colour around it.
+        app.render();
+        let theme = Theme::light();
+        let spots = app.find_spots(&app.layout());
+        assert_eq!(spots.with.x, spots.field.x);
+        assert_eq!(
+            (spots.with.y - spots.field.y, spots.with.w),
+            (22, spots.field.w)
+        );
+        assert_eq!(count_color(&app, spots.with, theme.caret), 2 * 16);
+        assert_eq!(count_color(&app, spots.field, theme.caret), 0);
+        assert!(count_color(&app, spots.with, theme.tab_accent) > 100);
+        assert_eq!(count_color(&app, spots.field, theme.tab_accent), 0);
+        // Tab goes back, with all of the text picked out: what is typed
+        // takes its place. The keys in a box edit that box.
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "tot");
+        key(&mut app, Key::Tab, SHIFT);
+        key(&mut app, Key::End, NONE);
+        key(&mut app, Key::Backspace, NONE);
+        keys(&mut app, "b");
+        assert_eq!(
+            (find_query_of(&app).as_str(), app.find.with.text.as_str()),
+            ("tot", "sub")
+        );
+        assert_eq!(hits(&app).len(), 5);
+        // A click goes into either box.
+        let (x, y) = app.find_pixel("text").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert!(app.find_line().ends_with("keys go to the bar"));
+        let (x, y) = app.find_pixel("replace").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert!(app.find_line().ends_with("keys go to the replace box"));
+        app.handle(Event::MouseDown {
+            x: spots.with.x + 4,
+            y,
+            button: Button::Left,
+            clicks: 1,
+            mods: NONE,
+        });
+        keys(&mut app, "_");
+        assert_eq!(app.find.with.text, "_sub");
+
+        // The arrow takes the row away and brings it back.
+        let (x, y) = app.find_pixel("more").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!((app.layout().find.h, app.editor().rows), (24, 21));
+        assert_eq!(app.find_pixel("one"), None);
+        assert!(
+            app.find_line()
+                .ends_with("5 marked in view  |  keys go to the bar")
+        );
+        let (x, y) = app.find_pixel("more").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(app.layout().find.h, 46);
+        // Esc closes all of it; Ctrl+F opens one row, Ctrl+H the second,
+        // and what was in the boxes is still there.
+        key(&mut app, Key::Escape, NONE);
+        assert_eq!((app.layout().find.h, app.editor().rows), (0, 22));
+        press_key(&mut app, FIND);
+        assert_eq!(app.layout().find.h, 24);
+        // Without the row, Tab does nothing and Ctrl+Alt+Enter only
+        // brings the row: nothing is replaced with what is not on show.
+        key(&mut app, Key::Tab, NONE);
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert_eq!((app.layout().find.h, text(&app).as_str()), (46, TOTALS));
+        assert_eq!(app.find.with.text, "_sub");
+        press_key(&mut app, REPLACE);
+        assert_eq!(app.layout().find.h, 46);
+        assert!(app.find_line().ends_with("keys go to the bar"));
+    }
+
+    #[test]
+    fn enter_in_the_replace_box_replaces_the_hit_and_goes_to_the_next() {
+        let mut app = app(TOTALS);
+        replacing(&mut app, "total", "sum");
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 5), "1 of 5")
+        );
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).starts_with("let sum = 0;\nfor n in list {\n    total += n;"));
+        assert_eq!(
+            (
+                selected_at(&app),
+                selection(&app).as_str(),
+                count(&mut app).as_str()
+            ),
+            ((3, 5), "total", "1 of 4")
+        );
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).contains("    sum += n; // Total so far\n"));
+        assert_eq!(
+            (
+                selected_at(&app),
+                selection(&app).as_str(),
+                count(&mut app).as_str()
+            ),
+            ((3, 18), "Total", "1 of 3")
+        );
+        // Each is a step of undo of its own, taken back from the bar.
+        press_key(&mut app, UNDO);
+        assert!(text(&app).contains("    total += n; // Total so far\n"));
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 5), "1 of 4")
+        );
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), TOTALS);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 5), "1 of 5")
+        );
+        press_key(&mut app, UNDO);
+        assert_eq!(
+            app.status_line().split("  |  ").next().unwrap().trim_end(),
+            "untitled   Nothing to undo"
+        );
+        press_key(&mut app, REDO);
+        assert!(text(&app).starts_with("let sum = 0;"));
+
+        // With the cursor at no hit, the first Enter only goes to the
+        // next one, and the second replaces it. So does the button.
+        click(&mut app, 4, 1);
+        let (x, y) = app.find_pixel("one").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((5, 7), "total")
+        );
+        assert!(text(&app).ends_with("print(total, subtotal);\n"));
+        click_at(&mut app, (x, y), Button::Left);
+        assert!(text(&app).ends_with("print(sum, subtotal);\n"));
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((5, 15), "3 of 3")
+        );
+        // Past the last hit, round to the first; and with nothing in
+        // the box the hit is taken out.
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).ends_with("print(sum, subsum);\n"));
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 5), "1 of 2")
+        );
+        key(&mut app, Key::Char('a'), CTRL);
+        key(&mut app, Key::Delete, NONE);
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).contains("\n     += n; // Total so far\n"));
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 15), "1 of 1")
+        );
+        // Shift+Enter there steps back like anywhere, replacing nothing.
+        let before = text(&app);
+        key(&mut app, Key::Enter, SHIFT);
+        assert_eq!(text(&app), before);
+    }
+
+    #[test]
+    fn replace_all_replaces_every_hit_and_is_taken_back_in_one_step() {
+        let mut app = app(TOTALS);
+        click(&mut app, 3, 1);
+        replacing(&mut app, "total", "sum");
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((3, 5), "2 of 5")
+        );
+        key(&mut app, Key::Enter, CTRL_ALT);
+        let replaced = "let sum = 0;\nfor n in list {\n    sum += n; // sum so far\n}\n\
+                        print(sum, subsum);\n";
+        assert_eq!(text(&app), replaced);
+        assert!(!app.replacing() && !app.searching());
+        assert!(
+            app.status_line().contains("Replaced in 5 places"),
+            "{}",
+            app.status_line()
+        );
+        assert!(app.editor().doc.modified);
+        assert_eq!(count(&mut app), "No results");
+        // The cursor is where it was in the text: after what replaced
+        // the hit it was at.
+        assert_eq!((selected_at(&app), selection(&app).as_str()), ((3, 8), ""));
+        // One Ctrl+Z, with the keys still in the bar, takes all of it
+        // back, and the hit is selected again; one Ctrl+Y does it again.
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), TOTALS);
+        assert_eq!(
+            (
+                selected_at(&app),
+                selection(&app).as_str(),
+                count(&mut app).as_str()
+            ),
+            ((3, 5), "total", "2 of 5")
+        );
+        assert!(!app.editor().doc.modified);
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), TOTALS);
+        assert!(app.status_line().contains("Nothing to undo"));
+        press_key(&mut app, REDO);
+        assert_eq!(
+            (text(&app).as_str(), count(&mut app).as_str()),
+            (replaced, "No results")
+        );
+        press_key(&mut app, REDO);
+        assert!(app.status_line().contains("Nothing to redo"));
+
+        // The options count: only whole words, with their case.
+        press_key(&mut app, UNDO);
+        key(&mut app, Key::Char('w'), ALT);
+        key(&mut app, Key::Char('c'), ALT);
+        let (x, y) = app.find_pixel("all").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(
+            text(&app),
+            "let sum = 0;\nfor n in list {\n    sum += n; // Total so far\n}\n\
+             print(sum, subtotal);\n"
+        );
+        assert!(app.status_line().contains("Replaced in 3 places"));
+        // With nothing left to replace, and with nothing asked for,
+        // the text stays as it is and the status line says why.
+        let before = text(&app);
+        click_at(&mut app, (x, y), Button::Left);
+        assert!(app.status_line().contains("Nothing to replace"));
+        key(&mut app, Key::Tab, NONE);
+        key(&mut app, Key::Delete, NONE);
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert!(
+            app.status_line()
+                .contains("Nothing to replace: the bar asks for nothing")
+        );
+        key(&mut app, Key::Tab, NONE);
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(text(&app), before);
+        // What replaces a hit is text as it stands: no `$1` without a
+        // pattern.
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "sum");
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "$0\\n$1");
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert!(text(&app).starts_with("let $0\\n$1 = 0;\n"));
+    }
+
+    #[test]
+    fn a_pattern_is_looked_for_and_its_groups_are_put_into_what_replaces_it() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, REPLACE);
+        key(&mut app, Key::Char('r'), ALT);
+        keys(&mut app, "(\\w+) \\+= (\\w+)");
+        assert_eq!(
+            (
+                selected_at(&app),
+                selection(&app).as_str(),
+                count(&mut app).as_str()
+            ),
+            ((3, 5), "total += n", "1 of 1")
+        );
+        assert!(app.find_line().contains("regex on  |  1 marked in view"));
+        // The option is drawn as switched on.
+        app.render();
+        let theme = Theme::light();
+        let spots = app.find_spots(&app.layout());
+        assert!(count_color(&app, spots.regex, theme.find_on) > 500);
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "$1 = $1 + $2");
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).contains("\n    total = total + n; // Total so far\n"));
+        assert_eq!(count(&mut app), "No results");
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), TOTALS);
+
+        // All of them: every word that starts with a capital or a `t`,
+        // in brackets, and a line break after it.
+        key(&mut app, Key::Tab, NONE);
+        key(&mut app, Key::Char('c'), ALT);
+        keys(&mut app, "\\b([Tt])(\\w*)");
+        assert_eq!(hits(&app), [(1, 5), (3, 5), (3, 20), (5, 7)]);
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "[$2$1]\\n");
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert_eq!(
+            text(&app),
+            "let [otalt]\n = 0;\nfor n in list {\n    [otalt]\n += n; // [otalT]\n so far\n}\n\
+             print([otalt]\n, subtotal);\n"
+        );
+        assert!(app.status_line().contains("Replaced in 4 places"));
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), TOTALS);
+        // What is selected when the bar is asked for is looked for as
+        // it stands, though the bar takes patterns.
+        key(&mut app, Key::Escape, NONE);
+        key(&mut app, Key::End, CTRL);
+        key(&mut app, Key::Up, NONE);
+        key(&mut app, Key::Home, NONE);
+        key(&mut app, Key::Right, CTRL);
+        key(&mut app, Key::Right, CTRL_SHIFT);
+        key(&mut app, Key::Right, CTRL_SHIFT);
+        assert_eq!(selection(&app), "(total");
+        press_key(&mut app, REPLACE);
+        assert_eq!(find_query_of(&app), "\\(total");
+        assert_eq!(count(&mut app), "1 of 1");
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((5, 6), "(total")
+        );
+        keys(&mut app, "\\b([Tt])(\\w*)");
+        // A click on the option switches it off: the same as text is
+        // not in the file.
+        let (x, y) = app.find_pixel("regex").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(count(&mut app), "No results");
+        assert!(app.find_line().contains("regex off"));
+    }
+
+    #[test]
+    fn a_pattern_that_cannot_be_read_says_why_in_the_bar_and_changes_nothing() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, REPLACE);
+        key(&mut app, Key::Char('r'), ALT);
+        keys(&mut app, "(to");
+        assert_eq!(app.find_count(), ("( is not closed".to_string(), true));
+        assert_eq!(hits(&app), []);
+        assert!(!app.searching() && !app.has_work());
+        assert_eq!(
+            app.find_line(),
+            "Find \"(to\": ( is not closed  |  match case off, whole word off, regex on  |  \
+             0 marked in view  |  replace with \"\"  |  keys go to the bar"
+        );
+        // It stands where the count does, in the warning colour, and the
+        // status line is left alone.
+        app.render();
+        let theme = Theme::light();
+        let lay = app.layout();
+        let spots = app.find_spots(&lay);
+        let count_room = Rect::new(
+            spots.count_x,
+            lay.find.y,
+            spots.count_end - spots.count_x,
+            24,
+        );
+        assert!(count_color(&app, count_room, theme.status_alarm) > 100);
+        assert_eq!(cells_of(&app, theme.find_hit), 0);
+        assert!(!app.alarmed());
+        // Nothing is replaced, by either way of asking, and Enter and
+        // F3 go nowhere.
+        let cursor = app.editor().cursor();
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::F(3), NONE);
+        key(&mut app, Key::Enter, CTRL_ALT);
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "x");
+        key(&mut app, Key::Enter, NONE);
+        let (x, y) = app.find_pixel("all").unwrap();
+        click_at(&mut app, (x, y), Button::Left);
+        assert_eq!(
+            (text(&app).as_str(), app.editor().cursor()),
+            (TOTALS, cursor)
+        );
+        assert!(!app.replacing() && !app.editor().doc.modified);
+        // The next character makes it one that can be read.
+        key(&mut app, Key::Tab, NONE);
+        key(&mut app, Key::End, NONE);
+        keys(&mut app, "tal)");
+        assert_eq!(count(&mut app), "1 of 5");
+        // Every way it can be wrong is said the same way, and none of
+        // them brings anything down.
+        for (pattern, why) in [
+            ("a)", ") without a ("),
+            ("[a-", "[ is not closed"),
+            ("*", "* repeats nothing"),
+            ("a{3,1}", "{ } is backwards"),
+            ("(?=a)", "(?= not supported"),
+            ("(a)\\1", "\\1 not supported"),
+            ("a\\", "Nothing after \\"),
+        ] {
+            key(&mut app, Key::Char('a'), CTRL);
+            keys(&mut app, pattern);
+            assert_eq!(app.find_count(), (why.to_string(), true), "{pattern}");
+            app.render();
+        }
+        // As text, the same is looked for like anything else.
+        key(&mut app, Key::Char('r'), ALT);
+        assert_eq!(app.find_count(), ("No results".to_string(), true));
+        key(&mut app, Key::Char('r'), ALT);
+        // In a bar too narrow for it, the status line says it in full.
+        key(&mut app, Key::Char('a'), CTRL);
+        keys(&mut app, "a{3,1}");
+        assert!(!app.alarmed());
+        app.handle(Event::Resize { w: 400, h: 300 });
+        key(&mut app, Key::Right, NONE);
+        assert!(app.alarmed());
+        assert!(app.status_line().contains("{ } is backwards"));
+        app.render();
+        key(&mut app, Key::Backspace, NONE);
+        key(&mut app, Key::Backspace, NONE);
+        keys(&mut app, "}");
+        assert!(!app.alarmed());
+        assert_eq!(count(&mut app), "No results");
+    }
+
+    #[test]
+    fn hits_without_text_are_marked_stepped_through_and_replaced() {
+        let mut app = app(TOTALS);
+        press_key(&mut app, REPLACE);
+        key(&mut app, Key::Char('r'), ALT);
+        keys(&mut app, "^");
+        assert_eq!(hits(&app), [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]);
+        assert_eq!((selected_at(&app), selection(&app).as_str()), ((1, 1), ""));
+        // Each is a line before its character: the one the cursor is at
+        // thicker.
+        app.render();
+        let edge = Theme::light().find_current_edge;
+        let marked: Vec<usize> = (0..7)
+            .map(|line| cell_colors(&app, line, 0, [edge])[0])
+            .collect();
+        assert_eq!(marked, [2 * 16, 16, 16, 16, 16, 16, 0]);
+        // Enter goes from one to the next, and round.
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            key(&mut app, Key::Enter, NONE);
+            seen.push((selected_at(&app).0, count(&mut app)));
+        }
+        let counts: Vec<(usize, &str)> = seen
+            .iter()
+            .map(|(line, count)| (*line, count.as_str()))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (2, "2 of 6"),
+                (3, "3 of 6"),
+                (4, "4 of 6"),
+                (5, "5 of 6"),
+                (6, "6 of 6"),
+                (1, "1 of 6"),
+                (2, "2 of 6")
+            ]
+        );
+        key(&mut app, Key::Enter, SHIFT);
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((1, 1), "1 of 6")
+        );
+        // Replacing one puts the new text there and goes to the next,
+        // not to where it just was.
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "// ");
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).starts_with("// let total = 0;\nfor n"));
+        assert_eq!(
+            (selected_at(&app), count(&mut app).as_str()),
+            ((2, 1), "2 of 6")
+        );
+        key(&mut app, Key::Enter, NONE);
+        assert!(text(&app).starts_with("// let total = 0;\n// for n in list {\n    total"));
+        press_key(&mut app, UNDO);
+        press_key(&mut app, UNDO);
+        // All of them: every line, the empty one at the end too.
+        key(&mut app, Key::Enter, CTRL_ALT);
+        let commented: String = TOTALS
+            .split('\n')
+            .map(|line| format!("// {line}\n"))
+            .collect();
+        assert_eq!(text(&app), commented.trim_end_matches('\n'));
+        assert!(app.status_line().contains("Replaced in 6 places"));
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), TOTALS);
+        // The ends of lines, and a hit that takes in the line break.
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, ";$");
+        assert_eq!(hits(&app), [(1, 14), (5, 23)]);
+        key(&mut app, Key::Char('a'), CTRL);
+        keys(&mut app, "\\{\\n\\s*");
+        assert_eq!(
+            (selected_at(&app), selection(&app).as_str()),
+            ((2, 15), "{\n    ")
+        );
+        app.render();
+        let theme = Theme::light();
+        assert!(cell_colors(&app, 1, 14, [theme.find_current])[0] > 60);
+        assert!(
+            cell_colors(&app, 1, 15, [theme.find_current])[0] > 60,
+            "the line break"
+        );
+        assert!(cell_colors(&app, 2, 3, [theme.find_current])[0] > 60);
+        assert_eq!(cell_colors(&app, 2, 4, [theme.find_current])[0], 0);
+    }
+
+    #[test]
+    fn replacing_every_hit_of_a_long_text_is_done_in_slices_and_stopped_by_a_key() {
+        let line = "let total = total + 1;\n";
+        let long = line.repeat(60_000);
+        let mut app = app(&long);
+        replacing(&mut app, "total", "sum");
+        while app.searching() {
+            app.handle(Event::Tick);
+        }
+        assert_eq!(count(&mut app), "1 of 120,000");
+        // The key that asks for it does a first part and returns.
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert!(app.replacing() && app.searching() && app.has_work());
+        assert_eq!(app.editor().doc.text.len(), long.len());
+        let said = count(&mut app);
+        assert!(
+            said.starts_with("Replacing ") && said.ends_with('%'),
+            "{said}"
+        );
+        app.handle(Event::Tick);
+        app.render();
+        assert!(app.replacing());
+        // Anything the user does stops it, and nothing has changed.
+        key(&mut app, Key::Right, NONE);
+        assert!(!app.replacing() && !app.searching());
+        assert!(app.status_line().contains("Replace all was stopped"));
+        assert_eq!(app.editor().doc.text.len(), long.len());
+        assert!(!app.editor().doc.modified);
+        press_key(&mut app, UNDO);
+        assert!(app.status_line().contains("Nothing to undo"));
+        // Left alone it gets there, a slice at each tick.
+        key(&mut app, Key::Enter, CTRL_ALT);
+        let mut ticks = 0;
+        while app.replacing() {
+            app.handle(Event::Tick);
+            ticks += 1;
+        }
+        assert!(ticks > 3, "{ticks}");
+        assert!(app.status_line().contains("Replaced in 120,000 places"));
+        assert_eq!(text(&app), "let sum = sum + 1;\n".repeat(60_000));
+        // The search goes on to the new text, where there is nothing.
+        assert!(app.searching());
+        while app.searching() {
+            app.handle(Event::Tick);
+        }
+        assert_eq!(count(&mut app), "No results");
+        // One step back is the whole text as it was, one forward the new.
+        press_key(&mut app, UNDO);
+        assert_eq!(text(&app), long);
+        press_key(&mut app, UNDO);
+        assert!(app.status_line().contains("Nothing to undo"));
+        press_key(&mut app, REDO);
+        assert_eq!(app.editor().doc.text.len(), long.len() - 4 * 60_000);
+        // Asked for while the search is still going on, it waits for it.
+        press_key(&mut app, UNDO);
+        key(&mut app, Key::Tab, NONE);
+        keys(&mut app, "1");
+        assert!(app.searching());
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert!(app.replacing());
+        while app.searching() {
+            app.handle(Event::Tick);
+        }
+        assert_eq!(text(&app), "let total = total + sum;\n".repeat(60_000));
+        assert!(app.status_line().contains("Replaced in 60,000 places"));
     }
 }
