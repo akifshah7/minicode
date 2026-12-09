@@ -10,7 +10,10 @@ lines indented and outdented, Ctrl+/ for comments, the matching bracket
 shown. A light and a dark theme, with colours the user can change. Find
 and replace in the current file, with patterns. Find in the whole folder,
 without what git ignores and with a box that says which files. A quick
-opener for files, and go to line.
+opener for files, and go to line. A second cursor by Ctrl+click, with
+what is typed going in at both, Ctrl+D for the next place with what
+is selected, and Ctrl+Alt+Down and Up for a cursor on the next line.
+Alt+Down and Up to move lines, Ctrl+Shift+D to copy them.
 
 ### Added
 
@@ -342,6 +345,67 @@ opener for files, and go to line.
   is copied from this repository's sources or its README, so its
   pictures stay the same when those change.
 
+- **Several cursors.** A click with Ctrl held adds a cursor to those
+  that are there. What is typed goes in at every one, and Backspace,
+  Delete, Enter, the keys that move and those that select work at all of
+  them; one Ctrl+Z takes a step back at every cursor. Ctrl with a double
+  click adds a word, with a triple click or on a line number a line, and
+  dragged a selection. The status line says how many cursors there are.
+  Esc, or a click without Ctrl, goes back to one.
+- **Cursors and selections that meet become one.** Two cursors that
+  come to the same place are one from then on, and so are two
+  selections that overlap or only touch, so that what looks like one
+  block is one and what is typed goes in once.
+- **Ctrl+D.** With something selected, the next place where that text
+  is gets a selection too and is brought into view; pressed again it
+  goes on down the text and round its end, until the status line says
+  that no place is left. The case must match. With nothing selected it
+  takes the word at the cursor, and then only places where that is a
+  word of its own. A place that runs into a selection, or lies right
+  beside one, is passed over: with `aa` selected in `aaaa` nothing is
+  added. In 30 MB the next place 15 MB on is found in 10 to 14 ms.
+- **Ctrl+Alt+Down and Ctrl+Alt+Up.** Every cursor gets another on the
+  line below, or above, in the same column. On a line that is shorter
+  the new one is at its end, on an empty line at its start, and the
+  one after it, on a longer line, is in the column again. Below the
+  last line and above the first nothing is added, and the status line
+  says so; two cursors never come to be in one place.
+- **Lines cut and copied at several cursors.** With nothing selected,
+  Ctrl+X and Ctrl+C take the line of every cursor, each line once: two
+  cursors in one line are that one line. Pasted straight back, lines
+  cut at several cursors go where they were, each cursor getting its
+  own, and lines copied at several cursors go one to each.
+- **Alt+Down and Alt+Up.** The line of the cursor, or every line with
+  part of a selection on it, moves one line down or up, and the cursors
+  and what is selected go with it. A line with several cursors moves
+  once; lines that follow each other move together; cursors that are
+  apart each move their own line. When any of them is at the first
+  line, or the last, nothing moves and the status line says so, so
+  that the opposite key always finds the lines as far apart as they
+  were. Each press is one step of undo. A block of 30 MB moves as
+  fast as one line, in under 0.1 ms.
+- **Ctrl+Shift+D.** The line of the cursor, or every line with part of
+  a selection on it, is there a second time below itself, with the
+  cursors and what is selected in the copy. A line with several cursors
+  is copied once; lines that follow each other are copied together,
+  under the last of them; cursors that are apart each get their line
+  under itself. Each press is one step of undo. A block of 30 MB is
+  copied as fast as one line, in under 0.1 ms, and shares its memory
+  with the lines it came from.
+- **The view stays with the cursor put last.** The status line gives its
+  place, and neither the Ctrl+click nor what is typed afterwards moves
+  the view to another cursor, however far apart they are. Undo and redo
+  come back to it. Esc keeps that one.
+- **Script mode** takes `ctrl` after the place of a `click`,
+  `doubleclick`, `tripleclick` or `press`.
+- **Demo.** `demo/cursors.sh`: two fields of a struct edited together,
+  three words selected with Ctrl and a quote put around each, a second
+  cursor 55 lines below the first, Esc, Ctrl+D from a cursor in a
+  word and from a word selected by hand, Ctrl+Alt+Down and Up
+  through long, short and empty lines, lines cut at two cursors
+  and pasted back, lines moved with Alt+Down and Up and copied with
+  Ctrl+Shift+D, with 7 pictures in `screenshots/cursors/`.
+
 ### Changed
 
 - The window has a tab bar along the top, 24 pixels high at zoom 1, also
@@ -446,6 +510,19 @@ opener for files, and go to line.
 - No picture of any other demo changed, and five runs of the three demos
   of this round drew the same pictures every time.
 
+- Esc with several cursors used to drop what they had selected and leave
+  them all. It now leaves one, and the next Esc drops its selection.
+  Nothing in the window could make a second cursor before, so this was
+  not to be seen.
+- A key that changed the text while the mouse button was held down in a
+  drag, and a move of the mouse after it, selected from where the drag
+  began in the text as it had been. When that was past the end of the
+  text as it now was, the next key typed ended the program (press at the
+  end of the text, Backspace a few times, move, type). The drag is now
+  over at the first move after such a key.
+- When several cursors were added, no picture of an older demo changed:
+  all 16 were run.
+
 ### Known gaps
 
 `FEATURES.md` has the full list. The ones that matter most:
@@ -509,6 +586,16 @@ opener for files, and go to line.
 - **Themes.** The theme file is not watched: a change shows at the next
   switch or start. There are two themes and no more, and minicode does not
   follow the desktop's light or dark setting.
+- **Several cursors.** No selection by columns. Ctrl+Alt+Up and Down
+  may be keys the desktop keeps for itself. Ctrl+D has no options: the
+  case must match, a place cannot be passed over, and of text that
+  repeats without a gap it leaves a character between the places it
+  takes. One cursor of several cannot be taken away again. Only the
+  cursor put last is kept in view and named in the status line. Paste
+  puts the whole clipboard in at every cursor, unless it is whole lines
+  taken at as many cursors. The session keeps one. Alt+Up and Down
+  move nothing while one of several cursors is on the first or the
+  last line. Ctrl+Shift+D copies whole lines only, and only downwards.
 - **Typing help.** Tabs or spaces, and how many, are read off the lines
   around the cursor and cannot be set, and nothing on screen tells a tab
   from spaces. Tab, Shift+Tab or Ctrl+/ on every line of a 34 MB file

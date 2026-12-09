@@ -1,0 +1,166 @@
+# Two cursors and more in a copy of demo/sample.rs, made by demo/cursors.sh
+# (which runs this). A click with Ctrl held adds a cursor to those that are
+# there, Ctrl+D adds the next place with what is selected, Ctrl+Alt+Down
+# and Up add a cursor on the next line, and what is typed goes in at every
+# one. Alt+Down and Up move the lines the cursors are on, and Ctrl+Shift+D
+# copies them, each line once.
+# At each stop the lines in view are printed,
+# with `|` where a cursor is and `[` `]` around what is selected, and under
+# them the status line, which counts the cursors and gives the place of the
+# one that was put last.
+
+# The view starts at line 10, above `struct Entry`.
+key ctrl+down 9
+
+# --- A second cursor, and typing at both ---
+click 13:5
+click 14:5 ctrl
+text 01 click before "word", Ctrl+click before "count"
+status 01
+type pub 
+text 02 typed "pub "
+status 02
+screenshot screenshots/cursors/02-typed-at-both.png
+key backspace 2
+key enter
+text 03 Backspace x2, Enter
+key ctrl+z 3
+text 04 Ctrl+Z x3: the Enter, the Backspaces, the typing
+status 04
+
+# --- Ctrl with a double click and with a drag: selections ---
+doubleclick 13:6
+doubleclick 14:6 ctrl
+press 12:8 ctrl
+move 12:13
+release
+text 05 double-click "word", Ctrl+double-click "count", Ctrl+drag over "Entry"
+status 05
+screenshot screenshots/cursors/05-three-selections.png
+type "
+text 06 typed a quote, which goes around each
+key ctrl+z
+key right
+type _
+text 07 Ctrl+Z, Right, typed "_"
+key ctrl+z
+
+# --- A cursor out of view: the view stays with the one put last ---
+click 12:8
+key ctrl+down 54
+click 67:9 ctrl
+text 08 click before "Entry" in line 12, 54 lines down, Ctrl+click before "Entry" in line 67
+status 08
+type Word
+text 09 typed "Word": line 12 has it too, and the view has not moved
+status 09
+screenshot screenshots/cursors/09-typed-out-of-view.png
+
+# --- Back to one ---
+key escape
+text 10 Esc: the cursor put last is the one that stays
+status 10
+
+# --- Ctrl+D: the next place with what is selected ---
+click 66:28
+key ctrl+d
+text 11 click in "count" in line 66, Ctrl+D: the word
+key ctrl+d
+text 12 Ctrl+D: the next "count" that is a word of its own
+status 12
+key ctrl+d 2
+text 13 Ctrl+D x2: lines 78 and 79, brought into view
+status 13
+screenshot screenshots/cursors/13-next-places.png
+type n
+text 14 typed "n" at all four
+key ctrl+z
+key escape
+
+# --- Selected by hand, the text is taken wherever it is ---
+doubleclick 78:21
+key ctrl+d 3
+text 15 double-click "words" in line 78, Ctrl+D x3
+status 15
+key ctrl+d 8
+text 16 Ctrl+D x8: round the end of the text and up to line 77, inside a longer word
+status 16
+key ctrl+d
+status 17 Ctrl+D once more: there is no thirteenth "words"
+key escape
+
+# --- Ctrl+Alt+Down and Up: a cursor on the next line, in the same column ---
+key ctrl+home
+click 3:30
+key ctrl+alt+down 6
+text 18 click in line 3 at column 30, Ctrl+Alt+Down x6
+status 18
+screenshot screenshots/cursors/18-a-cursor-a-line.png
+type *
+text 19 typed "*"
+key ctrl+z
+key ctrl+alt+up 2
+text 20 Ctrl+Z, Ctrl+Alt+Up x2
+status 20
+key ctrl+alt+up
+status 21 Ctrl+Alt+Up once more: above line 1 there is no line
+key escape
+
+# --- Ctrl+X with nothing selected: the lines of the cursors, each once ---
+click 7:5
+click 7:12 ctrl
+key ctrl+x
+text 22 two cursors in line 7, Ctrl+X: the line is cut once
+status 22
+key ctrl+v
+text 23 Ctrl+V: it is back once
+click 7:5
+click 10:5 ctrl
+key ctrl+x
+text 24 cursors in lines 7 and 10, Ctrl+X
+status 24
+key ctrl+v
+text 25 Ctrl+V: each cursor gets its own line back
+status 25
+key escape
+
+# --- Alt+Down and Up: the lines of the cursors, a line down or up ---
+click 7:5
+click 7:12 ctrl
+key alt+down 2
+text 26 two cursors in line 7, Alt+Down x2: the line went down once each time
+status 26
+screenshot screenshots/cursors/26-line-moved.png
+key alt+up 2
+text 27 Alt+Up x2: it is where it was
+key ctrl+up
+click 3:4
+click 7:5 ctrl
+key alt+up 2
+text 28 cursors in lines 3 and 7, Alt+Up x2: each line passed two lines
+status 28
+key alt+up
+status 29 Alt+Up once more: line 1 cannot go up, so line 5 stays as well
+key alt+down 2
+text 30 Alt+Down x2: every line is where it was
+status 30
+key escape
+
+# --- Ctrl+Shift+D: the lines of the cursors once more, below them ---
+click 7:5
+click 7:12 ctrl
+key ctrl+shift+d
+text 31 two cursors in line 7, Ctrl+Shift+D: the line is there twice, not three times
+status 31
+screenshot screenshots/cursors/31-line-copied.png
+key ctrl+z
+click 7:5
+click 8:5 ctrl
+key ctrl+shift+d
+text 32 Ctrl+Z, cursors in lines 7 and 8, Ctrl+Shift+D: both lines under both
+status 32
+key ctrl+z
+text 33 Ctrl+Z: 108 lines again
+status 33
+key escape
+key ctrl+s

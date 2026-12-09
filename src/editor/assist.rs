@@ -924,6 +924,56 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_goes_along_with_a_line_that_is_moved() {
+        // The line with the pair moves, down and up.
+        let mut ed = on("a.rs", "one\n|\nthree\nfour");
+        keys(&mut ed, "call(a");
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\ncall(a|)\nfour");
+        keys(&mut ed, ")");
+        assert_eq!(marked(&ed), "one\nthree\ncall(a)|\nfour");
+        let mut ed = on("a.rs", "one\ntwo\n|\nfour");
+        keys(&mut ed, "[");
+        assert!(ed.move_lines(false));
+        assert!(ed.move_lines(false));
+        keys(&mut ed, "]");
+        assert_eq!(marked(&ed), "[]|\none\ntwo\nfour");
+
+        // A line taken out from between the two halves of a pair has
+        // left it: the closing one is not typed over from there.
+        let mut ed = on("a.rs", "|\nlast");
+        keys(&mut ed, "{\nx");
+        assert_eq!(marked(&ed), "{\n    x|\n}\nlast");
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "{\n}\n    x|\nlast");
+        keys(&mut ed, "}");
+        assert_eq!(marked(&ed), "{\n}\n    x}|\nlast");
+    }
+
+    #[test]
+    fn a_pair_goes_with_the_cursor_into_the_copy_of_its_line() {
+        let mut ed = on("a.rs", "one\n|\nthree");
+        keys(&mut ed, "call(a");
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ncall(a)\ncall(a|)\nthree");
+        keys(&mut ed, ")");
+        assert_eq!(marked(&ed), "one\ncall(a)\ncall(a)|\nthree");
+        // And is typed over once.
+        keys(&mut ed, ")");
+        assert_eq!(marked(&ed), "one\ncall(a)\ncall(a))|\nthree");
+
+        // A line copied between the two halves of a pair is still
+        // between them.
+        let mut ed = on("a.rs", "|\nlast");
+        keys(&mut ed, "{\nx");
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "{\n    x\n    x|\n}\nlast");
+        ed.move_cursors(Motion::Right, false);
+        keys(&mut ed, "}");
+        assert_eq!(marked(&ed), "{\n    x\n    x\n}|\nlast");
+    }
+
+    #[test]
     fn nothing_is_closed_inside_a_string_or_a_comment() {
         assert_eq!(after("a.rs", "let s = \"a|\";", "("), "let s = \"a(|\";");
         assert_eq!(after("a.rs", "let s = \"a|\";", "'"), "let s = \"a'|\";");

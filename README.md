@@ -38,6 +38,22 @@ takes one back. With lines selected, Tab and Shift+Tab move them all a
 level in or out. A bracket or a quote typed while something is selected
 goes around it.
 
+A click with Ctrl held puts a second cursor where you click, and a third
+and so on; what you type then goes in at every one of them, and so do
+Backspace, Delete, Enter and the arrow keys. Ctrl with a double click or
+a drag adds a selection. Ctrl+D selects the next place where the
+selected text is, as well; with nothing selected it takes the word at the
+cursor first, and then the next places where that word stands alone.
+Ctrl+Alt+Down adds a cursor on the line below, in the same column, and
+Ctrl+Alt+Up on the line above. Esc, or a click without Ctrl, goes back
+to one cursor.
+
+Alt+Down moves the line the cursor is on one line down, and Alt+Up one
+line up; with several lines selected, all of them move. Ctrl+Shift+D
+copies the line, or the selected lines, below itself and puts the
+cursor in the copy. A line with two cursors on it moves once and is
+copied once.
+
 Ctrl+F finds text in the file in front. A bar opens under the text; as
 you type, every place where the text occurs is marked and the bar says
 which one the cursor is at and how many there are ("3 of 17"). Enter goes
@@ -101,7 +117,8 @@ Keys: arrows, Home/End, Page Up/Down, Ctrl+arrows by word, Shift to select,
 Ctrl+A/C/X/V (Ctrl+C and Ctrl+X take the whole line when nothing is
 selected), Ctrl+S to save, Ctrl+Shift+S to save under another name,
 Ctrl+Z to undo, Ctrl+Y or Ctrl+Shift+Z to redo, Ctrl+/ to comment or
-uncomment lines, Tab and Shift+Tab to indent and outdent, Ctrl+F to find,
+uncomment lines, Tab and Shift+Tab to indent and outdent, Alt+Up and
+Alt+Down to move lines, Ctrl+Shift+D to copy them, Ctrl+F to find,
 F3 and Shift+F3 for the next and the previous hit, Ctrl+H to replace,
 Ctrl+Shift+F to find in the whole folder, F4 and Shift+F4 for the next
 and the previous line found there, Ctrl+P to open a file by its name,
@@ -163,6 +180,12 @@ Pictures go to `screenshots/typing-help/`.
 file indented with tabs: Tab and Backspace by the level, Tab and Shift+Tab
 on selected lines, quotes and brackets around selections, and one Ctrl+Z
 after each; then it runs both files. Pictures go to `screenshots/indent/`.
+
+`demo/cursors.sh` works with several cursors: a second one by Ctrl+click
+and typing at both, selections added with Ctrl, a cursor far out of view,
+Esc, Ctrl+D for the next places with what is selected, Ctrl+Alt+Down
+and Up for a column of cursors, Alt+Down and Up to move lines and
+Ctrl+Shift+D to copy them. Pictures go to `screenshots/cursors/`.
 
 `demo/themes.sh` shows a Rust and a Python file in the light and the dark
 theme, the theme coming back on the next start, a theme file that changes

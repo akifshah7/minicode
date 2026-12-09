@@ -10,7 +10,7 @@
 use crate::canvas::{Canvas, Rect};
 use crate::colour::{Painted, SLICE_BYTES};
 use crate::document::Document;
-use crate::editor::{Editor, Fit, Motion, Pair, Place};
+use crate::editor::{Editor, Fit, Motion, Next, Pair, Place, Selection};
 use crate::event::{Button, Event, Key, Mods};
 use crate::find::{Query, ReplaceAll};
 use crate::font::{CELL_H, CELL_W, Font};
@@ -97,9 +97,15 @@ enum Drag {
     None,
     /// Selecting text. `origin` is what the first click selected; the
     /// selection always covers it and grows by `unit` towards the mouse.
+    /// `kept` is what was selected before and stays beside it: every
+    /// selection there was for a Ctrl+click, none for any other. All of
+    /// these are places in the text numbered `version`; once the text
+    /// is another, the drag is over.
     Text {
         origin: Range<usize>,
         unit: Unit,
+        kept: Vec<Selection>,
+        version: u64,
     },
     /// Dragging a scroll bar thumb, held `grab` pixels from its start.
     VBar {
@@ -361,8 +367,9 @@ pub struct App {
     /// What this program last copied, in case the system clipboard is unavailable.
     copied: String,
     /// That copy was whole lines taken with nothing selected, which paste
-    /// puts back as whole lines.
-    copied_lines: bool,
+    /// puts back as whole lines: how long the pieces of it are that were
+    /// taken at one cursor each.
+    copied_lines: Option<Vec<usize>>,
     message: String,
     /// The message reports something that went wrong.
     alarm: bool,
@@ -512,7 +519,7 @@ impl App {
             width,
             height,
             copied: String::new(),
-            copied_lines: false,
+            copied_lines: None,
             message,
             alarm: false,
             drag: Drag::None,
@@ -1264,6 +1271,31 @@ impl App {
 
     fn key(&mut self, key: Key, mods: Mods, armed: Armed) {
         if mods.alt {
+            let down = key == Key::Down;
+            match (mods.ctrl, mods.shift, key) {
+                // Ctrl+Alt+Down and Up: a cursor more, a line down or up.
+                (true, false, Key::Down | Key::Up) => {
+                    if !self.editor_mut().add_cursors(down) {
+                        self.note(if down {
+                            "No place below for another cursor"
+                        } else {
+                            "No place above for another cursor"
+                        });
+                    }
+                }
+                // Alt+Down and Up: the lines of the cursors, a line down
+                // or up.
+                (false, false, Key::Down | Key::Up) => {
+                    if !self.editor_mut().move_lines(down) {
+                        self.note(if down {
+                            "Nothing moved: the last line cannot go down"
+                        } else {
+                            "Nothing moved: the first line cannot go up"
+                        });
+                    }
+                }
+                _ => {}
+            }
             return;
         }
         let (ctrl, shift) = (mods.ctrl, mods.shift);
@@ -1297,6 +1329,9 @@ impl App {
             Key::Tab => ed.indent(),
             Key::Insert if ctrl => self.copy(),
             Key::Insert if shift => self.paste(),
+            // Esc leaves one cursor of several, and then drops what is
+            // selected.
+            Key::Escape if ed.sels.len() > 1 => ed.keep_one(),
             Key::Escape => ed.collapse(),
             Key::F(3) => self.find_step(!shift),
             Key::Char('=' | '+') if ctrl => self.set_scale(self.scale + 1),
@@ -1304,6 +1339,7 @@ impl App {
             Key::Char('0') if ctrl => self.set_scale(1),
             Key::Char('s') if ctrl && shift => self.ask_save_as(),
             Key::Char('z') if ctrl && shift => self.redo(),
+            Key::Char('d') if ctrl && shift => ed.duplicate_lines(),
             Key::Char('f') if ctrl && shift => self.open_results(),
             Key::Char('/') if ctrl => {
                 if !ed.toggle_comment() {
@@ -1312,6 +1348,7 @@ impl App {
             }
             Key::Char(c) if ctrl && !shift => match c {
                 'a' => ed.select_all(),
+                'd' => self.select_next(),
                 'c' => self.copy(),
                 'x' => self.cut(),
                 'v' => self.paste(),
@@ -1330,6 +1367,18 @@ impl App {
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    /// Ctrl+D: the next place with the selected text is selected too.
+    fn select_next(&mut self) {
+        match self.editor_mut().select_next() {
+            Next::Words | Next::Added => {}
+            Next::NoWord => self.note("No word at the cursor to select"),
+            Next::Nowhere => self.note("Nothing more to select: the text is nowhere else"),
+            Next::Blocked => {
+                self.note("Nothing more to select: elsewhere the text runs into a selection")
+            }
         }
     }
 
@@ -2362,10 +2411,10 @@ impl App {
     /// cursor is on.
     fn copy(&mut self) {
         match self.editor().caret_lines() {
-            Some(lines) => self.take_lines(&lines, "Copied"),
+            Some(lines) => self.take_lines(&lines, false),
             None => {
                 let text = self.editor().selected_text().unwrap_or_default();
-                self.put_on_clipboard(text, false);
+                self.put_on_clipboard(text, None);
             }
         }
     }
@@ -2373,7 +2422,7 @@ impl App {
     fn cut(&mut self) {
         match self.editor().caret_lines() {
             Some(lines) => {
-                self.take_lines(&lines, "Cut");
+                self.take_lines(&lines, true);
                 self.editor_mut().delete_lines(lines);
             }
             None => {
@@ -2384,24 +2433,39 @@ impl App {
     }
 
     /// Puts whole lines on the clipboard and says which, since nothing on
-    /// screen shows what was taken.
-    fn take_lines(&mut self, lines: &[Range<usize>], verb: &str) {
-        let text = self.editor().lines_text(lines);
+    /// screen shows what was taken. The lines of each cursor are a piece
+    /// of their own, to be pasted at one cursor again. When they are cut,
+    /// lines that follow one another leave one cursor behind between
+    /// them, and are one piece.
+    fn take_lines(&mut self, lines: &[Range<usize>], cut: bool) {
+        let ed = self.editor();
+        let text = ed.lines_text(lines);
         if text == "\n" {
             // An empty line is not worth losing the clipboard for.
             return;
         }
+        let mut parts: Vec<usize> = Vec::with_capacity(lines.len());
+        let mut before: Option<&Range<usize>> = None;
+        for span in lines {
+            let len = ed.lines_text(std::slice::from_ref(span)).len();
+            match parts.last_mut() {
+                Some(last) if cut && before.is_some_and(|b| b.end == span.start) => *last += len,
+                _ => parts.push(len),
+            }
+            before = Some(span);
+        }
+        let verb = if cut { "Cut" } else { "Copied" };
         match lines {
             [one] => {
-                let line = self.editor().doc.text.byte_to_line(one.start);
+                let line = ed.doc.text.byte_to_line(one.start);
                 self.note(format!("{verb} line {}", grouped(line as u64 + 1)));
             }
             _ => self.note(format!("{verb} {} lines", lines.len())),
         }
-        self.put_on_clipboard(text, true);
+        self.put_on_clipboard(text, Some(parts));
     }
 
-    fn put_on_clipboard(&mut self, text: String, whole_lines: bool) {
+    fn put_on_clipboard(&mut self, text: String, whole_lines: Option<Vec<usize>>) {
         if !self.clipboard.set(&text) {
             self.warn(format!(
                 "Copied {} bytes for pasting in minicode only: too much for the system clipboard",
@@ -2420,10 +2484,9 @@ impl App {
         // Lines copied here with nothing selected go back in as lines, above
         // the cursor's line, instead of splitting that line in two. Anything
         // that reached the clipboard another way is pasted at the cursor.
-        if self.copied_lines && text == self.copied {
-            self.editor_mut().insert_lines(&text);
-        } else {
-            self.editor_mut().insert(&text);
+        match &self.copied_lines {
+            Some(parts) if text == self.copied => self.tabs[self.active].insert_lines(&text, parts),
+            _ => self.editor_mut().insert(&text),
         }
     }
 
@@ -2565,7 +2628,19 @@ impl App {
                 Unit::Word => self.editor().word_range(at),
                 Unit::Line => self.editor().line_span(at),
             };
-            self.drag = Drag::Text { origin, unit };
+            // With Ctrl the click adds a cursor to those there are. With
+            // Shift as well it is a Shift+click.
+            let kept = if mods.ctrl && !mods.shift {
+                self.editor().sels.clone()
+            } else {
+                Vec::new()
+            };
+            self.drag = Drag::Text {
+                origin,
+                unit,
+                kept,
+                version: self.editor().doc.version(),
+            };
             self.select_towards(at);
             self.editor_mut().reveal_cursor_at_mouse(false);
         }
@@ -2617,9 +2692,19 @@ impl App {
 
     /// Selects from where the drag started to the unit under `at`.
     fn select_towards(&mut self, at: usize) {
-        let Drag::Text { origin, unit } = &self.drag else {
+        let Drag::Text {
+            origin,
+            unit,
+            kept,
+            version,
+        } = &self.drag
+        else {
             return;
         };
+        if *version != self.editor().doc.version() {
+            self.drag = Drag::None;
+            return;
+        }
         let target = match unit {
             Unit::Char => at..at,
             Unit::Word => self.editor().word_range(at),
@@ -2630,7 +2715,7 @@ impl App {
         } else {
             (origin.start, target.end.max(origin.end))
         };
-        self.editor_mut().select(anchor, head);
+        self.tabs[self.active].select_beside(kept, anchor, head);
     }
 
     // ---- drawing ----------------------------------------------------------
@@ -4010,6 +4095,647 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_click_adds_a_cursor_and_typing_goes_to_both() {
+        let mut app = app("alpha one\nbeta two\ngamma three");
+        click(&mut app, 1, 6);
+        press(&mut app, 3, 6, 1, CTRL);
+        release(&mut app);
+        assert_eq!(app.text_lines(), ["alpha| one", "beta two", "gamma| three"]);
+        assert_eq!(where_is(&app), (3, 6), "the status line is at the new one");
+        assert!(app.status_line().contains("2 cursors"));
+
+        // Both are drawn: two bars, each two pixels wide and a line high.
+        app.render();
+        let lay = app.layout();
+        assert_eq!(
+            count_color(&app, lay.text, Theme::light().caret),
+            2 * 2 * 16
+        );
+
+        for ch in ["n", "o", " "] {
+            typed(&mut app, ch);
+        }
+        assert_eq!(text(&app), "alphano  one\nbeta two\ngammano  three");
+        key(&mut app, Key::Backspace, NONE);
+        key(&mut app, Key::Delete, NONE);
+        assert_eq!(text(&app), "alphanoone\nbeta two\ngammanothree");
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(
+            app.text_lines(),
+            ["alphano", "|one", "beta two", "gammano", "|three"]
+        );
+        key(&mut app, Key::End, SHIFT);
+        assert_eq!(selection(&app), "one\nthree");
+
+        // Every step is taken back in both places at once.
+        for _ in 0..4 {
+            key(&mut app, Key::Char('z'), CTRL);
+        }
+        assert_eq!(app.text_lines(), ["alpha| one", "beta two", "gamma| three"]);
+        assert_eq!(where_is(&app), (3, 6));
+
+        // A third, and a click on a place that has a cursor already.
+        press(&mut app, 2, 1, 1, CTRL);
+        release(&mut app);
+        press(&mut app, 1, 6, 1, CTRL);
+        release(&mut app);
+        assert_eq!(
+            app.text_lines(),
+            ["alpha| one", "|beta two", "gamma| three"]
+        );
+        assert_eq!(where_is(&app), (1, 6));
+
+        // A click without Ctrl starts again with one cursor.
+        click(&mut app, 2, 5);
+        assert_eq!(app.text_lines(), ["alpha one", "beta| two", "gamma three"]);
+        assert!(!app.status_line().contains("cursors"));
+    }
+
+    #[test]
+    fn cursors_that_run_into_each_other_become_one() {
+        // One at the end of a line, one at the start of the next.
+        let two = ["alpha one|", "|beta two", "gamma"];
+        let mut app = app("alpha one\nbeta two\ngamma");
+        click(&mut app, 1, 10);
+        press(&mut app, 2, 1, 1, CTRL);
+        release(&mut app);
+        assert_eq!(app.text_lines(), two);
+
+        // The first Backspace takes the `e` and the line break, and the
+        // two are in one place: from here on there is one cursor.
+        key(&mut app, Key::Backspace, NONE);
+        assert_eq!(app.text_lines(), ["alpha on|beta two", "gamma"]);
+        assert_eq!(app.editor().sels.len(), 1);
+        assert!(!app.status_line().contains("cursors"));
+        key(&mut app, Key::Backspace, NONE);
+        key(&mut app, Key::Backspace, NONE);
+        assert_eq!(app.text_lines(), ["alpha |beta two", "gamma"]);
+        typed(&mut app, "x");
+        assert_eq!(text(&app), "alpha xbeta two\ngamma");
+
+        // Undo gives back both, where they were.
+        for _ in 0..3 {
+            key(&mut app, Key::Char('z'), CTRL);
+        }
+        assert_eq!(app.text_lines(), two);
+        assert_eq!(where_is(&app), (2, 1));
+
+        // Delete brings them together from the other side, and a key
+        // that moves both to one place without changing anything.
+        key(&mut app, Key::Delete, NONE);
+        assert_eq!(app.text_lines(), ["alpha one|eta two", "gamma"]);
+        typed(&mut app, "x");
+        assert_eq!(text(&app), "alpha onexeta two\ngamma");
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(app.text_lines(), two);
+        key(&mut app, Key::Right, NONE);
+        assert_eq!(app.text_lines(), ["alpha one", "|b|eta two", "gamma"]);
+        key(&mut app, Key::Home, NONE);
+        assert_eq!(app.text_lines(), ["alpha one", "|beta two", "gamma"]);
+        typed(&mut app, "x");
+        assert_eq!(text(&app), "alpha one\nxbeta two\ngamma");
+    }
+
+    #[test]
+    fn selections_that_grow_into_each_other_become_one() {
+        let mut app = app("alpha beta gamma\nsecond");
+        press(&mut app, 1, 2, 2, NONE);
+        release(&mut app);
+        press(&mut app, 1, 8, 1, CTRL);
+        release(&mut app);
+        press(&mut app, 1, 8, 2, CTRL);
+        release(&mut app);
+        assert_eq!(app.text_lines(), ["[alpha] [beta] gamma", "second"]);
+
+        // As soon as they touch they are one, with the cursor at its
+        // far end: side by side they would look like one and type twice.
+        key(&mut app, Key::Right, SHIFT);
+        assert_eq!(app.text_lines(), ["[alpha beta ]gamma", "second"]);
+        assert_eq!(app.editor().sels.len(), 1);
+        assert!(app.status_line().contains("Sel 11   2 lines"));
+        assert_eq!(where_is(&app), (1, 12));
+        key(&mut app, Key::Right, SHIFT);
+        assert_eq!(app.text_lines(), ["[alpha beta g]amma", "second"]);
+        typed(&mut app, "x");
+        assert_eq!(text(&app), "xamma\nsecond");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(app.text_lines(), ["[alpha beta g]amma", "second"]);
+
+        // The other way, with Shift+Left: the cursor is at the near end.
+        click(&mut app, 1, 6);
+        press(&mut app, 1, 11, 1, CTRL);
+        release(&mut app);
+        for _ in 0..4 {
+            key(&mut app, Key::Left, SHIFT);
+        }
+        assert_eq!(app.text_lines(), ["a[lpha] [beta] gamma", "second"]);
+        key(&mut app, Key::Left, SHIFT);
+        assert_eq!(app.text_lines(), ["[alpha beta] gamma", "second"]);
+        assert_eq!(app.editor().sels.len(), 1);
+        assert_eq!(where_is(&app), (1, 1));
+        key(&mut app, Key::Right, SHIFT);
+        assert_eq!(app.text_lines(), ["a[lpha beta] gamma", "second"]);
+
+        // Two lines, each by a triple click, the second with Ctrl.
+        press(&mut app, 1, 4, 3, NONE);
+        release(&mut app);
+        press(&mut app, 2, 4, 3, CTRL);
+        release(&mut app);
+        assert_eq!(app.text_lines(), ["[alpha beta gamma", "second]"]);
+        assert_eq!(app.editor().sels.len(), 1);
+
+        // A selection dragged with Ctrl up to another and no further.
+        press(&mut app, 1, 2, 2, NONE);
+        release(&mut app);
+        press(&mut app, 1, 11, 1, CTRL);
+        move_to(&mut app, 1, 6);
+        release(&mut app);
+        assert_eq!(app.text_lines(), ["[alpha beta] gamma", "second"]);
+        assert_eq!(app.editor().sels.len(), 1);
+        typed(&mut app, "x");
+        assert_eq!(text(&app), "x gamma\nsecond");
+        key(&mut app, Key::Char('z'), CTRL);
+
+        // Two in one line that both go to its end.
+        click(&mut app, 1, 3);
+        press(&mut app, 1, 9, 1, CTRL);
+        release(&mut app);
+        key(&mut app, Key::End, SHIFT);
+        assert_eq!(app.text_lines(), ["al[pha beta gamma]", "second"]);
+        assert_eq!(app.editor().sels.len(), 1);
+        key(&mut app, Key::Backspace, NONE);
+        assert_eq!(text(&app), "al\nsecond");
+    }
+
+    #[test]
+    fn ctrl_d_selects_the_next_place_with_the_selected_text() {
+        let mut app = app("total = total + subtotal;\nprint(total);");
+        click(&mut app, 1, 3);
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(
+            app.text_lines(),
+            ["[total] = total + subtotal;", "print(total);"]
+        );
+        key(&mut app, Key::Char('d'), CTRL);
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(
+            app.text_lines(),
+            ["[total] = [total] + subtotal;", "print([total]);"]
+        );
+        assert!(app.status_line().contains("Sel 15   3 cursors"));
+        assert_eq!(where_is(&app), (2, 12));
+        assert_eq!(message(&app), "");
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(
+            message(&app),
+            "Nothing more to select: the text is nowhere else"
+        );
+        assert_eq!(app.editor().sels.len(), 3);
+        for ch in ["s", "u", "m"] {
+            typed(&mut app, ch);
+        }
+        assert_eq!(text(&app), "sum = sum + subtotal;\nprint(sum);");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(
+            app.text_lines(),
+            ["[total] = [total] + subtotal;", "print([total]);"]
+        );
+
+        // Selected with the mouse, the text is taken wherever it is.
+        press(&mut app, 1, 1, 2, NONE);
+        release(&mut app);
+        for _ in 0..3 {
+            key(&mut app, Key::Char('d'), CTRL);
+        }
+        assert_eq!(
+            app.text_lines(),
+            ["[total] = [total] + sub[total];", "print([total]);"]
+        );
+
+        // Where there is no word, nothing happens.
+        click(&mut app, 1, 7);
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(message(&app), "No word at the cursor to select");
+        assert_eq!(
+            app.text_lines(),
+            ["total |= total + subtotal;", "print(total);"]
+        );
+    }
+
+    #[test]
+    fn ctrl_d_passes_over_a_place_that_runs_into_a_selection() {
+        // `aa` selected at the start of `aaaa`: it is there again one
+        // character on and two, across the selection and right beside it.
+        {
+            let mut app = app("aaaa");
+            press(&mut app, 1, 1, 1, NONE);
+            move_to(&mut app, 1, 3);
+            release(&mut app);
+            key(&mut app, Key::Char('d'), CTRL);
+            assert_eq!(app.text_lines(), ["[aa]aa"]);
+            assert_eq!(
+                message(&app),
+                "Nothing more to select: elsewhere the text runs into a selection"
+            );
+            typed(&mut app, "b");
+            assert_eq!(text(&app), "baa");
+        }
+
+        // With a character between, there is room for another.
+        let mut app = app("aaaa aaaaa");
+        press(&mut app, 1, 1, 1, NONE);
+        move_to(&mut app, 1, 3);
+        release(&mut app);
+        key(&mut app, Key::Char('d'), CTRL);
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(app.text_lines(), ["[aa]aa [aa]a[aa]"]);
+        assert_eq!(message(&app), "");
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(app.text_lines(), ["[aa]aa [aa]a[aa]"]);
+        assert_eq!(
+            message(&app),
+            "Nothing more to select: elsewhere the text runs into a selection"
+        );
+        typed(&mut app, "b");
+        assert_eq!(text(&app), "baa bab");
+    }
+
+    #[test]
+    fn ctrl_alt_down_and_up_add_cursors_in_the_column() {
+        let ctrl_alt = Mods {
+            ctrl: true,
+            shift: false,
+            alt: true,
+        };
+        let four = ["alpha o|ne", "beta|", "|", "gamma t|hree"];
+        let mut app = app("alpha one\nbeta\n\ngamma three");
+        click(&mut app, 1, 8);
+        for _ in 0..3 {
+            key(&mut app, Key::Down, ctrl_alt);
+        }
+        // At the end of the shorter line, at the start of the empty one,
+        // and in the column again where the line is long enough.
+        assert_eq!(app.text_lines(), four);
+        assert!(app.status_line().contains("Ln 4, Col 8   4 cursors"));
+        assert_eq!(message(&app), "");
+        app.render();
+        let lay = app.layout();
+        assert_eq!(
+            count_color(&app, lay.text, Theme::light().caret),
+            4 * 2 * 16
+        );
+
+        // On the last line there is no line below: pressed again and
+        // again, it adds nothing and says so.
+        for _ in 0..3 {
+            key(&mut app, Key::Down, ctrl_alt);
+            assert_eq!(message(&app), "No place below for another cursor");
+            assert_eq!(app.text_lines(), four);
+        }
+        typed(&mut app, "X");
+        assert_eq!(text(&app), "alpha oXne\nbetaX\nX\ngamma tXhree");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(app.text_lines(), four);
+
+        // Esc leaves the lowest, which was put last; and up again.
+        key(&mut app, Key::Escape, NONE);
+        assert_eq!(app.text_lines(), ["alpha one", "beta", "", "gamma t|hree"]);
+        for _ in 0..3 {
+            key(&mut app, Key::Up, ctrl_alt);
+        }
+        assert_eq!(app.text_lines(), four);
+        assert_eq!(where_is(&app), (1, 8));
+        key(&mut app, Key::Up, ctrl_alt);
+        assert_eq!(message(&app), "No place above for another cursor");
+        assert_eq!(app.text_lines(), four);
+
+        // With Shift as well it is another key.
+        click(&mut app, 1, 8);
+        let with_shift = Mods {
+            shift: true,
+            ..ctrl_alt
+        };
+        key(&mut app, Key::Down, with_shift);
+        assert_eq!(app.editor().sels.len(), 1);
+        assert_eq!(where_is(&app), (1, 8));
+    }
+
+    #[test]
+    fn ctrl_shift_d_copies_the_lines_of_the_cursors() {
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        let whole = "one\ntwo words\nthree";
+        let mut app = app(whole);
+        // Two cursors on one line: the line is there once more.
+        click(&mut app, 2, 2);
+        press(&mut app, 2, 7, 1, CTRL);
+        release(&mut app);
+        key(&mut app, Key::Char('d'), ctrl_shift);
+        assert_eq!(
+            app.text_lines(),
+            ["one", "two words", "t|wo wo|rds", "three"]
+        );
+        assert!(app.status_line().contains("Ln 3, Col 7   2 cursors"));
+        assert_eq!(message(&app), "");
+        key(&mut app, Key::Char('d'), ctrl_shift);
+        assert_eq!(
+            app.text_lines(),
+            ["one", "two words", "two words", "t|wo wo|rds", "three"]
+        );
+
+        // What is typed goes into the last copy, and Ctrl+Z takes back
+        // the typing and then a copy at a time.
+        typed(&mut app, "-");
+        assert_eq!(text(&app), "one\ntwo words\ntwo words\nt-wo wo-rds\nthree");
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(
+            app.text_lines(),
+            ["one", "two words", "t|wo wo|rds", "three"]
+        );
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), whole);
+        assert_eq!(app.text_lines(), ["one", "t|wo wo|rds", "three"]);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(message(&app), "Nothing to undo");
+
+        // Lines picked out by a drag are copied together, and the copy
+        // is what is picked out.
+        press(&mut app, 1, 2, 1, NONE);
+        move_to(&mut app, 2, 4);
+        release(&mut app);
+        key(&mut app, Key::Char('d'), ctrl_shift);
+        assert_eq!(
+            app.text_lines(),
+            ["one", "two words", "o[ne", "two] words", "three"]
+        );
+        assert_eq!(selection(&app), "ne\ntwo");
+
+        // Ctrl+D without Shift is still the next place with that text.
+        key(&mut app, Key::Escape, NONE);
+        press(&mut app, 1, 1, 2, NONE);
+        release(&mut app);
+        key(&mut app, Key::Char('d'), CTRL);
+        assert_eq!(
+            app.text_lines(),
+            ["[one]", "two words", "[one]", "two words", "three"]
+        );
+
+        // While the keys are the find bar's, no line is copied.
+        let copied = text(&app);
+        key(&mut app, Key::Char('f'), CTRL);
+        key(&mut app, Key::Char('d'), ctrl_shift);
+        assert_eq!(text(&app), copied);
+    }
+
+    #[test]
+    fn alt_down_and_up_move_the_lines_of_the_cursors() {
+        let alt = Mods {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        let whole = "one\ntwo words\nthree\nfour";
+        let mut app = app(whole);
+        // Two cursors on one line: the line goes down once.
+        click(&mut app, 2, 2);
+        press(&mut app, 2, 7, 1, CTRL);
+        release(&mut app);
+        key(&mut app, Key::Down, alt);
+        assert_eq!(app.text_lines(), ["one", "three", "t|wo wo|rds", "four"]);
+        assert!(app.status_line().contains("Ln 3, Col 7   2 cursors"));
+        assert_eq!(message(&app), "");
+        assert!(app.editor().doc.modified);
+        key(&mut app, Key::Down, alt);
+        assert_eq!(app.text_lines(), ["one", "three", "four", "t|wo wo|rds"]);
+
+        // At the end it stays, and says so, as often as it is asked.
+        for _ in 0..2 {
+            key(&mut app, Key::Down, alt);
+            assert_eq!(message(&app), "Nothing moved: the last line cannot go down");
+            assert_eq!(app.text_lines(), ["one", "three", "four", "t|wo wo|rds"]);
+        }
+        for _ in 0..3 {
+            key(&mut app, Key::Up, alt);
+            assert_eq!(message(&app), "");
+        }
+        assert_eq!(app.text_lines(), ["t|wo wo|rds", "one", "three", "four"]);
+        key(&mut app, Key::Up, alt);
+        assert_eq!(message(&app), "Nothing moved: the first line cannot go up");
+        assert_eq!(app.text_lines(), ["t|wo wo|rds", "one", "three", "four"]);
+
+        // What is typed goes into the line where it is now, and Ctrl+Z
+        // takes back the typing and then a line at a time.
+        typed(&mut app, "-");
+        assert_eq!(text(&app), "t-wo wo-rds\none\nthree\nfour");
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(app.text_lines(), ["one", "t|wo wo|rds", "three", "four"]);
+        for _ in 0..4 {
+            key(&mut app, Key::Char('z'), CTRL);
+        }
+        assert_eq!(text(&app), whole);
+        assert_eq!(app.text_lines(), ["one", "t|wo wo|rds", "three", "four"]);
+        assert_eq!(message(&app), "");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(message(&app), "Nothing to undo");
+
+        // Lines picked out by a drag go together and stay picked out.
+        press(&mut app, 2, 5, 1, NONE);
+        move_to(&mut app, 3, 3);
+        release(&mut app);
+        key(&mut app, Key::Down, alt);
+        assert_eq!(app.text_lines(), ["one", "four", "two [words", "th]ree"]);
+        assert_eq!(selection(&app), "words\nth");
+
+        // Alt+Shift+Down is not this key.
+        let alt_shift = Mods { shift: true, ..alt };
+        key(&mut app, Key::Up, alt_shift);
+        assert_eq!(app.text_lines(), ["one", "four", "two [words", "th]ree"]);
+
+        // While the keys are the find bar's, no line moves.
+        let moved = text(&app);
+        key(&mut app, Key::Char('f'), CTRL);
+        key(&mut app, Key::Up, alt);
+        assert_eq!(text(&app), moved);
+        assert_eq!(message(&app), "");
+    }
+
+    #[test]
+    fn escape_leaves_the_cursor_placed_last_and_then_drops_its_selection() {
+        let mut app = app("alpha one\nbeta two\ngamma three");
+        click(&mut app, 3, 1);
+        press(&mut app, 1, 1, 2, CTRL);
+        release(&mut app);
+        press(&mut app, 2, 6, 1, CTRL);
+        move_to(&mut app, 2, 9);
+        release(&mut app);
+        assert_eq!(
+            app.text_lines(),
+            ["[alpha] one", "beta [two]", "|gamma three"]
+        );
+        key(&mut app, Key::Escape, NONE);
+        assert_eq!(app.text_lines(), ["alpha one", "beta [two]", "gamma three"]);
+        key(&mut app, Key::Escape, NONE);
+        assert_eq!(app.text_lines(), ["alpha one", "beta two|", "gamma three"]);
+    }
+
+    #[test]
+    fn ctrl_with_a_drag_or_a_double_click_adds_a_selection() {
+        let mut app = app("alpha one\nbeta two\ngamma three");
+        press(&mut app, 1, 1, 2, NONE);
+        release(&mut app);
+        assert_eq!(selection(&app), "alpha");
+
+        // The mouse hardly ever keeps still between press and release.
+        let (x, y) = app.cell_to_pixel(2, 6).unwrap();
+        press(&mut app, 2, 6, 1, CTRL);
+        app.handle(Event::MouseMove { x: x + 1, y: y + 1 });
+        release(&mut app);
+        assert_eq!(
+            app.text_lines(),
+            ["[alpha] one", "beta |two", "gamma three"]
+        );
+
+        // Dragged, the new one grows and shrinks beside the others, and
+        // is one with those it runs into for as long as it does.
+        press(&mut app, 3, 7, 1, CTRL);
+        move_to(&mut app, 3, 10);
+        assert_eq!(selection(&app), "alpha\nthr");
+        move_to(&mut app, 2, 3);
+        assert_eq!(
+            app.text_lines(),
+            ["[alpha] one", "be[ta two", "gamma ]three"]
+        );
+        move_to(&mut app, 1, 3);
+        assert_eq!(app.text_lines(), ["[alpha one", "beta two", "gamma ]three"]);
+        move_to(&mut app, 3, 4);
+        release(&mut app);
+        assert_eq!(
+            app.text_lines(),
+            ["[alpha] one", "beta |two", "gam[ma ]three"]
+        );
+        assert_eq!(where_is(&app), (3, 4));
+
+        // A word, by the two clicks a double click arrives as; a line, by
+        // its number.
+        click(&mut app, 1, 1);
+        press(&mut app, 2, 7, 1, CTRL);
+        release(&mut app);
+        press(&mut app, 2, 7, 2, CTRL);
+        release(&mut app);
+        assert_eq!(
+            app.text_lines(),
+            ["|alpha one", "beta [two]", "gamma three"]
+        );
+        let (_, y) = app.cell_to_pixel(3, 1).unwrap();
+        app.handle(Event::MouseDown {
+            x: 10,
+            y,
+            button: Button::Left,
+            clicks: 1,
+            mods: CTRL,
+        });
+        release(&mut app);
+        assert_eq!(
+            app.text_lines(),
+            ["|alpha one", "beta [two]", "[gamma three]"]
+        );
+        typed(&mut app, "-");
+        assert_eq!(text(&app), "-alpha one\nbeta -\n-");
+
+        // With Shift as well it is a Shift+click, which leaves one.
+        let both = Mods {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        press(&mut app, 1, 4, 1, both);
+        release(&mut app);
+        assert_eq!(app.editor().sels.len(), 1);
+        assert!(!selection(&app).is_empty());
+    }
+
+    #[test]
+    fn the_view_stays_with_the_cursor_that_was_placed_last() {
+        let lines: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+        let mut app = app(&lines);
+        click(&mut app, 3, 5);
+        app.handle(Event::Wheel {
+            dx: 0,
+            dy: -40,
+            mods: NONE,
+        });
+        let top = app.editor().top;
+        assert!(top > 100, "top is {top}");
+        press(&mut app, top + 5, 5, 1, CTRL);
+        release(&mut app);
+        assert_eq!(app.editor().top, top, "a click moves nothing");
+        assert_eq!(where_is(&app), (top + 5, 5));
+        typed(&mut app, "X");
+        key(&mut app, Key::Backspace, NONE);
+        typed(&mut app, "Y");
+        key(&mut app, Key::Right, NONE);
+        assert_eq!(app.editor().top, top, "nor does typing at both");
+        assert!(text(&app).starts_with("line 1\nline 2\nlineY 3\n"));
+        assert_eq!(app.text_lines()[4], format!("lineY |{}", top + 5));
+
+        // Undo and redo come back to it too.
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('y'), CTRL);
+        assert_eq!(app.editor().top, top);
+        assert_eq!(where_is(&app), (top + 5, 6));
+
+        // The other way round: the one further up was placed last.
+        key(&mut app, Key::Home, CTRL);
+        click(&mut app, 3, 5);
+        app.handle(Event::Wheel {
+            dx: 0,
+            dy: -40,
+            mods: NONE,
+        });
+        click(&mut app, top + 5, 5);
+        app.handle(Event::Wheel {
+            dx: 0,
+            dy: 60,
+            mods: NONE,
+        });
+        assert_eq!(app.editor().top, 0);
+        press(&mut app, 3, 5, 1, CTRL);
+        release(&mut app);
+        typed(&mut app, "Z");
+        assert_eq!(app.editor().top, 0);
+        assert_eq!(where_is(&app), (3, 6));
+        assert_eq!(app.editor().sels.len(), 2);
+    }
+
+    #[test]
+    fn a_drag_is_over_once_the_text_was_edited_under_it() {
+        // With Ctrl held and without: the places the drag remembers are
+        // no longer places in the text.
+        for held in [CTRL, NONE] {
+            let mut app = app("alpha one\nbeta two\ngamma three");
+            click(&mut app, 1, 1);
+            press(&mut app, 3, 12, 1, held);
+            for _ in 0..8 {
+                key(&mut app, Key::Backspace, NONE);
+            }
+            assert_eq!(text(&app), "alpha one\nbeta two\ngam");
+            let before = app.editor().sels.clone();
+            move_to(&mut app, 3, 2);
+            assert_eq!(app.editor().sels, before, "nothing is selected by it");
+            release(&mut app);
+            typed(&mut app, "!");
+            app.render();
+            assert!(text(&app).ends_with("\ngam!"));
+        }
+    }
+
+    #[test]
     fn double_click_selects_words_and_triple_click_lines() {
         let mut app = app("alpha beta gamma\nsecond line\nthird");
         press(&mut app, 1, 8, 2, NONE);
@@ -4181,6 +4907,148 @@ mod tests {
         key(&mut app, Key::Char('v'), CTRL);
         assert_eq!(text(&app), "three\n\nthree\n  two words");
         assert_eq!(where_is(&app), (2, 1));
+    }
+
+    #[test]
+    fn a_line_with_two_cursors_is_cut_and_pasted_once() {
+        let whole = "one\ntwo words\nthree\nfour";
+        let mut app = app(whole);
+        click(&mut app, 2, 2);
+        press(&mut app, 2, 7, 1, CTRL);
+        release(&mut app);
+        assert_eq!(app.text_lines(), ["one", "t|wo wo|rds", "three", "four"]);
+
+        // Cut: the line goes once, and the line below is left alone.
+        key(&mut app, Key::Char('x'), CTRL);
+        assert_eq!(text(&app), "one\nthree\nfour");
+        assert_eq!(app.clipboard.get().as_deref(), Some("two words\n"));
+        assert_eq!(message(&app), "Cut line 2");
+        assert_eq!(app.text_lines(), ["one", "|three", "four"]);
+
+        // Pasted back, it is there once.
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), whole);
+        key(&mut app, Key::Char('z'), CTRL);
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(app.text_lines(), ["one", "t|wo wo|rds", "three", "four"]);
+
+        // Copied, it is on the clipboard once, and pasted once above
+        // the line, with both cursors where they were in it.
+        key(&mut app, Key::Char('c'), CTRL);
+        assert_eq!(app.clipboard.get().as_deref(), Some("two words\n"));
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(
+            app.text_lines(),
+            ["one", "two words", "t|wo wo|rds", "three", "four"]
+        );
+    }
+
+    #[test]
+    fn lines_cut_at_several_cursors_go_back_where_they_were() {
+        let whole = "one\ntwo\nthree\nfour\nfive\nsix";
+        /// Puts a cursor on each of `lines`, the first by a click.
+        fn cursors(app: &mut App, lines: &[usize]) {
+            click(app, lines[0], 2);
+            for &line in &lines[1..] {
+                press(app, line, 3, 1, CTRL);
+                release(app);
+            }
+        }
+
+        // Lines 2 and 4, which are apart: a cursor stays where each was,
+        // and each gets its own line back.
+        let mut app = app(whole);
+        cursors(&mut app, &[2, 4]);
+        key(&mut app, Key::Char('x'), CTRL);
+        assert_eq!(app.text_lines(), ["one", "|three", "|five", "six"]);
+        assert_eq!(app.clipboard.get().as_deref(), Some("two\nfour\n"));
+        assert_eq!(message(&app), "Cut 2 lines");
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), whole);
+        assert_eq!(
+            app.text_lines(),
+            ["one", "two", "|three", "four", "|five", "six"]
+        );
+        // One Ctrl+Z for the paste, one for the cut.
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), "one\nthree\nfive\nsix");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app), whole);
+
+        // Lines 2 and 3, one after the other: one cursor is left, and
+        // it gets both.
+        cursors(&mut app, &[2, 3]);
+        key(&mut app, Key::Char('x'), CTRL);
+        assert_eq!(app.text_lines(), ["one", "|four", "five", "six"]);
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), whole);
+
+        // Lines 2, 3 and 5: two cursors, the first for two lines.
+        cursors(&mut app, &[2, 3, 5]);
+        key(&mut app, Key::Char('x'), CTRL);
+        assert_eq!(app.text_lines(), ["one", "|four", "|six"]);
+        assert_eq!(app.clipboard.get().as_deref(), Some("two\nthree\nfive\n"));
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), whole);
+
+        // Pasted a second time, each cursor gets its lines again.
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(
+            text(&app),
+            "one\ntwo\nthree\ntwo\nthree\nfour\nfive\nfive\nsix"
+        );
+    }
+
+    #[test]
+    fn lines_copied_at_several_cursors_are_shared_out_among_as_many() {
+        // Copied at two cursors and pasted at the same two: each line
+        // once more above itself.
+        let mut app = app("one\ntwo\nthree\nfour");
+        click(&mut app, 1, 2);
+        press(&mut app, 3, 2, 1, CTRL);
+        release(&mut app);
+        key(&mut app, Key::Char('c'), CTRL);
+        assert_eq!(app.clipboard.get().as_deref(), Some("one\nthree\n"));
+        assert_eq!(message(&app), "Copied 2 lines");
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), "one\none\ntwo\nthree\nthree\nfour");
+
+        // At one cursor, or at three, there is no sharing out: all of it
+        // goes in at each.
+        click(&mut app, 3, 1);
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), "one\none\none\nthree\ntwo\nthree\nthree\nfour");
+        key(&mut app, Key::Char('z'), CTRL);
+        click(&mut app, 1, 1);
+        press(&mut app, 3, 1, 1, CTRL);
+        release(&mut app);
+        press(&mut app, 6, 1, 1, CTRL);
+        release(&mut app);
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(
+            text(&app),
+            "one\nthree\none\none\none\nthree\ntwo\nthree\nthree\none\nthree\nfour"
+        );
+        key(&mut app, Key::Char('z'), CTRL);
+
+        // One line copied goes in at every cursor.
+        click(&mut app, 3, 1);
+        key(&mut app, Key::Char('c'), CTRL);
+        click(&mut app, 1, 1);
+        press(&mut app, 6, 1, 1, CTRL);
+        release(&mut app);
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(text(&app), "two\none\none\ntwo\nthree\nthree\ntwo\nfour");
+
+        // Text that came to the clipboard from elsewhere is not lines
+        // of this editor's, however it reads: it goes in at the cursors,
+        // which are before `one` and `four`.
+        app.clipboard.set("A\nB\n");
+        key(&mut app, Key::Char('v'), CTRL);
+        assert_eq!(
+            text(&app),
+            "two\nA\nB\none\none\ntwo\nthree\nthree\ntwo\nA\nB\nfour"
+        );
     }
 
     #[test]

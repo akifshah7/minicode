@@ -6,11 +6,12 @@
 //! ```text
 //! type TEXT                 type the rest of the line, a key at a time
 //! key CHORD [COUNT]         press a key, e.g. `key ctrl+s`, `key shift+down 3`
-//! click PLACE [shift]       click the left button
-//! doubleclick PLACE         select a word
-//! tripleclick PLACE         select a line
+//! click PLACE [shift|ctrl]  click the left button; with `ctrl` the click
+//!                           adds a cursor
+//! doubleclick PLACE [ctrl]  select a word
+//! tripleclick PLACE [ctrl]  select a line
 //! drag PLACE PLACE          press at the first place, release at the second
-//! press PLACE [shift]       press the left button and keep it down
+//! press PLACE [shift|ctrl]  press the left button and keep it down
 //! move PLACE                move the mouse, dragging if the button is down
 //! hold MILLISECONDS         let that much time pass for the editor, at once,
 //!                           as when the mouse is held still during a drag
@@ -217,11 +218,7 @@ fn parse_line(line: &str) -> Result<Command, String> {
         }
         "click" | "doubleclick" | "tripleclick" => {
             let at = place(&mut words)?;
-            let mut mods = Mods::NONE;
-            if words.first() == Some(&"shift") {
-                words.remove(0);
-                mods.shift = true;
-            }
+            let mods = held(&mut words);
             let clicks = match name {
                 "click" => 1,
                 "doubleclick" => 2,
@@ -235,11 +232,7 @@ fn parse_line(line: &str) -> Result<Command, String> {
         },
         "press" => {
             let at = place(&mut words)?;
-            let mut mods = Mods::NONE;
-            if words.first() == Some(&"shift") {
-                words.remove(0);
-                mods.shift = true;
-            }
+            let mods = held(&mut words);
             Command::Press { at, mods }
         }
         "move" => Command::Move(place(&mut words)?),
@@ -345,6 +338,18 @@ fn take<'a>(words: &mut Vec<&'a str>, what: &str) -> Result<&'a str, String> {
     } else {
         Ok(words.remove(0))
     }
+}
+
+/// The key held down with a click, if the next word names one.
+fn held(words: &mut Vec<&str>) -> Mods {
+    let mut mods = Mods::NONE;
+    match words.first() {
+        Some(&"shift") => mods.shift = true,
+        Some(&"ctrl") => mods.ctrl = true,
+        _ => return mods,
+    }
+    words.remove(0);
+    mods
 }
 
 fn number<T: std::str::FromStr>(word: &str) -> Result<T, String> {
@@ -824,7 +829,10 @@ mod tests {
     #[test]
     fn mouse_holding_commands_are_parsed() {
         assert_eq!(
-            commands("press 4:7\npress 10 20 shift\nmove 300 -15\nmove 2:3\nhold 250\nrelease"),
+            commands(
+                "press 4:7\npress 10 20 shift\nmove 300 -15\nmove 2:3\nhold 250\nrelease\n\
+                 click 3:5 ctrl\ndoubleclick 1:1 ctrl\npress 2:2 ctrl"
+            ),
             [
                 Command::Press {
                     at: Place::Cell(4, 7),
@@ -838,6 +846,20 @@ mod tests {
                 Command::Move(Place::Cell(2, 3)),
                 Command::Hold(250),
                 Command::Release,
+                Command::Click {
+                    at: Place::Cell(3, 5),
+                    clicks: 1,
+                    mods: Mods::CTRL
+                },
+                Command::Click {
+                    at: Place::Cell(1, 1),
+                    clicks: 2,
+                    mods: Mods::CTRL
+                },
+                Command::Press {
+                    at: Place::Cell(2, 2),
+                    mods: Mods::CTRL
+                },
             ]
         );
     }

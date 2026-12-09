@@ -282,6 +282,68 @@
   after Ctrl+P and a key takes 1 to 3 ms on average, 14 ms at the most.
   A thread lists the folder, again at every opening; the list from the
   time before is offered meanwhile
+- [x] A second cursor, and more: a click with Ctrl held adds a cursor
+  to those that are there. What is typed goes in at every cursor, and
+  Backspace, Delete, Enter, the arrow keys and the rest of the keys work
+  at all of them. The status line says how many there are
+- [x] Ctrl with a double click adds a word, with a triple click or on a
+  line number a line, and dragged a selection; typing takes the place of
+  everything selected
+- [x] Cursors that come to the same place become one, as when one is at
+  the end of a line, one at the start of the next, and Backspace is
+  pressed. Selections that grow until they overlap, or only touch,
+  become one selection. What is typed then goes in once
+- [x] Ctrl+Alt+Down adds a cursor on the line below every cursor, in
+  the same column, and Ctrl+Alt+Up on the line above: pressed four
+  times, a column of five to type into
+- [x] On a line that does not reach the column the new cursor is at the
+  end of the line, and the one after it, on a longer line, is in the
+  column again. Past the last line and the first nothing is added, and
+  no two cursors are ever in one place, however often the key is pressed
+- [x] Ctrl+D adds the next place with what is selected: a selection
+  there too, brought into view, and round the end of the text to the
+  start. The status line says when there is no place left
+- [x] Ctrl+D with nothing selected takes the word at the cursor, and from
+  then on only places where it is a word of its own: `count`, not
+  `recount`. Text selected by hand is taken wherever it is
+- [x] Ctrl+D never takes a place that runs into a selection or touches
+  one: with `aa` selected in `aaaa` nothing is added, in `aaaaa` the `aa`
+  at the end
+- [x] Ctrl+D stays quick in big files: in 30 MB, 10 to 14 ms to a place
+  15 MB on and 22 to 28 ms to find that there is none
+- [x] Copy and cut with nothing selected take the line of every cursor,
+  each line once: two cursors in one line cut that line and no other,
+  and it is pasted back once
+- [x] Lines cut at several cursors and pasted straight back go where
+  they were, each cursor getting its own; lines copied at several
+  cursors and pasted at as many go one to each
+- [x] Alt+Down moves the line of the cursor one line down, Alt+Up one
+  line up; with lines selected, all of them. The cursor and what is
+  selected go with the line. At the first or the last line it stays
+  where it is, and the status line says so
+- [x] A line with several cursors on it moves once. Cursors on lines
+  that follow each other move those lines together; cursors that are
+  apart each move their own line, and none moves when one of them is
+  at the edge, so Alt+Up after Alt+Down gives the text that was there
+- [x] Moving lines stays quick in big files: in 30 MB, under 0.1 ms for
+  one line or for a block of any size, 6 to 8 ms for 1,000 lines apart
+- [x] Ctrl+Shift+D copies the line of the cursor below itself, and with
+  lines selected all of them; the cursor and what is selected are in
+  the copy. Pressed again it makes another, and each press is one step
+  of undo
+- [x] A line with several cursors on it is copied once. Cursors on
+  lines that follow each other give those lines once more under the
+  last of them; cursors that are apart each get their line under itself
+- [x] Copying lines stays quick in big files: in 30 MB, under 0.1 ms
+  for one line or for a block of any size, which shares its memory with
+  the lines it was copied from; 3 to 4 ms for 1,000 lines apart
+- [x] One Ctrl+Z takes a step back at every cursor, and puts the cursors
+  back
+- [x] The view stays with the cursor that was put last, so a second
+  cursor can be far from the first: neither the click nor the typing
+  moves the view away from it
+- [x] Esc, or a click without Ctrl, goes back to one cursor; Esc keeps
+  the one that was put last
 - [x] Script mode with screenshots (`--script`), for running without a
   keyboard, including held mouse drags
 
@@ -524,6 +586,67 @@ further down, under its name.
 - [ ] With two windows open, the one switched last decides the theme of
   the next start
 
+### Several cursors
+
+- [ ] No selection by columns: Ctrl+Alt+Down and Up add bare cursors,
+  also under a cursor that has something selected
+- [ ] Two cursors of one line that come to the end of the same shorter
+  line are one from there on, in the column of the first
+- [ ] A cursor that was added cannot be taken back by a key: Ctrl+Z
+  undoes edits, not cursors
+- [ ] Ctrl+D: the case must match, and whether only whole words are
+  taken goes by how it began, with no option for either. A place cannot
+  be passed over to get the one after it, the last one cannot be given
+  back, and there is no key for all places at once
+- [ ] Ctrl+D looks for the text of the selection put last; the others
+  may hold other text
+- [ ] Of text that repeats without a gap (`aa` in `aaaa`, `--` in a
+  line of `-`), Ctrl+D cannot take every place: it leaves a character
+  between those it takes, since a place right beside a selection would
+  become one with it
+- [ ] Ctrl+D searches in one go, on the window's thread, as far as the
+  next place: 22 to 28 ms for all of 30 MB; a longer text was not
+  measured. With the keys in the find bar it does nothing
+- [ ] One cursor of several cannot be taken away again. A Ctrl+click on
+  it does nothing; Esc or a click without Ctrl leaves one, and the
+  others have to be put again
+- [ ] A Ctrl+click inside something selected adds nothing: the selection
+  stays as it is
+- [ ] Only the cursor put last is kept in view. Nothing shows that
+  others are outside it but the count in the status line, which also
+  gives the place of that one only
+- [ ] Paste puts the whole clipboard in at every cursor, but for whole
+  lines taken at as many cursors. What was copied from several
+  selections is one text, a line for each, and is not shared out among
+  the cursors again; nor is text from another program
+- [ ] A last line without a line break that was cut at its own cursor
+  goes back in above the line before it, as it does with one cursor
+- [ ] A Shift+click, a hit of the find bar and go to line leave one
+  cursor. The bracket at the cursor is picked out only while there is
+  one
+- [ ] The session keeps one cursor of several, the one put last
+- [ ] Alt+Up and Down move nothing when one of several cursors is on
+  the first or the last line: the others cannot be moved without it
+- [ ] A line moved down past the empty line that ends a text becomes a
+  last line without a line break, with the empty line above it; Alt+Up
+  puts that right again
+- [ ] Whole lines selected with their line breaks, the last of them
+  empty, lose that empty line from the selection when they are moved to
+  the very end of a text, and Alt+Up then leaves it behind
+- [ ] Ctrl+Shift+D copies whole lines, also when only part of a line is
+  selected: no key copies just what is selected. The copy goes below,
+  with the cursors in it; none goes above, and Alt+Shift+Down and Up do
+  nothing
+- [ ] With the keys in the find bar Alt+Down and Up and Ctrl+Shift+D do
+  nothing
+- [ ] In a file with line ends of both kinds, a line keeps the `\r` it
+  has when it moves, also when it becomes the last line
+- [ ] Ctrl+click with a real mouse, Ctrl+D, Ctrl+Shift+D, Alt+Down and
+  Up and Ctrl+Alt+Down and Up
+  were only tried under Xvfb. A desktop that keeps Ctrl+Alt+Up and Down
+  for itself, as some do for changing workspaces, would leave the
+  Ctrl+click
+
 ### Typing help
 
 - [ ] Nothing goes back a level by itself after `return`, `break` or
@@ -595,9 +718,11 @@ The five named for the project:
 - [x] Search across a folder, with results to jump to
 - [x] That search without what git ignores, as the quick opener, with an
   option to take it in and a box to say which files to look in
-- [ ] Multiple cursors: add with Ctrl+click and Ctrl+Alt+Up/Down, select
-  next match, column selection (the editing core already handles several
-  cursors)
+- [x] Multiple cursors: add with Ctrl+click; what is typed goes into all
+  of them
+- [x] Multiple cursors: select next match, with Ctrl+D
+- [x] Multiple cursors: add with Ctrl+Alt+Up/Down
+- [ ] Multiple cursors: column selection
 
 Needed before it can replace an everyday editor, besides the gaps above (my
 suggestions, in the order I would do them):
@@ -623,7 +748,8 @@ Smaller things:
 - [ ] Settings for what is now fixed or read off the file: tabs or spaces
   and how many, the width a tab is shown at, the typing help and the
   colouring on or off
-- [ ] Duplicate and move lines
+- [x] Move lines up and down, with Alt+Up and Alt+Down
+- [x] Duplicate lines, with Ctrl+Shift+D
 - [ ] Show spaces, tabs and line ends; convert line ends and encoding; read
   UTF-16 files
 - [ ] Word wrap

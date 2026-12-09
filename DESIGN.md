@@ -97,10 +97,174 @@ that fits from column 0 takes the view back to column 0.
 The editor keeps a sorted list of selections, each an anchor and a head (the
 cursor). Every command is written for the list: moves map each selection and
 merge those that meet; edits produce one replacement per selection and are
-applied last to first. Today the interface only ever makes one selection;
-multiple cursors need ways to add more, not a rewrite. All text changes go
-through `Document::replace`, and every command that makes one goes through
-`Editor::record`, which notes it for undo.
+applied last to first. All text changes go through `Document::replace`,
+and every command that makes one goes through `Editor::record`, which notes
+it for undo.
+
+**Several cursors.** A click with Ctrl held adds a cursor to those that
+are there (`Editor::select_beside`; see Mouse and clipboard), Ctrl+D
+adds the next place with what is selected, Ctrl+Alt+Down and Up add
+a cursor on the next line, Alt+Down and Up move the lines the
+cursors are on, and Ctrl+Shift+D copies them (all below). Nothing else had to change for
+them: typing, Backspace, Delete, Enter, the moves, the typing
+help and undo were written for the list, and the window already drew
+every cursor and counted them in the status line.
+
+One of the selections is the one the view follows: the one that was
+placed last (`Editor::cursor`, kept as an index into the list). It is
+where the status line says the cursor is, where the find bar looks from,
+and what the session keeps. Following the first in the text instead would
+take the view away from a cursor that was just put somewhere further
+down, at the click or at the first key after it. The index stays right
+without being looked after as long as a command gives every selection a
+new place in order, which is what commands do; where selections are
+sorted and merged it is followed through that, and where the edits of two
+cursors run into each other and become one, through that. A selection
+that became part of another passes it on to what the two have become. An
+undo step keeps it with the selections, before and after.
+
+No two selections share a place. Cursors that come to the same place
+become one, and so do selections that overlap or that only touch, the
+end of one being the start of the next: two side by side would be drawn
+as one block and still take what is typed twice. A cursor at either end
+of a selection becomes part of it for the same reason. What they become
+runs forwards if all of them did, with its cursor at its end, and
+otherwise has its cursor at its start. Of two cursors in one place the
+one that was there first stays as it is, with the column it is keeping
+for Up and Down.
+
+Esc leaves one cursor of several, the one the view follows, with what it
+has selected; pressed again it drops that selection, as it always did. A
+click without Ctrl leaves one too, as does everything that selects one
+place: Ctrl+A, a Shift+click, a hit of the find bar, go to line.
+
+**Ctrl+D** (`Editor::select_next`). With something selected, the next
+place where that text is gets a selection too, made the same way round,
+and becomes the one the view follows; a place out of view is brought to
+the middle of it, as a hit of the find bar is. What is looked for is the
+text of the selection that was put last, letter for letter, capitals
+included. The search starts one byte after the start of that selection,
+goes to the end of the text, and then from the start of the text up to
+the selection: so pressing it again and again goes down the text, round
+its end, and stops when no place is left, which the status line says.
+
+A place is not taken if it would share a character with a selection that
+is there, or only touch one, since the two would become one (above). So
+with `aa` selected at the start of `aaaa` nothing is added: `aa` is there
+again one character on, across the selection, and two on, right beside
+it. In `aaaaa` the `aa` at the end is taken, with one `a` left between.
+The same holds for a bare cursor in the way. The status line tells the
+two cases apart: "the text is nowhere else", or "elsewhere the text runs
+into a selection".
+
+With nothing selected, Ctrl+D selects the word at each cursor: the one
+the cursor is in or before, or else the one it is after; a cursor at no
+word stays as it is. From then on only places where the text stands as a
+word of its own are taken, so that `count` begun this way is not found in
+`recount` or `count_all`; text selected any other way, also a whole word
+by a double click, is taken wherever it is. The editor does not keep a
+mode for this that every other command would have to end. It remembers
+the selections the last Ctrl+D left, with the number of the text, and
+looks for whole words while those are still the selections there are.
+
+The search is not the find bar's. That one keeps every hit of one
+question up to date; this is a new question at every press, answered once
+(`find::first_from`, which uses the same comparing of bytes), in one go on
+the window's thread. Measured in 30 MB of code (`next_place_timing`, run
+three times): 10 to 14 ms to a place 15 MB on, 22 to 28 ms to find that
+there is none, 5 to 6 ms for 500 presses with the places a line apart and
+5 to 7 ms for 500 in a megabyte of `a`, where every place lies across
+its neighbours.
+
+**Ctrl+Alt+Down and Ctrl+Alt+Up** (`Editor::add_cursors`). Every cursor
+gets another on the line below it, or above it, in the same column, so
+that a cursor pressed down four times is a column of five, and two
+cursors that are apart each grow a column of their own. A selection gets
+a bare cursor under its own.
+
+The column is a column of the screen, the one Up and Down go by. On a
+line that does not reach it the new cursor is at the end of that line,
+at the start of an empty one, and keeps the column, as a cursor that Down
+took there does; the cursor after it, on a line that is long enough, is
+in the column again. That is kept in the cursor itself, in what
+`Selection::goal` already was for Up and Down, so nothing else has to
+remember where the column began; and as there, typing or a move sideways
+makes the place a cursor is in its column.
+
+No two cursors come to be in one place by it. Below the last line and
+above the first there is no line, so a cursor there gets none, where the
+Down key would go to the end of the text, onto the cursor's own line:
+pressed again and again on the last line it adds nothing, and the status
+line says so. A new cursor that comes to a place that has a cursor,
+because the column was grown that way before or two cursors of a line
+meet at the end of a shorter one, is one with it, and the one that was
+there keeps its column. Without that last rule the second press of two
+would lose the column on a short line and put a cursor too many on the
+line after it. The view goes to the lowest of the new cursors, upwards
+to the highest.
+
+**Alt+Down and Alt+Up** (`Editor::move_lines`). The lines with a cursor
+or any part of a selection on them go one line down, or up, and the line
+they pass goes to their other side. The lines are the ones Tab and
+Ctrl+/ work on: a selection that ends at the very start of a line does
+not reach that line. Every cursor and selection goes with its line and
+keeps its column, so what was selected is still selected and what is
+typed next goes in where it would have.
+
+A line is moved once, however many cursors are on it. Lines that follow
+each other move as one block: cursors on two neighbouring lines do not
+make those two change places, which would leave the text as it was at
+every second press; both pass the next line together. Blocks with other
+lines between them each pass one line and stay as far apart as they
+were. Each block has its own line to pass, so no two edits meet.
+
+When a block is at the first line going up, or at the last going down,
+nothing moves at all, the other blocks neither, and the status line says
+so. Moving the ones that can would bring them up against the one that
+cannot, and from then on they would be one block: the lines between
+would be gone from between them, and the opposite key would not put them
+back. As it is, Alt+Up after Alt+Down gives the text that was there.
+(One case is left where it does not: lines selected with the line break
+after them, the last of them empty, that are moved to the very end of a
+text. There is nothing after that empty line to select, so the selection
+ends before it and the way back leaves it behind.)
+
+The line breaks stay between the lines. A last line without a line break
+that goes up leaves the text without one at its end, and a line that
+goes down past it becomes the last line without one. The empty line
+after a last line break is a line like any other and can be passed.
+
+Only the passed line is taken out of the text and put in again on the
+other side, whatever the size of the block: two edits of the rope for
+each block, in one step of undo for each press. Measured in 30 MB
+(`move_lines_timing`, run three times): 10 to 39 µs for one line and
+for a block of all 30 MB alike, 6 to 8 ms for 1,000 lines that are
+apart; in the window, with the picture drawn, 0.2 to 0.3 ms for either. The brackets
+that can still be typed over are moved with their lines, so `(` typed,
+the line moved and `)` typed is still one pair.
+
+**Ctrl+Shift+D** (`Editor::duplicate_lines`). The lines with a cursor or
+any part of a selection on them are there a second time, below
+themselves, and every cursor and selection is in the copy, where it was
+in the line: pressed again it makes another, and what is typed goes into
+the newest. The lines are found as for Alt+Down, in the same blocks
+(`Editor::line_blocks`), so a line is copied once however many cursors
+are on it, cursors on two neighbouring lines give both lines under
+both, not each under itself, and blocks that are apart each get their
+copy under themselves. It is whole lines also when only part of one is
+selected. A last line without a line break gets one between it and its
+copy, and the text still ends without one.
+
+The new text is put together from the old one with `rope::Builder`, as
+replacing every hit is, each block going in twice: what goes in whole
+is shared with the old text and not copied, so a block of 30 MB costs
+no more time than a line, and the memory only of the few pieces at its
+ends. Measured in 30 MB (`duplicate_lines_timing`, run three times): 16
+to 42 µs for one line, 21 to 23 µs for a block of all 30 MB, 3 to 4 ms
+for 1,000 lines that are apart; in the window, with the picture drawn,
+0.2 to 0.3 ms. A first version that took the block out as a string and
+put it in again needed 103 to 111 ms for the 30 MB. The brackets that
+can still be typed over go with the cursors into the copy.
 
 ## Undo and redo
 
@@ -191,6 +355,23 @@ however wide it is. Past the end of a line it is the line end; below the last
 line, the end of the text. Double and triple clicks take the word or line
 under the pixel, and a drag begun that way grows by words or lines.
 
+With Ctrl held, the click adds to what is selected instead of taking its
+place: a cursor, or with a double click a word, with a triple click or on
+a line number a line, and dragged a selection. The drag remembers the
+selections that were there at the press and at every move puts them back
+with the new one beside them, so the new one can grow up to a neighbour
+or into it, be one with it meanwhile, and let go of it again when the
+mouse comes back. A Ctrl+click on a place that has a cursor already, or inside
+something selected, changes nothing but which one the view follows. With
+Shift held as well it is a Shift+click.
+
+A drag remembers places in the text: where it began, and with Ctrl the
+other selections. If the text is edited while the button is down, by a
+key, those are no longer places in it, so the first move of the mouse
+after that ends the drag and selects nothing. (Before, it selected from
+where the drag began in the old text, which could be past the end of the
+new one, and the next key typed there ended the program.)
+
 The keyboard keeps four columns clear beside the cursor; the mouse does not,
 because what was clicked is already on screen and a click that shifted the
 view would move the text from under the pointer. The view moves for the mouse
@@ -211,6 +392,18 @@ where it was in its own line. Text that reached the
 clipboard any other way, and any paste over a selection, goes in at the
 cursor, which ends after it. An empty line is not copied, so it cannot wipe
 the clipboard; cutting it still removes it.
+
+With several cursors and nothing selected, the lines of all of them are
+taken, each once however many cursors it has: two cursors in one line cut
+that line and no other. The editor also remembers which of the lines
+belonged to which cursor, as the lengths of the pieces of what it put on
+the clipboard. Copied, every line is a piece. Cut, lines that follow one
+another are one piece, because what is left of them is one cursor, where
+they were. A paste of such lines at as many lines with a cursor as there
+are pieces gives each its own piece, above it; so lines cut at several
+cursors and pasted straight back are where they were, and lines copied at
+several cursors are each there twice. At any other number of cursors all
+the lines go in above each of them, as one line does.
 
 ## Tabs
 
@@ -355,7 +548,8 @@ format is described at the top of `session.rs`):
     active 1
 
 A cursor is kept as line and column, not as a place in the text, so it
-still means something when the file has changed.
+still means something when the file has changed. Of several cursors only
+the one the view follows is kept.
 
 **Nothing in it is trusted.** The file may be old, edited by hand or not a
 session at all, and the files it names may have changed or gone:
@@ -1580,7 +1774,9 @@ waiting for input, then exits. Commands become the same `Event`s real input
 produces and go through the same code; places in the text can be given as
 `LINE:COL`, tabs and their close crosses as `tab:N` and `close:N`, and rows
 of the file tree by name as `tree:src/main.rs`, which are turned into a
-pixel and clicked. `type` sends one character at a time, as a keyboard does.
+pixel and clicked. `ctrl` after the place of a `click`, `doubleclick`,
+`tripleclick` or `press` holds Ctrl for it, as `shift` holds Shift.
+`type` sends one character at a time, as a keyboard does.
 `status` prints the status line, `tabs` the tab bar, `tree` the file tree,
 `text` the lines in view with the cursor and the selection marked, and
 `colours` the lines in view with a letter under every coloured character
@@ -1625,7 +1821,78 @@ amount on every run and no script has to sleep.
 `cargo test --offline` runs unit tests in each file: the rope against a plain
 string under random edits, file round trips, every editor command, the file
 tree against real folders, and the app driven by events with the drawn
-pixels checked. For colouring, each scanner is checked against lines with
+pixels checked. For several cursors, the app is driven by clicks with
+Ctrl held: a second and a third cursor with typing, Backspace, Delete,
+Enter and undo at all of them and both bars counted in the picture; a
+word, a line and a dragged selection added, the last grown into its
+neighbours and back; the mouse moved a pixel between press and release;
+a cursor put over 100 lines from the first, in either order, where the view
+must stay through typing, undo and redo; two cursors either side of a
+line break brought together by Backspace, by Delete and by Home, after
+which there is one and what is typed goes in once, and undo gives back
+both; two selections grown with Shift+Right, Shift+Left and Shift+End
+until one reaches the other, two lines taken one after the other by
+triple clicks, and a selection dragged up to another, each of which
+must be one selection from the moment the two touch; Esc; and a drag in a text that was edited under it, which must
+select nothing. In the editor, which
+selection the view follows is checked through moves, typing, selections
+that become one, edits that run into each other, undo and redo. For
+Ctrl+D: text that lies across itself, selected at the start, in the
+middle and at the end of runs of `a` of several lengths, where the places
+that run into a selection or touch one must be passed over; a cursor in
+the way; letters of more than one byte and text over a line break; a
+selection made backwards; the word at a cursor, before it and after it,
+and whole words only for as long as nothing else selects; the view going
+to a place 60 lines on and round the end of the text; and for 400 random
+texts and selections, pressed until nothing is added, every place must be
+the one found by trying every byte of the text in turn, and the reason
+given at the end must be the true one. The app is driven through it by
+the key, with the words of the status line checked. For Ctrl+Alt+Down
+and Up: a text with a shorter line, an empty line and a short last line,
+gone down and up a line at a time, where every cursor must be at the end
+of its line or in the column and none may be added past the ends,
+however often the key is pressed; a column grown down, up and down
+again, which must add nothing where it has a cursor; two cursors apart,
+two of one line on a shorter line, tabs, a selection, a column kept from
+the Down key and one made new by typing; a column of 41 lines with the
+view going down and up with it; and in the app the keys, the picture
+with its four bars, and the words of the status line. For cutting and
+copying lines at several cursors: two cursors in one line, cut and
+copied, pasted back and undone; lines that are apart, that follow one
+another and both, each cut and pasted back, where the text must be what
+it was; a second paste; lines copied at two cursors and pasted at two,
+at one and at three; text put on the clipboard from elsewhere; and
+pieces that do not fit the text or the cursors, which must not be used.
+For Alt+Down and Up: a line taken to the end of the text and to its
+start, a step of undo for each press and none where nothing moved; a
+text of one line; a last line without a line break, and the empty line
+after one; a line with three cursors, and one with a selection and a
+cursor, which must move once; cursors on neighbouring lines and
+selections over lines, also of whole lines with their line breaks,
+which must move as one block and stay selected; blocks that are apart,
+with one line between them and with more, and with one of them at the
+edge, where none may move; the view going with the line; a bracket
+closed for the user, which must still be typed over after its line has
+moved; and for 600 random texts with random cursors and selections,
+six presses each, the lines and every end of every selection must be
+where moving the lines in a list puts them, and the opposite key must
+give back the text. In the app the keys, the words of the status line
+and Ctrl+Z are checked. For Ctrl+Shift+D: a line copied twice, typed
+into and undone a step at a time; a last line without a line break, a
+text of one line, an empty line in the text and at its end, and no text
+at all; a line with three cursors, and one with a selection and a
+cursor, which must be copied once; cursors on neighbouring lines,
+selections over lines and of whole lines with their line breaks, and
+all of the text, each copied as one block with the selection in the
+copy; blocks that are apart; the view going to the copy; a bracket
+closed for the user, typed over in the copy and only there; and for
+600 random texts with random cursors and selections, three presses
+each, the lines and every end of every selection must be what copying
+the lines in a list gives, and undo must give back the text. In the app
+the key, two cursors on one line, lines picked out by a drag, Ctrl+Z,
+and Ctrl+D without Shift, which must still be the other command.
+For
+colouring, each scanner is checked against lines with
 the expected colours written under them, and the colours after 500 random
 edits in each language (typing, pastes, deletions, undo, work in the
 background in between) must be those of reading the whole text afresh,
@@ -1721,7 +1988,7 @@ contrast: each kind of text against the background, the line of the cursor
 and the selection. For the session, a project is worked on, quit and started
 again through the same code `main` uses, and the two windows must be drawn
 the same to the pixel. Tests that need files use `scratch/` and remove them.
-Twelve runs are kept out of the normal run. One needs git: 300 folders
+Thirteen runs are kept out of the normal run. One needs git: 300 folders
 with files, `.gitignore` files and an `info/exclude` made at random, of
 each of which, and of two folders inside it, the thread must list
 exactly the files that `git ls-files --others --exclude-standard` does
@@ -1729,7 +1996,7 @@ exactly the files that `git ls-files --others --exclude-standard` does
 2,419 files and folders left out; four rules broken on purpose, one
 after the other, were each caught by it). Three are
 timing runs for the opener: `... --nocapture fuzzy_timing`,
-`opener_timing` and `listing_timing`. The other eight are timing runs:
+`opener_timing` and `listing_timing`. The other nine are timing runs:
 300 MB of text with
 `cargo test --offline --release -- --ignored --nocapture big_text`, a
 folder of 100,000 files with `... --nocapture huge_folder`, a full undo
@@ -1737,9 +2004,10 @@ history with `... --nocapture undo_history`, a view put back in a 5 MB file
 with `... --nocapture place_timing`, colouring in 354 MB of Rust with
 `... --nocapture big_file_colouring`, the typing help in 34 MB of Rust
 with `... --nocapture typing_help_timing`, find in 29 MB of Rust, as
-text and as patterns, with `... --nocapture find_timing`, and the
+text and as patterns, with `... --nocapture find_timing`, the
 pattern machine alone, also over 20 MB of `a`, with
-`... --nocapture regex_timing`.
+`... --nocapture regex_timing`, and Ctrl+D in 30 MB with
+`... --nocapture next_place_timing`.
 
 Not covered by the tests: `sdl.rs` against the real SDL. That was checked by
 hand under `xvfb-run` with `xdotool` (typing, shortcuts, clicks, double and
@@ -1795,7 +2063,27 @@ which were all there in the picture taken while the panel still said
 that it was searching, 17,621 files in; the number of
 threads, two during the search and one 1.3 s after Return; Return again
 and Esc 0.2 s later, after which the second thread was gone within
-4 ms).
+4 ms; for several cursors: a click before a word, a click with the Ctrl
+key held down before the word on the line below, four characters typed
+and Ctrl+S, where the saved file had them in both lines; then Esc, one
+more character and Ctrl+S, where only the second line had it; and a
+click in a word, Ctrl+D three times, four characters typed and Ctrl+S,
+where the saved file had them in place of that word and of the two after
+it that stand alone, and not in the two longer words between; and a
+click in line 12, Ctrl+Alt+Down four times, a character typed and
+Ctrl+S, where lines 12 to 14 had it in one column, the `}` of line 15
+after it and the empty line 16 by itself; then Esc, Ctrl+Alt+Up, another
+character and Ctrl+S, where lines 15 and 16 had that one; and in a
+file of four lines, Down, Ctrl+D twice for the two words of line 2,
+Alt+Down three times, Alt+Up, a character typed and Ctrl+S, then Esc,
+Ctrl+Home, Alt+Up, Alt+Down and Ctrl+S, where the saved file had line 2
+as its fourth line with the character in place of both words, and
+lines 1 and 3 the other way round; and in a file of three lines without
+a line break at its end, Down, Ctrl+D twice, Ctrl+Shift+D twice, a
+character typed, Esc, Ctrl+End, Ctrl+Shift+D, another character and
+Ctrl+S, where the saved file had line 2 three times, the third with
+the character in place of both words, and the last line twice with the
+second character at its end and no line break after it).
 
 A window started by hand without `--script` keeps its session in the home
 folder unless it is told otherwise. For a check, start it with
@@ -1956,6 +2244,36 @@ option, so the 16 pictures of `demo/find.sh` were taken again; what
 that demo prints changed only in the words `regex off`. Every older
 demo script exited as before and all of their pictures came out byte
 for byte the same.
+
+`demo/cursors.sh` works with several cursors in a copy of
+`demo/sample.rs`: a cursor before each of two fields by a click and a
+Ctrl+click, `pub ` typed at both, two Backspaces and Enter, and three
+times Ctrl+Z; a word by a double click, a second by a Ctrl+double-click
+and a third by a Ctrl+drag, a quote typed around all three, Ctrl+Z, and
+a character typed after each; a cursor in line 12 and, 54 lines further
+down, a second in line 67, where what is typed goes into both lines and
+the view stays where it is; Esc; then Ctrl+D from a cursor in `count`,
+which takes the word, the next one that stands alone, and two more that
+are brought into view, with a letter typed at all four and undone; and
+from `words` selected by a double click, which is taken wherever it is,
+round the end of the text, eleven times and not a twelfth; and
+Ctrl+Alt+Down six times from column 30 of line 3, through a long
+line, a short one, an empty one, two of code and another empty one, a
+character typed at all seven and undone, Ctrl+Alt+Up twice to line 1 and once more, where
+there is no line; and Ctrl+X with nothing selected, at two cursors in
+one line and at cursors in two lines, each followed by Ctrl+V, which
+puts back what was there; and Alt+Down twice with two cursors in line
+7, which goes down a line each time, Alt+Up twice, then cursors in
+lines 3 and 7 and Alt+Up twice, a third time where line 1 cannot go up
+and nothing moves, and Alt+Down twice, which leaves every line where it
+was; and Ctrl+Shift+D with two cursors in line 7, which is then there
+twice, and with cursors in lines 7 and 8, which gives both lines under
+both, each taken back by Ctrl+Z. It prints the lines in view and the
+status
+line at 33 stops, then what was changed in the file. 7 pictures in
+`screenshots/cursors/`. When this was added, every older demo script
+exited as before and all of their pictures came out byte for byte the
+same.
 
 `demo/file-cases.sh` runs the real program through each awkward file case
 with a script, saves a picture of every step in `screenshots/`, and then kills

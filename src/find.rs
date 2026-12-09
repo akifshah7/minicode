@@ -289,6 +289,35 @@ impl Needle {
     }
 }
 
+/// Where `what` first starts in `from..to` of `text`, letter for letter,
+/// and with `word` only where it stands as a word of its own. This is
+/// what Ctrl+D asks, and it is answered in one go, without a `Search`:
+/// the question is another at every press. `from` may be any byte of
+/// the text.
+pub fn first_from(text: &Rope, what: &str, word: bool, from: usize, to: usize) -> Option<usize> {
+    let needle = Needle::new(&Query {
+        text: what.to_string(),
+        case: true,
+        word,
+        regex: false,
+    })?;
+    let to = to.min(text.len());
+    // What is asked for is read along with every stretch, so a long one
+    // goes with stretches as long.
+    let block = BLOCK.max(what.len());
+    let (mut buf, mut hits) = (Vec::new(), Vec::new());
+    let mut at = from;
+    while at < to {
+        let upto = (at + block).min(to);
+        needle.scan(text, (at, upto), 1, &mut buf, &mut hits);
+        if let Some(&hit) = hits.first() {
+            return Some(hit);
+        }
+        at = upto;
+    }
+    None
+}
+
 /// A pattern with what it takes to look for it.
 struct Pattern {
     regex: Regex,

@@ -5,8 +5,8 @@
 //! runs to the next tab stop and every other character takes one cell.
 //!
 //! All commands work on a list of selections, kept sorted and never
-//! overlapping, so several cursors behave like one cursor applied in several
-//! places.
+//! overlapping or touching, so several cursors behave like one cursor
+//! applied in several places.
 
 mod assist;
 
@@ -14,8 +14,8 @@ pub use assist::Pair;
 
 use crate::colour::Colouring;
 use crate::document::Document;
-use crate::find::Search;
-use crate::rope::Rope;
+use crate::find::{self, Search};
+use crate::rope::{Builder, Rope};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -151,6 +151,21 @@ enum EditKind {
     Other,
 }
 
+/// What a Ctrl+D came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The cursors took their words.
+    Words,
+    /// Another place with the selected text got a selection.
+    Added,
+    /// Nothing was selected, and no cursor is at a word.
+    NoWord,
+    /// The selected text is in no other place.
+    Nowhere,
+    /// It is, but only where it runs into a selection or touches one.
+    Blocked,
+}
+
 /// One step of undo: what a single Ctrl+Z takes back. The step is kept as
 /// the whole text from before it, which costs little because a copy of a
 /// rope shares everything that did not change.
@@ -159,6 +174,7 @@ struct Step {
     before_text: Rope,
     before_version: u64,
     before_sels: Vec<Selection>,
+    before_main: usize,
     /// The closing brackets that could be typed over before the step
     /// (see `Editor::pairs`), and after it. They go back with the text,
     /// so that a block opened, undone and opened again is still closed
@@ -170,6 +186,7 @@ struct Step {
     after_text: Option<Rope>,
     after_version: u64,
     after_sels: Vec<Selection>,
+    after_main: usize,
     /// When the last edit in the step was made, on the editor's clock.
     at_ms: u64,
 }
@@ -208,8 +225,17 @@ pub struct Editor {
     /// Where the text of the find bar occurs in `doc`, while the bar is
     /// open and this tab is in front; it follows the text by itself too.
     pub found: Search,
-    /// Sorted by position and never overlapping. There is always at least one.
+    /// Sorted by position, and no two overlap or touch. There is always at
+    /// least one.
     pub sels: Vec<Selection>,
+    /// Which of `sels` the view follows: the one that was placed last.
+    /// Commands that give every selection a new place, in order, leave
+    /// it alone; past the end of `sels` it means the last of them.
+    main: usize,
+    /// The selections Ctrl+D left when it began with a word taken at a
+    /// cursor, and the number of the text they are in. While they are
+    /// still the selections there are, Ctrl+D looks for whole words.
+    words: Option<(u64, Vec<Selection>)>,
     /// First line shown.
     pub top: usize,
     /// First column shown.
@@ -249,6 +275,8 @@ impl Editor {
             colours: Colouring::new(),
             found: Search::new(),
             sels: vec![Selection::caret(0)],
+            main: 0,
+            words: None,
             top: 0,
             left: 0,
             rows: 1,
@@ -268,9 +296,10 @@ impl Editor {
         &self.doc.text
     }
 
-    /// The selection whose cursor the view follows.
+    /// The selection whose cursor the view follows: the only one, or of
+    /// several the one that was placed last.
     pub fn cursor(&self) -> Selection {
-        self.sels[0]
+        self.sels[self.main.min(self.sels.len() - 1)]
     }
 
     // ---- positions -------------------------------------------------------
@@ -546,16 +575,171 @@ impl Editor {
     pub fn select(&mut self, anchor: usize, head: usize) {
         self.sealed = true;
         self.sels = vec![Selection::new(anchor, head)];
+        self.main = 0;
         self.keep_pairs();
     }
 
-    /// Selects `range` and shows it, as the find bar does with a hit. A
-    /// line that is in view stays where it is; one that is not is put in
-    /// the middle of the view, with the lines around it. Sideways the
-    /// view follows the end of the range as it follows any cursor, and
-    /// then goes back as far as it takes to show where the range starts.
+    /// Puts one more selection beside `kept`, which are selections of
+    /// this text: what a Ctrl+click does with those that were there, and
+    /// a drag begun with one does again at every move. The new one is
+    /// the one the view follows; where it meets one of `kept` the two
+    /// become one.
+    pub fn select_beside(&mut self, kept: &[Selection], anchor: usize, head: usize) {
+        self.sealed = true;
+        self.sels = kept.to_vec();
+        self.sels.push(Selection::new(anchor, head));
+        self.main = self.sels.len() - 1;
+        self.normalize();
+        self.keep_pairs();
+    }
+
+    /// Ctrl+D. With something selected, the next place where that text
+    /// is gets a selection too, and the view goes to it: the first after
+    /// the selection the view follows, and round the end of the text the
+    /// first before it. A place that runs into a selection or touches
+    /// one is passed over, since the two would become one; so `aa`
+    /// selected at the start of `aaaaa` is followed by the `aa` at its
+    /// end, and in `aaaa` by nothing. With nothing selected, every cursor
+    /// takes the word it is in or next to, and from then on, for as long
+    /// as nothing else changes what is selected, only places where the
+    /// text stands as a word of its own are taken.
+    pub fn select_next(&mut self) -> Next {
+        self.sealed = true;
+        let main = self.cursor();
+        if main.is_empty() {
+            let mut any = false;
+            for index in 0..self.sels.len() {
+                let sel = self.sels[index];
+                // The word after the cursor, or else the one before it.
+                let text = self.text();
+                let inside = if text.char_at(sel.head).is_some_and(find::is_word) {
+                    sel.head
+                } else if text.char_before(sel.head).is_some_and(find::is_word) {
+                    self.prev(sel.head)
+                } else {
+                    continue;
+                };
+                if sel.is_empty() {
+                    let word = self.word_range(inside);
+                    self.sels[index] = Selection::new(word.start, word.end);
+                    any = true;
+                }
+            }
+            if !any {
+                return Next::NoWord;
+            }
+            self.normalize();
+            self.keep_pairs();
+            self.words = Some((self.doc.version(), self.sels.clone()));
+            return Next::Words;
+        }
+        let words = self.words.take();
+        let word =
+            words.is_some_and(|(version, sels)| version == self.doc.version() && sels == self.sels);
+        let what = self.text().slice(main.range());
+        let mut blocked = false;
+        // Where the place may start: after the start of the selection,
+        // then before it.
+        for (mut from, to) in [(main.start() + 1, self.text().len()), (0, main.start())] {
+            while let Some(at) = find::first_from(self.text(), &what, word, from, to) {
+                let hit = at..at + what.len();
+                let in_the_way = self
+                    .sels
+                    .iter()
+                    .find(|sel| hit.start <= sel.end() && sel.start() <= hit.end);
+                if let Some(sel) = in_the_way {
+                    // One that is selected already says nothing about
+                    // the place after its first byte; one that runs
+                    // into a selection settles the answer, and nothing
+                    // up to the end of that selection can change it.
+                    blocked |= sel.range() != hit;
+                    from = if blocked { sel.end() + 1 } else { at + 1 };
+                    continue;
+                }
+                let (anchor, head) = if main.head >= main.anchor {
+                    (hit.start, hit.end)
+                } else {
+                    (hit.end, hit.start)
+                };
+                self.select_beside(&self.sels.clone(), anchor, head);
+                self.bring_into_view(hit);
+                if word {
+                    self.words = Some((self.doc.version(), self.sels.clone()));
+                }
+                return Next::Added;
+            }
+        }
+        if word {
+            self.words = Some((self.doc.version(), self.sels.clone()));
+        }
+        if blocked {
+            Next::Blocked
+        } else {
+            Next::Nowhere
+        }
+    }
+
+    /// Ctrl+Alt+Down and Ctrl+Alt+Up: every cursor gets another on the
+    /// line below it, or above it, in the column it is in. On a line
+    /// that does not reach that column the new one is at the end of the
+    /// line and keeps the column, as a cursor moved there with Down
+    /// does, so that the one after it, on a longer line, is in the
+    /// column again. A cursor on the last line gets none below it, and
+    /// one on the first line none above: there is no line for it. The
+    /// view goes to the lowest of the new ones, or upwards the highest,
+    /// also where that one came to a place that had a cursor. False
+    /// when no cursor was added.
+    pub fn add_cursors(&mut self, down: bool) -> bool {
+        self.sealed = true;
+        let last = self.text().line_count() - 1;
+        let count = self.sels.len();
+        let mut added = Vec::with_capacity(count);
+        for sel in &self.sels {
+            let line = self.text().byte_to_line(sel.head);
+            if line == if down { last } else { 0 } {
+                continue;
+            }
+            let goal = sel.goal.unwrap_or_else(|| self.col_of(sel.head));
+            let at = self.offset_at(if down { line + 1 } else { line - 1 }, goal);
+            added.push(Selection {
+                anchor: at,
+                head: at,
+                goal: Some(goal),
+            });
+        }
+        if !added.is_empty() {
+            self.main = count + if down { added.len() - 1 } else { 0 };
+        }
+        self.sels.extend(added);
+        // One that came to a place that has a cursor is one with it.
+        self.normalize();
+        self.keep_pairs();
+        self.reveal_cursor();
+        self.sels.len() > count
+    }
+
+    /// Leaves one selection of several: the one the view follows, as it
+    /// is.
+    pub fn keep_one(&mut self) {
+        self.sealed = true;
+        self.sels = vec![self.cursor()];
+        self.main = 0;
+        self.keep_pairs();
+    }
+
+    /// Selects `range` and shows it, as the find bar does with a hit.
     pub fn show(&mut self, range: Range<usize>) {
         self.select(range.start, range.end);
+        self.bring_into_view(range);
+    }
+
+    /// Shows `range`, which the selection the view follows has just
+    /// been given. A line that is in view stays where it is; one that is
+    /// not is put in the middle of the view, with the lines around it.
+    /// Sideways the view follows the end of the range as it follows any
+    /// cursor, and then goes back as far as it takes to show where the
+    /// range starts.
+    fn bring_into_view(&mut self, range: Range<usize>) {
         let line = self.text().byte_to_line(range.end);
         let rows = self.rows.max(1);
         if line < self.top || line >= self.top + rows {
@@ -586,6 +770,7 @@ impl Editor {
             ed.doc.set_text(text);
             ed.pairs.clear();
             ed.sels = vec![Selection::caret(caret)];
+            ed.main = 0;
             ed.reveal_cursor();
         });
         self.sealed = true;
@@ -606,16 +791,24 @@ impl Editor {
         self.keep_pairs();
     }
 
-    /// Restores the order and no-overlap rule after cursors have moved.
+    /// Restores the order after cursors have moved, and makes one of
+    /// selections that overlap or touch.
+    /// The selection the view follows is still the same one afterwards,
+    /// or the one it became part of.
     fn normalize(&mut self) {
+        let main = self.cursor();
+        let mut main_at = None;
         self.sels.sort_by_key(|s| (s.start(), s.end()));
         let mut out: Vec<Selection> = Vec::with_capacity(self.sels.len());
         for sel in self.sels.drain(..) {
+            let found = main_at.is_none() && sel == main;
             match out.last_mut() {
-                Some(last)
-                    if sel.start() < last.end()
-                        || (sel.start() == last.end() && (sel.is_empty() || last.is_empty())) =>
-                {
+                // Two cursors in one place: the one that was there
+                // stays, with the column it is keeping.
+                Some(last) if last.is_empty() && sel.is_empty() && last.head == sel.head => {}
+                // Two that only touch are one as well: they would be
+                // drawn as one block.
+                Some(last) if sel.start() <= last.end() => {
                     let (start, end) = (last.start(), last.end().max(sel.end()));
                     let forward = last.head >= last.anchor && sel.head >= sel.anchor;
                     *last = if forward {
@@ -626,8 +819,12 @@ impl Editor {
                 }
                 _ => out.push(sel),
             }
+            if found {
+                main_at = Some(out.len() - 1);
+            }
         }
         self.sels = out;
+        self.main = main_at.unwrap_or(0);
     }
 
     // ---- undo and redo ----------------------------------------------------
@@ -662,9 +859,11 @@ impl Editor {
             change(self);
             let (version, sels, now) = (self.doc.version(), self.sels.clone(), self.now_ms);
             let pairs = self.pairs.clone();
+            let main = self.main;
             if let Some(last) = self.undo.back_mut() {
                 last.after_version = version;
                 last.after_sels = sels;
+                last.after_main = main;
                 last.after_pairs = pairs;
                 last.at_ms = now;
             }
@@ -673,6 +872,7 @@ impl Editor {
         let before_text = self.doc.text.clone();
         let before_version = self.doc.version();
         let before_sels = self.sels.clone();
+        let before_main = self.main;
         let before_pairs = self.pairs.clone();
         change(self);
         if self.doc.version() == before_version {
@@ -689,11 +889,13 @@ impl Editor {
             before_text,
             before_version,
             before_sels,
+            before_main,
             before_pairs,
             after_pairs: self.pairs.clone(),
             after_text: None,
             after_version: self.doc.version(),
             after_sels: self.sels.clone(),
+            after_main: self.main,
             at_ms: self.now_ms,
         });
     }
@@ -708,6 +910,7 @@ impl Editor {
         self.doc
             .restore(step.before_text.clone(), step.before_version);
         self.sels = step.before_sels.clone();
+        self.main = step.before_main;
         self.pairs = step.before_pairs.clone();
         self.redo.push(step);
         self.sealed = true;
@@ -726,6 +929,7 @@ impl Editor {
         };
         self.doc.restore(text, step.after_version);
         self.sels = step.after_sels.clone();
+        self.main = step.after_main;
         self.pairs = step.after_pairs.clone();
         self.undo.push_back(step);
         self.sealed = true;
@@ -774,7 +978,11 @@ impl Editor {
         // Ranges from neighbouring cursors can run into each other (two
         // cursors deleting the same word); such edits become one.
         let mut merged: Vec<Edit> = Vec::with_capacity(edits.len());
-        for edit in edits {
+        // With an edit for each selection, the view goes on following
+        // the cursor it followed, also when its edit became one with the
+        // edit before.
+        let main = (edits.len() == self.sels.len()).then(|| self.main.min(edits.len() - 1));
+        for (index, edit) in edits.into_iter().enumerate() {
             match merged.last_mut() {
                 Some(last) if edit.range.start < last.range.end => {
                     last.range.end = last.range.end.max(edit.range.end);
@@ -782,6 +990,9 @@ impl Editor {
                     last.back = edit.back;
                 }
                 _ => merged.push(edit),
+            }
+            if main == Some(index) {
+                self.main = merged.len() - 1;
             }
         }
         // Last first, so earlier offsets stay valid while applying.
@@ -975,24 +1186,236 @@ impl Editor {
 
     /// Pastes whole lines: `text`, which ends in a line break, goes in above
     /// the line of each cursor, and the cursors stay where they were in
-    /// their own lines. With something selected it is an ordinary paste.
-    pub fn insert_lines(&mut self, text: &str) {
+    /// their own lines. `parts` is how long the pieces of `text` are that
+    /// were taken at one cursor each. When there are as many pieces as
+    /// lines with a cursor, each of those lines gets its own piece, so
+    /// that lines cut at several cursors go back where they came from;
+    /// otherwise each gets all of `text`. With something selected it is
+    /// an ordinary paste.
+    pub fn insert_lines(&mut self, text: &str, parts: &[usize]) {
         let Some(lines) = self.caret_lines() else {
             return self.insert(text);
         };
-        self.record(EditKind::Other, |ed| ed.put_lines(text, lines));
+        self.record(EditKind::Other, |ed| ed.put_lines(text, parts, lines));
     }
 
-    fn put_lines(&mut self, text: &str, lines: Vec<Range<usize>>) {
-        let text = self.doc.clean_input(text).into_owned();
-        for span in lines.iter().rev() {
-            self.doc.replace(span.start..span.start, &text);
+    fn put_lines(&mut self, text: &str, parts: &[usize], lines: Vec<Range<usize>>) {
+        // The pieces, if there is one for every line and they are `text`
+        // between them, in whole lines.
+        let mut from = 0;
+        let shared: Option<Vec<&str>> = parts
+            .iter()
+            .map(|len| {
+                let piece = text.get(from..from + len);
+                from += len;
+                piece
+            })
+            .collect();
+        let shared = shared.filter(|pieces| {
+            pieces.len() == lines.len()
+                && from == text.len()
+                && pieces.iter().all(|piece| piece.ends_with('\n'))
+        });
+        let pieces: Vec<String> = (0..lines.len())
+            .map(|index| {
+                let piece = shared.as_ref().map_or(text, |pieces| pieces[index]);
+                self.doc.clean_input(piece).into_owned()
+            })
+            .collect();
+        for (span, piece) in lines.iter().zip(&pieces).rev() {
+            self.doc.replace(span.start..span.start, piece);
         }
         for sel in &mut self.sels {
-            let above = lines.iter().filter(|span| span.start <= sel.head).count();
-            *sel = Selection::caret(sel.head + above * text.len());
+            let above: usize = lines
+                .iter()
+                .zip(&pieces)
+                .filter(|(span, _)| span.start <= sel.head)
+                .map(|(_, piece)| piece.len())
+                .sum();
+            *sel = Selection::caret(sel.head + above);
         }
         self.pairs.clear();
+        self.reveal_cursor();
+    }
+
+    // ---- whole lines, moved up or down or copied --------------------------
+
+    /// Alt+Down and Alt+Up: the lines with a cursor or any part of a
+    /// selection on them go one line down, or up, and the line they pass
+    /// goes to their other side. Every cursor and selection goes with
+    /// its line and keeps its column.
+    ///
+    /// Lines that follow each other move as one block, so a line is
+    /// moved once however many cursors are on it, and two cursors on
+    /// neighbouring lines do not swap those lines. Blocks with other
+    /// lines between them each pass one line and stay as far apart as
+    /// they were.
+    ///
+    /// When a block is at the first line going up, or at the last going
+    /// down, nothing moves at all, the other blocks neither: so the
+    /// opposite key puts the lines back where they were. False then.
+    ///
+    /// The line breaks stay between the lines: a last line without one
+    /// that goes up leaves the text without one at its end still.
+    pub fn move_lines(&mut self, down: bool) -> bool {
+        let (blocks, of_sel) = self.line_blocks();
+        let last_line = self.text().line_count() - 1;
+        let at_the_edge = if down {
+            blocks.last().is_some_and(|block| block.1 == last_line)
+        } else {
+            blocks.first().is_some_and(|block| block.0 == 0)
+        };
+        if at_the_edge {
+            return false;
+        }
+        self.record(EditKind::Other, |ed| {
+            ed.shift_blocks(&blocks, &of_sel, down)
+        });
+        true
+    }
+
+    /// Ctrl+Shift+D: the lines with a cursor or any part of a selection
+    /// on them are there a second time, below themselves, and every
+    /// cursor and selection is in the copy, where it was in the line.
+    ///
+    /// A line is copied once however many cursors are on it. Lines that
+    /// follow each other are copied as one block, the copy of all of
+    /// them under the last, and blocks that are apart each get their
+    /// copy under themselves. A last line without a line break gets one
+    /// between it and its copy, and the text still ends without one.
+    pub fn duplicate_lines(&mut self) {
+        let (blocks, of_sel) = self.line_blocks();
+        self.record(EditKind::Other, |ed| ed.copy_blocks(&blocks, &of_sel));
+    }
+
+    /// Puts a copy of each of `blocks` under it.
+    fn copy_blocks(&mut self, blocks: &[(usize, usize)], of_sel: &[usize]) {
+        // Where each block is, without the line break after it.
+        let text = self.text();
+        let spans: Vec<Range<usize>> = blocks
+            .iter()
+            .map(|&(first, last)| text.line_to_byte(first)..text.line_range(last).end)
+            .collect();
+        // The new text is put together from the old one, each block
+        // twice: what goes in whole is shared and not copied, so a block
+        // of any size costs little time and no memory to speak of.
+        let old = self.doc.text.clone();
+        let mut built = Builder::new();
+        let mut at = 0;
+        for span in &spans {
+            built.push_rope(&old, at..span.end);
+            built.push_str("\n");
+            built.push_rope(&old, span.clone());
+            at = span.end;
+        }
+        built.push_rope(&old, at..old.len());
+        self.doc.set_text(built.finish());
+        // How far below its old place the copy of each block is: by the
+        // block and its line break, and by every copy above it.
+        let mut above = 0;
+        let by: Vec<usize> = spans
+            .iter()
+            .map(|span| {
+                above += span.len() + 1;
+                above
+            })
+            .collect();
+        for (sel, &block) in self.sels.iter_mut().zip(of_sel) {
+            sel.anchor += by[block];
+            sel.head += by[block];
+        }
+        // The brackets that can be typed over go with the cursors into
+        // the copy; in the lines above they are text like any other.
+        let moved = |at: usize| {
+            let blocks_before = spans.partition_point(|span| span.start <= at);
+            at + blocks_before.checked_sub(1).map_or(0, |block| by[block])
+        };
+        for pair in &mut self.pairs {
+            *pair = (moved(pair.0), moved(pair.1));
+        }
+        self.normalize();
+        self.keep_pairs();
+        self.reveal_cursor();
+    }
+
+    /// The lines that the selections touch, as runs of lines that follow
+    /// each other: the first and the last line of each run, in order,
+    /// and for every selection which run it is in. A selection that
+    /// ends at the very start of a line does not reach that line.
+    fn line_blocks(&self) -> (Vec<(usize, usize)>, Vec<usize>) {
+        let text = self.text();
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        let mut of_sel = Vec::with_capacity(self.sels.len());
+        for sel in &self.sels {
+            let first = text.byte_to_line(sel.start());
+            let mut last = text.byte_to_line(sel.end());
+            if last > first && sel.end() == text.line_to_byte(last) {
+                last -= 1;
+            }
+            match blocks.last_mut() {
+                Some(block) if first <= block.1 + 1 => block.1 = block.1.max(last),
+                _ => blocks.push((first, last)),
+            }
+            of_sel.push(blocks.len() - 1);
+        }
+        (blocks, of_sel)
+    }
+
+    /// Moves each of `blocks` past the line below it, or above it. No
+    /// block is at that edge of the text.
+    fn shift_blocks(&mut self, blocks: &[(usize, usize)], of_sel: &[usize], down: bool) {
+        // Where each block is and where the line it passes, both
+        // without the line break after them.
+        let text = self.text();
+        let spans: Vec<(Range<usize>, Range<usize>)> = blocks
+            .iter()
+            .map(|&(first, last)| {
+                let block = text.line_to_byte(first)..text.line_range(last).end;
+                let passed = text.line_range(if down { last + 1 } else { first - 1 });
+                (block, passed)
+            })
+            .collect();
+        // Only the passed line is taken out and put in again, so that a
+        // block of any size costs no more to move than a line.
+        for (block, passed) in spans.iter().rev() {
+            let line = self.doc.text.slice(passed.clone());
+            if down {
+                self.doc.replace(passed.start - 1..passed.end, "");
+                self.doc
+                    .replace(block.start..block.start, &format!("{line}\n"));
+            } else {
+                self.doc.replace(block.end..block.end, &format!("\n{line}"));
+                self.doc.replace(passed.start..passed.end + 1, "");
+            }
+        }
+        // A selection that ends at the start of the line after its
+        // block ends there again, or at the end of the text when the
+        // block has become its last line.
+        let len = self.doc.text.len();
+        for (sel, &block) in self.sels.iter_mut().zip(of_sel) {
+            let by = spans[block].1.len() + 1;
+            let shifted = |at: usize| if down { (at + by).min(len) } else { at - by };
+            sel.anchor = shifted(sel.anchor);
+            sel.head = shifted(sel.head);
+        }
+        // The brackets that can be typed over are where they went.
+        let moved = |at: usize| {
+            for (block, passed) in &spans {
+                let (by_block, by_passed) = (passed.len() + 1, block.len() + 1);
+                if block.contains(&at) {
+                    return if down { at + by_block } else { at - by_block };
+                }
+                if passed.contains(&at) {
+                    return if down { at - by_passed } else { at + by_passed };
+                }
+            }
+            at
+        };
+        for pair in &mut self.pairs {
+            *pair = (moved(pair.0), moved(pair.1));
+        }
+        self.normalize();
+        self.keep_pairs();
         self.reveal_cursor();
     }
 
@@ -1453,20 +1876,35 @@ mod tests {
     fn whole_lines_are_pasted_above_the_cursor_line() {
         let mut ed = editor("one\n  two\nthree");
         carets(&mut ed, &[8]);
-        ed.insert_lines("new\r\n");
+        ed.insert_lines("new\r\n", &[]);
         assert_eq!(marked(&ed), "one\nnew\n  tw|o\nthree");
         // A cursor at the very start of its line also stays with its line.
         carets(&mut ed, &[0]);
-        ed.insert_lines("top\n");
+        ed.insert_lines("top\n", &[]);
         assert_eq!(marked(&ed), "top\n|one\nnew\n  two\nthree");
         // Every cursor gets the lines, once per line.
         carets(&mut ed, &[4, 6, 21]);
-        ed.insert_lines("-\n");
+        ed.insert_lines("-\n", &[]);
         assert_eq!(marked(&ed), "top\n-\n|on|e\nnew\n  two\n-\nthr|ee");
         // Onto a selection it is an ordinary paste.
         ed.select(0, 3);
-        ed.insert_lines("x\n");
+        ed.insert_lines("x\n", &[]);
         assert_eq!(marked(&ed), "x\n|\n-\none\nnew\n  two\n-\nthree");
+
+        // With a piece for every line that has a cursor, each line gets
+        // its own: here two lines, the first with two cursors.
+        let mut ed = editor("one\ntwo\nthree");
+        carets(&mut ed, &[0, 1, 9]);
+        ed.insert_lines("a\nb\r\nc\n", &[2, 5]);
+        assert_eq!(marked(&ed), "a\n|o|ne\ntwo\nb\nc\nt|hree");
+        // Pieces that are not as many as those lines, or are not the
+        // text between them, or not whole lines, are not used.
+        for parts in [&[2usize, 3, 2][..], &[7], &[2, 2], &[1, 6], &[3, 4]] {
+            let mut ed = editor("one\ntwo");
+            carets(&mut ed, &[0, 4]);
+            ed.insert_lines("a\nü\nc\n", parts);
+            assert_eq!(marked(&ed), "a\nü\nc\n|one\na\nü\nc\n|two", "{parts:?}");
+        }
     }
 
     #[test]
@@ -2152,8 +2590,8 @@ mod tests {
         ed.delete_word_right();
         let lines = ed.caret_lines().unwrap();
         ed.delete_lines(lines);
-        ed.insert_lines("whole line\n");
-        ed.insert_lines("another\n");
+        ed.insert_lines("whole line\n", &[]);
+        ed.insert_lines("another\n", &[]);
         assert_eq!(marked(&ed), "whole line\nanother\n|second\nthird");
         assert_eq!(
             undo_all(&mut ed),
@@ -2243,6 +2681,1021 @@ mod tests {
         ed.select_all();
         assert!(ed.redo());
         assert_eq!(marked(&ed), "one two 2|");
+    }
+
+    #[test]
+    fn a_selection_put_beside_others_is_the_one_the_view_follows() {
+        let mut ed = editor("abc def ghi");
+        ed.select(8, 8);
+        let kept = ed.sels.clone();
+        ed.select_beside(&kept, 4, 4);
+        assert_eq!(marked(&ed), "abc |def |ghi");
+        assert_eq!(ed.cursor().head, 4);
+        let kept = ed.sels.clone();
+        ed.select_beside(&kept, 11, 9);
+        assert_eq!(marked(&ed), "abc |def |g[hi]");
+        assert_eq!(ed.cursor(), Selection::new(11, 9));
+
+        // It stays that one while all of them move and type.
+        ed.move_cursors(Motion::Left, false);
+        ed.type_text("x");
+        assert_eq!(marked(&ed), "abcx| defx| gx|hi");
+        assert_eq!(ed.cursor().head, 12);
+
+        // One that touches another becomes part of it, and the view
+        // follows what the two have become.
+        let kept = vec![Selection::new(0, 3), Selection::caret(9)];
+        ed.select_beside(&kept, 2, 2);
+        assert_eq!(marked(&ed), "[abc]x defx| gxhi");
+        assert_eq!(ed.cursor(), Selection::new(0, 3));
+        ed.select_beside(&kept, 9, 5);
+        assert_eq!(marked(&ed), "[abc]x [defx] gxhi");
+        assert_eq!(ed.cursor(), Selection::new(9, 5));
+
+        // Two that only touch are one as well.
+        let mut ed = editor("abcdef");
+        ed.select(0, 3);
+        let kept = ed.sels.clone();
+        ed.select_beside(&kept, 3, 5);
+        assert_eq!(ed.sels, [Selection::new(0, 5)]);
+        ed.select_beside(&kept, 5, 3);
+        assert_eq!(ed.sels, [Selection::new(5, 0)]);
+
+        // So it does when the edits of two cursors run into each other,
+        // whichever of the cursors it was.
+        for (main, head) in [(5, 4), (7, 4), (9, 5)] {
+            let mut ed = editor("one two x");
+            carets(&mut ed, &[5, 7, 9]);
+            ed.select_beside(&ed.sels.clone(), main, main);
+            assert_eq!(ed.sels.len(), 3);
+            ed.delete_word_left();
+            assert_eq!(marked(&ed), "one | |");
+            assert_eq!(ed.cursor().head, head, "from {main}");
+        }
+
+        let mut ed = editor("abc def ghi");
+        carets(&mut ed, &[1, 5]);
+        ed.select_beside(&ed.sels.clone(), 11, 8);
+        ed.select_beside(&ed.sels.clone(), 3, 3);
+        ed.keep_one();
+        assert_eq!(marked(&ed), "abc| def ghi");
+    }
+
+    /// What is selected, as (start, end) pairs in the order of the text.
+    fn ranges(ed: &Editor) -> Vec<(usize, usize)> {
+        ed.sels.iter().map(|s| (s.start(), s.end())).collect()
+    }
+
+    #[test]
+    fn the_next_place_with_the_selected_text_is_selected_too() {
+        let mut ed = editor("ab cab abc ab");
+        ed.select(4, 6);
+        assert_eq!(marked(&ed), "ab c[ab] abc ab");
+        // Wherever the text is, also inside a longer word; after the
+        // last place comes the first.
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "ab c[ab] [ab]c ab");
+        assert_eq!(
+            ed.cursor(),
+            Selection::new(7, 9),
+            "the view follows the new one"
+        );
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[ab] c[ab] [ab]c [ab]");
+        assert_eq!(ed.cursor(), Selection::new(0, 2));
+        assert_eq!(ed.select_next(), Next::Nowhere);
+        assert_eq!(ed.sels.len(), 4);
+        ed.type_text("x");
+        assert_eq!(marked(&ed), "x| cx| x|c x|");
+        ed.undo();
+        assert_eq!(marked(&ed), "[ab] c[ab] [ab]c [ab]");
+
+        // The case must be the same, and a selection made backwards is
+        // followed by ones made backwards.
+        let mut ed = editor("Ab ab AB ab");
+        ed.select(5, 3);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.sels, [Selection::new(5, 3), Selection::new(11, 9)]);
+        assert_eq!(ed.select_next(), Next::Nowhere);
+
+        // Letters of more than one byte, and text over a line break.
+        let mut ed = editor("über\nüber\nüber\n");
+        ed.select(4, 8);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "übe[r\nü]be[r\nü]ber\n");
+        assert_eq!(ed.select_next(), Next::Nowhere);
+    }
+
+    #[test]
+    fn a_place_that_runs_into_a_selection_is_passed_over() {
+        // `aa` is in `aaaa` at 0, 1 and 2: the second lies across what
+        // is selected, the third touches it and would become one with it.
+        let mut ed = editor("aaaa");
+        ed.select(0, 2);
+        assert_eq!(ed.select_next(), Next::Blocked);
+        assert_eq!(marked(&ed), "[aa]aa");
+
+        // With one character between, there is room.
+        let mut ed = editor("aaaaa aaaaaaaa");
+        ed.select(0, 2);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[aa]a[aa] aaaaaaaa");
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[aa]a[aa] [aa]a[aa]a[aa]");
+        assert_eq!(ed.select_next(), Next::Blocked);
+        assert_eq!(ed.sels.len(), 5);
+        ed.type_text("b");
+        assert_eq!(marked(&ed), "b|ab| b|ab|ab|");
+
+        // From the middle: the place before the selection is as much in
+        // the way as the one after it, also round the end of the text.
+        let mut ed = editor("aaaaaaa");
+        ed.select(2, 4);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "aa[aa]a[aa]");
+        assert_eq!(ed.select_next(), Next::Blocked);
+        let mut ed = editor("aaaaaaaa");
+        ed.select(6, 8);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[aa]a[aa]a[aa]");
+        assert_eq!(ed.select_next(), Next::Blocked);
+
+        // A text that lies across itself otherwise, and a bare cursor in
+        // the way.
+        let mut ed = editor("abababab ab");
+        ed.select(0, 3);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[aba]b[aba]b ab");
+        assert_eq!(ed.select_next(), Next::Blocked);
+        let mut ed = editor("ab ab ab");
+        ed.sels = vec![Selection::new(0, 2), Selection::caret(5)];
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[ab] ab| [ab]");
+        assert_eq!(ed.select_next(), Next::Blocked);
+    }
+
+    #[test]
+    fn a_cursor_takes_its_word_and_then_whole_words_only() {
+        let mut ed = editor("count = recount(count_all, count); count");
+        ed.select(2, 2);
+        assert_eq!(ed.select_next(), Next::Words);
+        assert_eq!(marked(&ed), "[count] = recount(count_all, count); count");
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(
+            marked(&ed),
+            "[count] = recount(count_all, [count]); [count]"
+        );
+        assert_eq!(ed.select_next(), Next::Nowhere);
+
+        // The same word selected by hand is looked for everywhere.
+        ed.select(0, 5);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[count] = re[count](count_all, count); count");
+
+        // Whole words only lasts while Ctrl+D alone changes what is
+        // selected.
+        ed.select(40, 40);
+        assert_eq!(ed.select_next(), Next::Words);
+        ed.move_cursors(Motion::Left, true);
+        assert_eq!(marked(&ed), "count = recount(count_all, count); [coun]t");
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(marked(&ed), "[coun]t = recount(count_all, count); [coun]t");
+
+        // The word after the cursor, or else the one before it; several
+        // cursors each take theirs, and one that is at no word stays.
+        let mut ed = editor("one (two) + three");
+        carets(&mut ed, &[3, 5, 10, 17]);
+        assert_eq!(ed.select_next(), Next::Words);
+        assert_eq!(marked(&ed), "[one] ([two]) |+ [three]");
+        let mut ed = editor("one (two) + three");
+        carets(&mut ed, &[4, 10]);
+        assert_eq!(ed.select_next(), Next::NoWord);
+        assert_eq!(marked(&ed), "one |(two) |+ three");
+
+        // Two cursors in one word are one selection.
+        let mut ed = editor("one two");
+        carets(&mut ed, &[4, 6]);
+        assert_eq!(ed.select_next(), Next::Words);
+        assert_eq!(ranges(&ed), [(4, 7)]);
+    }
+
+    #[test]
+    fn the_view_goes_to_the_place_that_was_added() {
+        let mut text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        text.push_str("line 7\n");
+        let mut ed = editor(&text);
+        let at = text.find("line 7\n").unwrap();
+        ed.select(at, at + 6);
+        assert_eq!(ed.select_next(), Next::Added);
+        assert_eq!(ed.line_col(ed.cursor().head), (69, 6), "line 70 comes next");
+        assert_eq!(ed.top, 64, "in the middle of the 10 lines in view");
+        // Round the end of the text, back to the first.
+        // Lines 71 to 79, and the one after line 300.
+        for _ in 0..10 {
+            assert_eq!(ed.select_next(), Next::Added);
+        }
+        assert_eq!(ed.line_col(ed.cursor().head), (300, 6));
+        assert_eq!(ed.top, 292, "as far down as the view goes");
+        assert_eq!(ed.select_next(), Next::Nowhere);
+        assert_eq!(ed.sels.len(), 12);
+    }
+
+    #[test]
+    fn the_next_place_is_the_one_found_a_byte_at_a_time() {
+        use crate::rope::tests::Rng;
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let letters = ["a", "a", "b", "ab", " ", "é", "\n"];
+            let text: String = (0..rng.below(60) + 2)
+                .map(|_| letters[rng.below(letters.len())])
+                .collect();
+            let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            let start = starts[rng.below(starts.len())];
+            let end = text[start..]
+                .char_indices()
+                .map(|(at, c)| start + at + c.len_utf8())
+                .nth(rng.below(3))
+                .unwrap_or(text.len());
+            let what = &text[start..end];
+            let mut ed = editor(&text);
+            ed.select(start, end);
+            let mut have = vec![(start, end)];
+            let mut last = start;
+            loop {
+                // Every place the text is at, from the one after the
+                // selection that was made last, round the end.
+                let free = (1..=text.len())
+                    .map(|step| (last + step) % text.len())
+                    .filter(|&at| text.is_char_boundary(at) && text[at..].starts_with(what))
+                    .map(|at| (at, at + what.len()))
+                    .find(|hit| have.iter().all(|sel| hit.0 > sel.1 || sel.0 > hit.1));
+                let came = ed.select_next();
+                let Some(hit) = free else {
+                    assert!(
+                        matches!(came, Next::Nowhere | Next::Blocked),
+                        "seed {seed}: {came:?} in {text:?} with {have:?}"
+                    );
+                    let elsewhere = starts.iter().any(|&at| {
+                        text[at..].starts_with(what) && !have.contains(&(at, at + what.len()))
+                    });
+                    assert_eq!(
+                        came == Next::Blocked,
+                        elsewhere,
+                        "seed {seed}: {text:?} {have:?}"
+                    );
+                    break;
+                };
+                assert_eq!(came, Next::Added, "seed {seed}: {text:?} with {have:?}");
+                have.push(hit);
+                last = hit.0;
+                let mut sorted = have.clone();
+                sorted.sort();
+                assert_eq!(ranges(&ed), sorted, "seed {seed}: {text:?}, {what:?}");
+                assert_eq!((ed.cursor().start(), ed.cursor().end()), hit);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_is_added_on_the_line_below_or_above_in_the_same_column() {
+        let mut ed = editor("abcdef\nab\n\nabcdef\nxy");
+        ed.select(4, 4);
+        assert!(ed.add_cursors(true));
+        // A line that is shorter has it at its end, an empty one at its
+        // start, and the next that is long enough in the column again.
+        assert_eq!(marked(&ed), "abcd|ef\nab|\n\nabcdef\nxy");
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abcd|ef\nab|\n|\nabcdef\nxy");
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abcd|ef\nab|\n|\nabcd|ef\nxy");
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abcd|ef\nab|\n|\nabcd|ef\nxy|");
+        assert_eq!(ed.cursor().head, 20, "the view follows the lowest");
+        // Below the last line there is no line: nothing is added, and no
+        // two are in one place however often it is pressed.
+        for _ in 0..3 {
+            assert!(!ed.add_cursors(true));
+        }
+        assert_eq!(ed.sels.len(), 5);
+        assert_eq!(marked(&ed), "abcd|ef\nab|\n|\nabcd|ef\nxy|");
+        ed.type_text("-");
+        assert_eq!(marked(&ed), "abcd-|ef\nab-|\n-|\nabcd-|ef\nxy-|");
+
+        // Upwards the same, from the last line to the first.
+        let mut ed = editor("abcdef\nab\n\nabcdef\nxyz");
+        ed.select(21, 21);
+        for _ in 0..4 {
+            assert!(ed.add_cursors(false));
+        }
+        assert_eq!(marked(&ed), "abc|def\nab|\n|\nabc|def\nxyz|");
+        assert_eq!(ed.cursor().head, 3);
+        assert!(!ed.add_cursors(false));
+        assert_eq!(ed.sels.len(), 5);
+        // Down again from all five adds nothing either: every place a
+        // new one would come to has one.
+        assert!(!ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abc|def\nab|\n|\nabc|def\nxyz|");
+
+        // One line of a text has neither.
+        let mut ed = editor("only");
+        assert!(!ed.add_cursors(true));
+        assert!(!ed.add_cursors(false));
+        assert_eq!(marked(&ed), "|only");
+
+        // A last line that is empty is a line.
+        let mut ed = editor("ab\n");
+        ed.select(1, 1);
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "a|b\n|");
+    }
+
+    #[test]
+    fn every_cursor_gets_one_below_and_those_that_meet_are_one() {
+        // Two that are apart each get their own.
+        let mut ed = editor("one\ntwo\nthree\nfour\nfive\nsix");
+        carets(&mut ed, &[1, 15]);
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "o|ne\nt|wo\nthree\nf|our\nf|ive\nsix");
+        assert_eq!(ed.line_col(ed.cursor().head), (4, 1), "the lowest new one");
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "o|ne\nt|wo\nt|hree\nf|our\nf|ive\ns|ix");
+        // The first run has reached the second, in the same column.
+        assert!(!ed.add_cursors(true));
+        assert_eq!(ed.sels.len(), 6);
+        // With one of two on the last line, the view goes to the new
+        // one under the other.
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        carets(&mut ed, &[1, 15]);
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "o|ne\nt|wo\nthree\nf|our");
+        assert_eq!(ed.line_col(ed.cursor().head), (1, 1));
+
+        // Two in one line that come to the same end of a shorter line
+        // are one there, in the column of the first from then on.
+        let mut ed = editor("abcdefgh\nab\nabcdefgh");
+        carets(&mut ed, &[3, 6]);
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abc|def|gh\nab|\nabcdefgh");
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abc|def|gh\nab|\nabc|defgh");
+
+        // The column is counted in cells, so a tab is passed as a tab,
+        // and a place in the middle of one goes to its nearer side.
+        let mut ed = editor("abcdefgh\n\tx\n\t\t\nabcdefgh");
+        ed.select(5, 5);
+        for _ in 0..3 {
+            assert!(ed.add_cursors(true));
+        }
+        assert_eq!(marked(&ed), "abcde|fgh\n\tx|\n\t|\t\nabcde|fgh");
+
+        // A selection gets a bare cursor under its own cursor, and one
+        // that would come into a selection is part of it.
+        let mut ed = editor("abcdef\nabcdef\nabcdef");
+        ed.select(1, 4);
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "a[bcd]ef\nabcd|ef\nabcdef");
+        let mut ed = editor("abcdef\nabcdef\nabcdef");
+        ed.select(12, 2);
+        assert!(!ed.add_cursors(true));
+        assert_eq!(marked(&ed), "ab[cdef\nabcde]f\nabcdef");
+
+        // The column kept is the one a cursor has from moving down
+        // through a shorter line.
+        let mut ed = editor("abcdef\nab\nabcdef\nabcdef");
+        ed.select(5, 5);
+        ed.move_cursors(Motion::Down, false);
+        assert_eq!(marked(&ed), "abcdef\nab|\nabcdef\nabcdef");
+        assert!(ed.add_cursors(true));
+        assert!(ed.add_cursors(true));
+        assert_eq!(marked(&ed), "abcdef\nab|\nabcde|f\nabcde|f");
+        // And after typing, the one each cursor is in.
+        ed.type_text("-");
+        assert!(ed.add_cursors(false));
+        assert_eq!(marked(&ed), "abc|def\nab-|\nabcde-|f\nabcde-|f");
+    }
+
+    #[test]
+    fn the_view_goes_down_with_the_cursors_that_are_added() {
+        let text: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let mut ed = editor(&text);
+        ed.select(2, 2);
+        for _ in 0..9 {
+            ed.add_cursors(true);
+        }
+        assert_eq!(ed.top, 0);
+        ed.add_cursors(true);
+        assert_eq!(ed.top, 1, "the eleventh line is brought into view");
+        assert_eq!(ed.line_col(ed.cursor().head), (10, 2));
+        for _ in 0..40 {
+            ed.add_cursors(true);
+        }
+        assert_eq!(
+            ed.sels.len(),
+            41,
+            "one on each line, the empty last one too"
+        );
+        assert_eq!(ed.top, 31);
+        // Upwards the view goes to the highest, though that line had
+        // its cursor already.
+        assert!(!ed.add_cursors(false));
+        assert_eq!(ed.sels.len(), 41);
+        assert_eq!(ed.line_col(ed.cursor().head), (0, 2));
+        assert_eq!(ed.top, 0);
+        // Undo comes back to all of them.
+        ed.type_text("x");
+        ed.select(0, 0);
+        ed.undo();
+        assert_eq!(ed.sels.len(), 41);
+    }
+
+    #[test]
+    fn the_line_of_the_cursor_moves_down_and_up() {
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        ed.select(5, 5);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\nt|wo\nfour");
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\nfour\nt|wo");
+        // It is the last line now, and stays that.
+        let version = ed.doc.version();
+        assert!(!ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\nfour\nt|wo");
+        assert_eq!(ed.doc.version(), version);
+        for _ in 0..3 {
+            assert!(ed.move_lines(false));
+        }
+        assert_eq!(marked(&ed), "t|wo\none\nthree\nfour");
+        assert!(!ed.move_lines(false));
+        assert_eq!(marked(&ed), "t|wo\none\nthree\nfour");
+
+        // Every press is a step of undo, and what did nothing is none.
+        for _ in 0..3 {
+            assert!(ed.undo());
+        }
+        assert_eq!(marked(&ed), "one\nthree\nfour\nt|wo");
+        assert!(ed.undo());
+        assert!(ed.undo());
+        assert_eq!(marked(&ed), "one\nt|wo\nthree\nfour");
+        assert!(!ed.undo());
+        assert!(ed.redo());
+        assert_eq!(marked(&ed), "one\nthree\nt|wo\nfour");
+
+        // A text of one line has nowhere to move it, and is not changed.
+        let mut ed = editor("only");
+        assert!(!ed.move_lines(true));
+        assert!(!ed.move_lines(false));
+        assert!(!ed.doc.modified);
+
+        // The line breaks stay between the lines: the last line has
+        // none after it, whichever line that is.
+        let mut ed = editor("one\ntwo");
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "two\n|one");
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "|one\ntwo");
+        // After a last line break there is an empty line, a line like
+        // any other.
+        let mut ed = editor("one\ntwo\n");
+        ed.select(6, 6);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\n\ntw|o");
+        assert!(!ed.move_lines(true));
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "one\ntw|o\n");
+
+        // An empty line moves, and lines move past empty ones.
+        let mut ed = editor("one\n\nthree");
+        ed.select(4, 4);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\n|");
+        assert!(ed.move_lines(false));
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "|\none\nthree");
+    }
+
+    #[test]
+    fn a_line_with_several_cursors_moves_once() {
+        let mut ed = editor("one\ntwo words\nthree\nfour");
+        carets(&mut ed, &[5, 8, 13]);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\nt|wo |words|\nfour");
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nthree\nfour\nt|wo |words|");
+        assert!(!ed.move_lines(true));
+        for _ in 0..3 {
+            assert!(ed.move_lines(false));
+        }
+        assert_eq!(marked(&ed), "t|wo |words|\none\nthree\nfour");
+        // What is typed then goes in at all three.
+        ed.type_text("*");
+        assert_eq!(text(&ed), "t*wo *words*\none\nthree\nfour");
+
+        // A selection and a cursor on the same line.
+        let mut ed = editor("one\ntwo words\nthree");
+        ed.sels = vec![Selection::new(7, 4), Selection::caret(11)];
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "[two] wor|ds\none\nthree");
+        assert_eq!(
+            ed.sels[0],
+            Selection::new(3, 0),
+            "the cursor is at its start"
+        );
+    }
+
+    #[test]
+    fn lines_that_follow_each_other_move_as_one_block() {
+        // Cursors on two neighbouring lines: the two do not change
+        // places, they pass the next line together.
+        let mut ed = editor("one\ntwo\nthree\nfour\nfive");
+        carets(&mut ed, &[5, 9]);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nfour\nt|wo\nt|hree\nfive");
+        assert!(ed.move_lines(false));
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "t|wo\nt|hree\none\nfour\nfive");
+
+        // A selection over lines takes all of them, the line it ends in
+        // too, and is still what is selected.
+        let mut ed = editor("one\ntwo\nthree\nfour\nfive");
+        ed.select(5, 10);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nfour\nt[wo\nth]ree\nfive");
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nfour\nfive\nt[wo\nth]ree");
+        assert!(!ed.move_lines(true));
+
+        // One that ends at the very start of a line does not reach that
+        // line: whole lines picked out, with their line breaks.
+        let mut ed = editor("one\ntwo\nthree\nfour\nfive");
+        ed.select(4, 14);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "one\nfour\n[two\nthree\n]five");
+        assert!(ed.move_lines(false));
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "[two\nthree\n]one\nfour\nfive");
+        // As the last lines of the text they have no line break after
+        // them to be part of it.
+        for _ in 0..3 {
+            assert!(ed.move_lines(true));
+        }
+        assert_eq!(marked(&ed), "one\nfour\nfive\n[two\nthree]");
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "one\nfour\n[two\nthree]\nfive");
+    }
+
+    #[test]
+    fn blocks_that_are_apart_each_pass_a_line() {
+        let whole = "one\ntwo\nthree\nfour\nfive\nsix";
+        let mut ed = editor(whole);
+        carets(&mut ed, &[1, 9, 15]);
+        ed.main = 2;
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "two\no|ne\nfive\nt|hree\nf|our\nsix");
+        assert_eq!(
+            ed.line_col(ed.cursor().head),
+            (4, 1),
+            "still the same cursor"
+        );
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "two\nfive\no|ne\nsix\nt|hree\nf|our");
+
+        // The lower block is at the end: the upper one stays as well,
+        // and the way back gives the text that was there.
+        assert!(!ed.move_lines(true));
+        assert_eq!(marked(&ed), "two\nfive\no|ne\nsix\nt|hree\nf|our");
+        assert!(ed.move_lines(false));
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "o|ne\ntwo\nt|hree\nf|our\nfive\nsix");
+        assert_eq!(text(&ed), whole);
+        assert!(!ed.move_lines(false));
+        assert_eq!(text(&ed), whole);
+
+        // With one line between two blocks, that line is passed by the
+        // upper one going down and by the lower one going up.
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        carets(&mut ed, &[0, 8]);
+        assert!(ed.move_lines(true));
+        assert_eq!(marked(&ed), "two\n|one\nfour\n|three");
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        carets(&mut ed, &[4, 14]);
+        assert!(ed.move_lines(false));
+        assert_eq!(marked(&ed), "|two\none\n|four\nthree");
+    }
+
+    #[test]
+    fn the_view_goes_with_a_line_that_moves_out_of_it() {
+        let lines: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
+        let mut ed = editor(&lines.join("\n"));
+        let at = ed.offset_at(9, 2);
+        ed.select(at, at);
+        assert_eq!(ed.top, 0);
+        assert!(ed.move_lines(true));
+        assert_eq!(ed.line_col(ed.cursor().head), (10, 2));
+        assert_eq!(ed.top, 1);
+        for _ in 0..3 {
+            assert!(ed.move_lines(false));
+        }
+        assert_eq!(ed.top, 1);
+        for _ in 0..7 {
+            assert!(ed.move_lines(false));
+        }
+        assert_eq!(ed.line_col(ed.cursor().head), (0, 2));
+        assert_eq!(ed.top, 0);
+    }
+
+    /// The two ends of a selection, each as (line, byte in the line).
+    type Ends = ((usize, usize), (usize, usize));
+
+    /// What `move_lines` should make of `lines` and of `sels`, worked
+    /// out on the list of lines; `None` when nothing may move.
+    fn lines_moved(lines: &[&str], sels: &[Ends], down: bool) -> Option<(Vec<String>, Vec<Ends>)> {
+        let mut touched = vec![false; lines.len()];
+        for &(a, b) in sels {
+            let (first, last) = (a.min(b), a.max(b));
+            let to = if last.0 > first.0 && last.1 == 0 {
+                last.0 - 1
+            } else {
+                last.0
+            };
+            touched[first.0..=to].fill(true);
+        }
+        if touched[if down { lines.len() - 1 } else { 0 }] {
+            return None;
+        }
+        // The line after each run of touched lines goes in front of the
+        // run, or the line before it behind.
+        let mut new: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < lines.len() {
+            let from = if down || touched[at] { at } else { at + 1 };
+            let mut to = from;
+            while to < lines.len() && touched[to] {
+                to += 1;
+            }
+            let run = lines[from..to].iter().map(|line| line.to_string());
+            if to == from {
+                new.push(lines[at].to_string());
+                at += 1;
+            } else if down {
+                new.push(lines[to].to_string());
+                new.extend(run);
+                at = to + 1;
+            } else {
+                new.extend(run);
+                new.push(lines[at].to_string());
+                at = to;
+            }
+        }
+        let step = |(line, byte): (usize, usize)| {
+            let line = if down { line + 1 } else { line - 1 };
+            if line == lines.len() {
+                // Past the last line: the end of the text.
+                (line - 1, new[line - 1].len())
+            } else {
+                (line, byte)
+            }
+        };
+        let sels = sels.iter().map(|&(a, b)| (step(a), step(b))).collect();
+        Some((new, sels))
+    }
+
+    #[test]
+    fn lines_move_as_they_do_in_a_list_of_lines() {
+        use crate::rope::tests::Rng;
+        let words = ["", "a", "bb", "é", "\tc d", "eee  "];
+        for seed in 1..=600u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let lines: Vec<&str> = (0..rng.below(9) + 1)
+                .map(|_| words[rng.below(words.len())])
+                .collect();
+            let whole = lines.join("\n");
+            let mut ed = editor(&whole);
+            // A few cursors and selections, wherever they fall.
+            let places: Vec<usize> = (0..=whole.len())
+                .filter(|&at| whole.is_char_boundary(at))
+                .collect();
+            let mut picked: Vec<usize> = (0..2 * (rng.below(3) + 1))
+                .map(|_| places[rng.below(places.len())])
+                .collect();
+            picked.sort();
+            ed.sels = picked
+                .chunks(2)
+                .map(|ends| match rng.below(3) {
+                    0 => Selection::caret(ends[0]),
+                    1 => Selection::new(ends[0], ends[1]),
+                    _ => Selection::new(ends[1], ends[0]),
+                })
+                .collect();
+            ed.normalize();
+
+            for round in 0..6 {
+                let down = rng.below(2) == 0;
+                let before_text = text(&ed);
+                let before: Vec<&str> = before_text.split('\n').collect();
+                let place = |ed: &Editor, at: usize| {
+                    let line = ed.doc.text.byte_to_line(at);
+                    (line, at - ed.doc.text.line_to_byte(line))
+                };
+                let ends: Vec<Ends> = ed
+                    .sels
+                    .iter()
+                    .map(|sel| (place(&ed, sel.anchor), place(&ed, sel.head)))
+                    .collect();
+                let marks = marked(&ed);
+                let said = ed.move_lines(down);
+                let wanted = lines_moved(&before, &ends, down);
+                let case = format!("seed {seed} round {round} down {down}: {marks:?}");
+                assert_eq!(said, wanted.is_some(), "{case}");
+                let Some((new, sels)) = wanted else {
+                    assert_eq!(marked(&ed), marks, "{case}");
+                    continue;
+                };
+                assert_eq!(text(&ed), new.join("\n"), "{case}");
+                let now: Vec<Ends> = ed
+                    .sels
+                    .iter()
+                    .map(|sel| (place(&ed, sel.anchor), place(&ed, sel.head)))
+                    .collect();
+                assert_eq!(now, sels, "{case}");
+                // And the other key puts the text back. The one case
+                // where it does not: lines selected with the line break
+                // after them, the last of them empty, that have become
+                // the end of the text. Nothing is after that empty line
+                // to select, so it is no longer one of them.
+                let last = before.len() - 1;
+                let left_behind = down
+                    && before[last - 1].is_empty()
+                    && ends.iter().any(|&(a, b)| a != b && a.max(b) == (last, 0));
+                let mut back = editor(&text(&ed));
+                back.sels = ed.sels.clone();
+                assert!(back.move_lines(!down), "{case}");
+                if !left_behind {
+                    assert_eq!(text(&back), before_text, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_line_of_the_cursor_is_copied_below_it() {
+        let mut ed = editor("one\ntwo\nthree");
+        ed.select(5, 5);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\nt|wo\nthree");
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\ntwo\nt|wo\nthree");
+        // What is typed goes into the copy.
+        ed.type_text("*");
+        assert_eq!(marked(&ed), "one\ntwo\ntwo\nt*|wo\nthree");
+        // Every press is a step of undo.
+        assert!(ed.undo());
+        assert!(ed.undo());
+        assert_eq!(marked(&ed), "one\ntwo\nt|wo\nthree");
+        assert!(ed.undo());
+        assert_eq!(marked(&ed), "one\nt|wo\nthree");
+        assert!(!ed.undo());
+        assert!(ed.redo());
+        assert_eq!(marked(&ed), "one\ntwo\nt|wo\nthree");
+
+        // The last line has no line break after it; its copy has none
+        // either, and one is between the two.
+        let mut ed = editor("one\ntwo");
+        ed.select(7, 7);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\ntwo|");
+        let mut ed = editor("only");
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "only\n|only");
+        // An empty line, in the text, at its end and all there is.
+        let mut ed = editor("one\n\nthree");
+        ed.select(4, 4);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\n\n|\nthree");
+        let mut ed = editor("one\n");
+        ed.select(4, 4);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\n\n|");
+        let mut ed = editor("");
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "\n|");
+        assert!(ed.doc.modified);
+    }
+
+    #[test]
+    fn a_line_with_several_cursors_is_copied_once() {
+        let mut ed = editor("one\ntwo words\nthree");
+        carets(&mut ed, &[5, 8, 13]);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo words\nt|wo |words|\nthree");
+        ed.duplicate_lines();
+        assert_eq!(
+            marked(&ed),
+            "one\ntwo words\ntwo words\nt|wo |words|\nthree"
+        );
+        ed.type_text("*");
+        assert_eq!(text(&ed), "one\ntwo words\ntwo words\nt*wo *words*\nthree");
+
+        // A selection and a cursor on the same line: what is selected
+        // is selected in the copy, the same way round.
+        let mut ed = editor("one\ntwo words\nthree");
+        ed.sels = vec![Selection::new(7, 4), Selection::caret(11)];
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo words\n[two] wor|ds\nthree");
+        assert_eq!(ed.sels[0], Selection::new(17, 14));
+    }
+
+    #[test]
+    fn lines_that_follow_each_other_are_copied_as_one_block() {
+        // Cursors on two neighbouring lines: the copy of both is under
+        // both, not each line under itself.
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        carets(&mut ed, &[5, 9]);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\nthree\nt|wo\nt|hree\nfour");
+
+        // A selection over lines takes all of them, the line it ends in
+        // too.
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        ed.select(5, 10);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\nthree\nt[wo\nth]ree\nfour");
+
+        // One that ends at the very start of a line does not reach that
+        // line: whole lines picked out, with their line breaks.
+        let mut ed = editor("one\ntwo\nthree\nfour");
+        ed.select(4, 14);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\nthree\n[two\nthree\n]four");
+        // The same at the end of a text that ends in a line break.
+        let mut ed = editor("one\ntwo\n");
+        ed.select(4, 8);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\n[two\n]");
+        // All of the text.
+        let mut ed = editor("one\ntwo");
+        ed.select_all();
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\ntwo\n[one\ntwo]");
+    }
+
+    #[test]
+    fn blocks_that_are_apart_are_each_copied_below_themselves() {
+        let mut ed = editor("one\ntwo\nthree\nfour\nfive");
+        carets(&mut ed, &[1, 9, 15]);
+        ed.main = 0;
+        ed.duplicate_lines();
+        assert_eq!(
+            marked(&ed),
+            "one\no|ne\ntwo\nthree\nfour\nt|hree\nf|our\nfive"
+        );
+        assert_eq!(
+            ed.line_col(ed.cursor().head),
+            (1, 1),
+            "still the same cursor"
+        );
+        // With one line between them.
+        let mut ed = editor("one\ntwo\nthree");
+        carets(&mut ed, &[0, 8]);
+        ed.duplicate_lines();
+        assert_eq!(marked(&ed), "one\n|one\ntwo\nthree\n|three");
+        assert!(ed.undo());
+        assert_eq!(marked(&ed), "|one\ntwo\n|three");
+    }
+
+    #[test]
+    fn the_view_goes_to_the_copy_of_a_line() {
+        let lines: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
+        let mut ed = editor(&lines.join("\n"));
+        let at = ed.offset_at(9, 2);
+        ed.select(at, at);
+        assert_eq!(ed.top, 0);
+        ed.duplicate_lines();
+        assert_eq!(ed.line_col(ed.cursor().head), (10, 2));
+        assert_eq!(ed.top, 1);
+        assert_eq!(ed.doc.text.line_count(), 41);
+    }
+
+    #[test]
+    fn lines_are_copied_as_they_are_in_a_list_of_lines() {
+        use crate::rope::tests::Rng;
+        let words = ["", "a", "bb", "é", "\tc d", "eee  "];
+        for seed in 1..=600u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let lines: Vec<&str> = (0..rng.below(9) + 1)
+                .map(|_| words[rng.below(words.len())])
+                .collect();
+            let whole = lines.join("\n");
+            let mut ed = editor(&whole);
+            let places: Vec<usize> = (0..=whole.len())
+                .filter(|&at| whole.is_char_boundary(at))
+                .collect();
+            let mut picked: Vec<usize> = (0..2 * (rng.below(3) + 1))
+                .map(|_| places[rng.below(places.len())])
+                .collect();
+            picked.sort();
+            ed.sels = picked
+                .chunks(2)
+                .map(|ends| match rng.below(3) {
+                    0 => Selection::caret(ends[0]),
+                    1 => Selection::new(ends[0], ends[1]),
+                    _ => Selection::new(ends[1], ends[0]),
+                })
+                .collect();
+            ed.normalize();
+
+            for round in 0..3 {
+                let before_text = text(&ed);
+                let before: Vec<&str> = before_text.split('\n').collect();
+                let place = |ed: &Editor, at: usize| {
+                    let line = ed.doc.text.byte_to_line(at);
+                    (line, at - ed.doc.text.line_to_byte(line))
+                };
+                let ends: Vec<Ends> = ed
+                    .sels
+                    .iter()
+                    .map(|sel| (place(&ed, sel.anchor), place(&ed, sel.head)))
+                    .collect();
+                let case = format!("seed {seed} round {round}: {:?}", marked(&ed));
+
+                // On the list: every run of touched lines once more
+                // after itself, and each selection as many lines down
+                // as were copied up to the end of its own run.
+                let mut touched = vec![false; before.len()];
+                for &(a, b) in &ends {
+                    let (first, last) = (a.min(b), a.max(b));
+                    let to = last.0 - usize::from(last.0 > first.0 && last.1 == 0);
+                    touched[first.0..=to].fill(true);
+                }
+                let mut new: Vec<&str> = Vec::new();
+                let mut down = vec![0; before.len()];
+                let (mut at, mut copied) = (0, 0);
+                while at < before.len() {
+                    let mut to = at;
+                    while to < before.len() && touched[to] {
+                        to += 1;
+                    }
+                    if to == at {
+                        down[at] = copied;
+                        new.push(before[at]);
+                        at += 1;
+                    } else {
+                        copied += to - at;
+                        down[at..to].fill(copied);
+                        new.extend(&before[at..to]);
+                        new.extend(&before[at..to]);
+                        at = to;
+                    }
+                }
+                let wanted: Vec<Ends> = ends
+                    .iter()
+                    .map(|&(a, b)| {
+                        // An end at the start of the line after the
+                        // run goes with the run it closes.
+                        let run = down[a.min(b).0];
+                        ((a.0 + run, a.1), (b.0 + run, b.1))
+                    })
+                    .collect();
+
+                ed.duplicate_lines();
+                assert_eq!(text(&ed), new.join("\n"), "{case}");
+                let now: Vec<Ends> = ed
+                    .sels
+                    .iter()
+                    .map(|sel| (place(&ed, sel.anchor), place(&ed, sel.head)))
+                    .collect();
+                assert_eq!(now, wanted, "{case}");
+                assert!(ed.undo(), "{case}");
+                assert_eq!(text(&ed), before_text, "{case}");
+                assert!(ed.redo(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_go_back_to_the_cursor_the_view_followed() {
+        let mut ed = editor("one\ntwo\nthree");
+        ed.type_text("a");
+        ed.select(1, 1);
+        ed.select_beside(&ed.sels.clone(), 9, 9);
+        ed.select_beside(&ed.sels.clone(), 5, 5);
+        ed.type_text("b");
+        assert_eq!(marked(&ed), "ab|one\nb|two\nb|three");
+        assert_eq!(ed.cursor().head, 7);
+        ed.select(0, 0);
+        ed.undo();
+        assert_eq!(marked(&ed), "a|one\n|two\n|three");
+        assert_eq!(ed.cursor().head, 5);
+        ed.undo();
+        assert_eq!(marked(&ed), "|one\ntwo\nthree");
+        ed.redo();
+        ed.redo();
+        assert_eq!(marked(&ed), "ab|one\nb|two\nb|three");
+        assert_eq!(ed.cursor().head, 7);
     }
 
     #[test]
@@ -2362,6 +3815,113 @@ mod tests {
                 start.elapsed()
             );
         }
+    }
+
+    /// Not part of the normal run: how long Ctrl+D takes in a long text.
+    ///   cargo test --offline --release -- --ignored --nocapture next_place_timing
+    #[test]
+    #[ignore]
+    fn next_place_timing() {
+        // 30 MB of code-like lines with one word that is in it three
+        // times: at the start, in the middle and at the end.
+        let line = "    let total = entries.iter().map(|e| e.count).sum();\n";
+        let half = line.repeat(15_000_000 / line.len());
+        let text = format!("needle_x\n{half}needle_x\n{half}needle_x\n");
+        let mut ed = editor(&text);
+        ed.select(3, 3);
+        for what in [
+            "the word at the cursor",
+            "15 MB on",
+            "15 MB on",
+            "nowhere else",
+        ] {
+            let start = std::time::Instant::now();
+            let came = ed.select_next();
+            println!("{what}: {came:?} in {:.1?}", start.elapsed());
+        }
+        // A word that is on every line, 500 times.
+        ed.select(17, 22);
+        let start = std::time::Instant::now();
+        for _ in 0..500 {
+            assert_eq!(ed.select_next(), Next::Added);
+        }
+        println!("500 places, a line apart: {:.1?}", start.elapsed());
+        // And a text that lies across itself, a megabyte of it.
+        let mut ed = editor(&"a".repeat(1_000_000));
+        ed.select(0, 2);
+        let start = std::time::Instant::now();
+        for _ in 0..500 {
+            assert_eq!(ed.select_next(), Next::Added);
+        }
+        println!("500 places in a megabyte of `a`: {:.1?}", start.elapsed());
+    }
+
+    /// Not part of the normal run: how long Alt+Down and Alt+Up take in
+    /// a long text.
+    ///   cargo test --offline --release -- --ignored --nocapture move_lines_timing
+    #[test]
+    #[ignore]
+    fn move_lines_timing() {
+        let line = "    let total = entries.iter().map(|e| e.count).sum();\n";
+        let text = format!("first\n{}last", line.repeat(30_000_000 / line.len()));
+        let mut ed = editor(&text);
+        let timed = |ed: &mut Editor, what: &str, down: bool| {
+            let start = std::time::Instant::now();
+            assert!(ed.move_lines(down));
+            println!("{what}: {:.1?}", start.elapsed());
+        };
+        ed.select(15_000_000, 15_000_000);
+        timed(&mut ed, "one line in the middle, down", true);
+        timed(&mut ed, "and up", false);
+        // All of it but the first and the last line, as one block.
+        ed.select(6, text.len() - 5);
+        timed(&mut ed, "30 MB of lines, up", false);
+        timed(&mut ed, "and down", true);
+        timed(&mut ed, "and down", true);
+        // A cursor on every third line of 3000.
+        let at: Vec<usize> = (0..1000).map(|n| 10_000_000 + n * 3 * line.len()).collect();
+        carets(&mut ed, &at);
+        timed(&mut ed, "1000 lines that are apart, down", true);
+        timed(&mut ed, "and up", false);
+        let start = std::time::Instant::now();
+        for _ in 0..7 {
+            assert!(ed.undo());
+        }
+        println!("all seven undone: {:.1?}", start.elapsed());
+        assert_eq!(text, ed.doc.text.to_string());
+    }
+
+    /// Not part of the normal run: how long Ctrl+Shift+D takes in a long
+    /// text.
+    ///   cargo test --offline --release -- --ignored --nocapture duplicate_lines_timing
+    #[test]
+    #[ignore]
+    fn duplicate_lines_timing() {
+        let line = "    let total = entries.iter().map(|e| e.count).sum();\n";
+        let text = format!("first\n{}last", line.repeat(30_000_000 / line.len()));
+        let mut ed = editor(&text);
+        let timed = |ed: &mut Editor, what: &str| {
+            let start = std::time::Instant::now();
+            ed.duplicate_lines();
+            println!("{what}: {:.1?}", start.elapsed());
+        };
+        ed.select(15_000_000, 15_000_000);
+        timed(&mut ed, "one line in the middle");
+        timed(&mut ed, "and again");
+        // A cursor on every third line of 3000.
+        let at: Vec<usize> = (0..1000).map(|n| 10_000_000 + n * 3 * line.len()).collect();
+        carets(&mut ed, &at);
+        timed(&mut ed, "1000 lines that are apart");
+        // All of it but the first and the last line, as one block.
+        ed.select(6, ed.doc.text.len() - 5);
+        timed(&mut ed, "30 MB of lines");
+        assert!(ed.doc.text.len() > 2 * 30_000_000 - 100);
+        let start = std::time::Instant::now();
+        for _ in 0..4 {
+            assert!(ed.undo());
+        }
+        println!("all four undone: {:.1?}", start.elapsed());
+        assert_eq!(text, ed.doc.text.to_string());
     }
 
     /// Not part of the normal run: how much memory a full undo history holds.
