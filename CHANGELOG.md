@@ -15,7 +15,11 @@ what is typed going in at both, Ctrl+D for the next place with what
 is selected, and Ctrl+Alt+Down and Up for a cursor on the next line.
 Alt+Down and Up to move lines, Ctrl+Shift+D to copy them. Ctrl+\ to
 split the window into two panes side by side, each with its own file.
-A minimap down the right edge of the text.
+A minimap down the right edge of the text. Line ends kept as each line
+has them, also in a file with both kinds, and converted by a click on
+the status line. Accented letters drawn, and UTF-16 files opened and
+saved as UTF-16. Big files open right away and are read while the
+window is in use.
 
 ### Added
 
@@ -510,6 +514,56 @@ A minimap down the right edge of the text.
   a window too narrow to have one; then files of 10,000 lines and of
   30 MB, typed into, with lines added and jumps through them, and how
   long the frames took. 10 pictures in `screenshots/minimap/`.
+- **UTF-16.** A file that starts with the byte order mark of UTF-16, in
+  either byte order, opens as text and is saved as UTF-16 in the same
+  order, with the mark; the status line says `UTF-16 LE` or `UTF-16 BE`.
+  It used to be refused. Line ends are kept and converted as in other
+  files, and find in the whole folder searches such files, where it
+  counted them as binary. A file with the mark that is not valid UTF-16
+  is refused with the reason, and UTF-32 is refused by name.
+- **Accented letters.** The font has every printable character of
+  Latin-1, 94 more drawings: the accented letters of French, German,
+  Spanish, Portuguese, Italian and the Nordic languages, and signs such
+  as `¿ ¡ « » £ ¥ § © ° ± µ ¼ ½ ¾ × ÷`. Before, each was a hollow box, so
+  a Latin-1 file opened and saved correctly but could not be read on
+  screen. Wherever text is drawn they are letters now: in Latin-1 and
+  UTF-8 files, tabs, the file tree, the find bar and the results. The
+  pictures of `demo/find-in-folder.sh` and `demo/minimap.sh` that show
+  such letters were taken again (4 and 7 of them; 86 and 11 pixels
+  differ in those compared).
+- **Line ends converted.** A click on `LF` or `CRLF` in the status line
+  gives the whole file one kind of line end: a file with both kinds gets
+  the kind most of it has, and a file of one kind gets the other. The
+  status line says what they are now, the tab is marked as unsaved, the
+  file changes on disk at the next save, and Ctrl+Z takes it back. In a
+  text without a line break the click sets what new lines get. Script
+  mode has `status:ends` as the place to click on.
+- **Big files open right away.** A file over 8 MB has its tab as soon as
+  its first megabyte is read, after 2 ms, and the rest is read beside
+  the window, which scrolls and takes keys meanwhile; a file of 30 MB
+  used to hold the window up for 77 ms and bigger ones for as much
+  longer. The status line says `big.rs (reading, 37%)`. Until all of the
+  file is there it cannot be edited or saved, and says so. A place asked
+  for before the text has got there (the cursor of the last session, a
+  line by Ctrl+G or `name:line`, a line of find in the whole folder) is
+  gone to when it has. A file that turns out to be no text far into it
+  loses its tab, with the reason in the status line. 390 MB and 14.85
+  million lines were all there 0.6 to 0.8 s after the start, with frames
+  of 13 ms at most meanwhile and 11 ms at most afterwards wherever in the
+  text, in 425 MB of memory.
+- **Standard input.** `minicode -` reads what is piped in, as a text
+  without a name: `git log | minicode -`. It is shown as it comes and
+  counts as unsaved when it has all come.
+- **Demo.** `demo/big-file.sh`: a file of 35 MB on the disk and 390 MB
+  through a pipe, with keys while they are read and all through them
+  afterwards; a pipe that stops half-way; CR LF, both kinds of line end,
+  UTF-16 and late Latin-1 at that size; a file that is no text after
+  20 MB. 3 pictures in `screenshots/big-file/`. Script mode has
+  `reading go-on` and `reading wait` for it: by default a script waits
+  for a big file before anything of it is drawn, so what it prints does
+  not depend on how fast the file was read. `--timing` says when the
+  first frame was on screen, when the file had been read, and how long
+  the frames, the keys and the looks for more of it took meanwhile.
 
 ### Changed
 
@@ -672,11 +726,62 @@ A minimap down the right edge of the text.
   file needs, where the mouse pointer and `pane:1` and `pane:2` of a
   script are concerned; they were taken from the file of the pane with
   the keys, which could be one cell off for a file ten times as long.
+- A file with line ends of both kinds used to be taken for a Unix file
+  with CRs in its text: the status line said `LF`, Enter and paste added
+  LF lines, and End put the cursor behind the CR, where typing took the
+  line end apart. A Windows file with one stray Unix line was turned
+  into a Unix file that way, a line at a time. Now no file has CRs in
+  its text, each line end is saved as the kind it was read as, a new
+  line break is the kind most of the file has, and the status line says
+  `CRLF (mixed)` or `LF (mixed)`. A file of one kind is read, edited and
+  saved as it was before. Find in the whole folder lists the lines of a
+  mixed file without a CR at their end.
+
+- A frame reads at most 2 MB of text to find out what the lines in view
+  start inside of, where it read as much as there was: 45 ms for a
+  window that opened in the middle of 30 MB, 1.4 s for a jump to the end
+  of 354 MB straight after a comment was opened far up. A view further
+  than that from what has been read is drawn plain, or with the colours
+  of before the edit, and again in colour when the ticks after it have
+  read that far. In a file of a few megabytes nothing changes. Two
+  slow frames that were listed as gaps went with it, both with the end
+  of a 30 MB file in view: the one after a replace all of 480,000 hits
+  (6 ms where it took 64 ms) and the one after a comment is opened at
+  the start in the other pane (11 ms where it took 107 ms). Five
+  pictures of `demo/colours.sh` and `demo/quick-open.sh` (`colours/14`
+  to `17`, `quick-open/13`) were taken again: the minimap of their
+  30 MB file is in colour further down than it was.
+- A file is turned into text by the same code whether it is read at
+  once or a part at a time (`document/load.rs`); `Document::read` gives
+  what it gave. Of a file with two things wrong with it, the first one
+  met is the one named: a UTF-16 file with a character of zero that
+  also ends in half a character is now "a binary file", not one that
+  "ends in half a character".
 
 ### Known gaps
 
 `FEATURES.md` has the full list. The ones that matter most:
 
+- **Big files.** The big case was tried through a pipe only, since no
+  file over 40 MB may be written on this machine: no file of several
+  hundred megabytes was read from a disk. Saving is still done on the
+  window's thread (50 ms for 35 MB). A file cannot be edited before all
+  of it is there, and one larger than memory cannot be opened.
+- **Line ends.** They are converted with the mouse only: no key, and no
+  palette or menu to pick the kind from, so a mixed file that is to get
+  the kind fewer of its lines have takes two clicks. A CR without an LF
+  is not a line end, so a file from an old Mac is one long line. In a
+  mixed file, lines moved by Alt+Down and Up or copied by Ctrl+Shift+D
+  get the kind most of the file has, not the one they had.
+- **Encodings.** UTF-16 needs its byte order mark: without one it is
+  refused as a binary file, UTF-32 is refused by name, and a UTF-16
+  file with one broken character is refused whole. A file that is not
+  UTF-8 is always read as Latin-1, so one written as Windows-1252 keeps
+  every byte but shows boxes for its euro sign, curly quotes and
+  dashes. A character put into a Latin-1 file that Latin-1 has no byte
+  for becomes `?` without a word in the status line. The encoding of a
+  file cannot be changed. The font has ASCII and Latin-1 and nothing
+  else.
 - **Minimap.** It cannot be switched off, and takes its 81 pixels from
   every pane wide enough. It does not show the cursor, what is selected
   or the find bar's hits. Zoom does not enlarge it. In a file with 32
@@ -704,17 +809,17 @@ A minimap down the right edge of the text.
   nor the language chosen by hand. Names are
   coloured by simple signs (a name before `(` is a function), Python's
   f-strings are all string, and a Markdown heading underlined with `===` is
-  not coloured. A comment opened far up in a very big file, followed at
-  once by a jump to its end, reads everything between before the next
-  frame: about 60 ms for 15 MB, 1.4 s for 354 MB.
+  not coloured. A view more than 2 MB from where the reading for
+  colours has got to (a jump in a file just opened, or to the end
+  straight after a comment was opened far up) is drawn plain or with
+  the colours of before, and in colour when the reading is there:
+  after about 60 ms for 15 MB, 1.1 to 1.5 s for 354 MB.
 - **Find and replace.** Patterns have no `\1`, no lookahead and no
   named groups. A pattern that has to go over every character takes 0.2
   to 1.3 s for 30 MB. One that finds short hits while reading far ahead
   for longer ones that are not there (`a+b|a` over megabytes of `a` in
   one line) reads that far again after every hit and does not get to its
-  end, though the window keeps answering. After a replace all in a long
-  file with its end in view, the next frame finds the colours again from
-  the first hit on: 92 ms for 30 MB. Replace does not keep case, does not
+  end, though the window keeps answering. Replace does not keep case, does not
   work within a selection or across files, and shows no preview. Nothing
   in the scroll bar shows where the hits are. Only the tab in front is
   searched. The bar's text cannot be selected in part and earlier
@@ -765,9 +870,7 @@ A minimap down the right edge of the text.
   inside text that is replaced by other text keeps its line and
   column, its own text being gone; and text that undo brings back has
   the other pane back in it only if that pane was not moved since. A
-  step of undo keeps 24 bytes for every place it changed. A comment
-  opened in one pane while the other shows the end of a 30 MB file
-  reads all of it for the next frame: 100 to 131 ms. Ctrl+\ is the key
+  step of undo keeps 24 bytes for every place it changed. Ctrl+\ is the key
   that types `\` by itself, as on a US keyboard.
 - **Typing help.** Tabs or spaces, and how many, are read off the lines
   around the cursor and cannot be set, and nothing on screen tells a tab

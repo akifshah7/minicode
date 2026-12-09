@@ -15,6 +15,13 @@ close it, a file to open it in a tab. Ctrl+B hides and shows the panel;
 Rust, C, Python, JSON and Markdown files are shown in colour; the language
 goes by the end of the file's name and is named in the status line.
 
+A big file opens right away: the window is there with its start, and the
+rest is read while you scroll. The status line says how far that is
+(`big.log (reading, 37%)`); until it is done the file cannot be edited or
+saved. `-` in the place of a file reads standard input:
+
+    git log | ./target/release/minicode -
+
 There is a light and a dark theme; Ctrl+T switches, and the next start
 uses the one you left. To change colours, put a theme file in
 `~/.config/minicode/themes` (`--themes FILE` reads another):
@@ -151,7 +158,10 @@ close. A dot marks a tab with unsaved changes; closing it asks first.
 Mouse: click, drag (past an edge to keep going), double-click a word,
 triple-click a line, wheel, Shift+wheel sideways; click a tab to switch to
 it, its cross (or the middle button) to close it; click in the minimap
-to go to that part of the file, or drag the mark in it.
+to go to that part of the file, or drag the mark in it; click `LF` or
+`CRLF` in the status line to give the whole file the other kind of line
+end (a file with both kinds first gets the kind most of it has). The
+file is changed on disk when you save, and Ctrl+Z takes it back.
 
 ## Without a keyboard
 
@@ -266,6 +276,13 @@ that cannot be read, and the next start with the box remembered; then
 in this repository and in the folder of 20,000 files, with how long
 each search took with and without `target` and `.git`. Pictures go to
 `screenshots/find-files/`.
+
+`demo/big-file.sh` opens big files: one of 35 MB on the disk and one of
+390 MB through a pipe, which is on no disk, with keys while they are
+read and all through them afterwards, a pipe that stops half-way, CR LF,
+UTF-16 and Latin-1 at that size, and a file that is no text after 20 MB;
+with how long the frames and the keys took. It needs 35 MB in `scratch/`
+and about 430 MB of memory. Pictures go to `screenshots/big-file/`.
 
 `demo/file-cases.sh` runs the awkward file cases (a path that does not exist,
 a folder, a binary file, saves that must fail, the editor killed while saving)

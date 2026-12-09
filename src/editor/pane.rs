@@ -183,6 +183,30 @@ impl Change {
     }
 }
 
+/// What `changes` replace of a text of `len` bytes to make one of `now`
+/// bytes, as the document asks for it: stretches of that text in order,
+/// each as where it starts, how many bytes went and how many came.
+fn stretches(changes: &[Change], len: usize, now: usize) -> Vec<(usize, usize, usize)> {
+    let mut all = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        match change {
+            // Places in the text as it was, while nothing came before.
+            Change::Puts(puts) if index == 0 => {
+                all.extend(puts.iter().map(|put| (put.at, put.gone, put.come)));
+            }
+            // Whatever came before, this is put in after all of the text.
+            &Change::Under { come, .. } => all.push((len, 0, come)),
+            // Nothing puts a whole text in place by these. Should it one
+            // day, all of the text counts as replaced.
+            _ => {
+                debug_assert!(false, "a whole text put in place by {change:?}");
+                return vec![(0, len, now)];
+            }
+        }
+    }
+    all
+}
+
 /// Where the place `at` inside the stretch of `put` is in the text after:
 /// in the line that is as many lines below the start of what was put in
 /// as it was below the start of the stretch, and in its column. `start`
@@ -405,7 +429,8 @@ impl Editor {
     /// make it, one after the other.
     pub(super) fn change_whole(&mut self, text: Rope, changes: Vec<Change>) {
         let was = self.was();
-        self.doc.set_text(text);
+        let (len, now) = (self.doc.text.len(), text.len());
+        self.doc.set_text(text, || stretches(&changes, len, now));
         self.changed(was, changes);
     }
 

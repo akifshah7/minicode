@@ -1,0 +1,16 @@
+# The pipe has 100 MB and then nothing for a while: what is there is
+# shown, and can be moved in, while the rest is waited for. It cannot be
+# edited or saved. (demo/big-file.sh puts the pictures in between.)
+reading go-on
+wait 600
+status 30 while the pipe has no more
+key ctrl+end
+key pageup
+status 31 Ctrl+End and PageUp: near the end so far
+type x
+status 32 a letter typed
+key ctrl+s
+type scratch/big-file/early.py
+key enter
+status 33 Ctrl+S and a name
+key esc

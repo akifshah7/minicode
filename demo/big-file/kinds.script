@@ -1,0 +1,8 @@
+# Text of another kind, 390 MB of it: what the status line says of it
+# when it is all there, and its end.
+status all read
+key ctrl+end
+key pageup
+key up 2
+status near the end
+text near the end

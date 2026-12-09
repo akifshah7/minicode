@@ -1,0 +1,9 @@
+# Text for 20 MB and then a zero byte: its tab goes, and the status line
+# says why.
+reading go-on
+key ctrl+tab
+tabs 40 as the window opens
+status 40
+wait 400
+tabs 41 a little later
+status 41

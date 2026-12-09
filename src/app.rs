@@ -13,8 +13,8 @@
 
 use crate::canvas::{Canvas, Rect, stained};
 use crate::colour::{Painted, SLICE_BYTES};
-use crate::document::Document;
-use crate::editor::{Editor, Fit, Motion, Next, Pair, Place, Selection};
+use crate::document::{Document, Grown};
+use crate::editor::{Editor, Fit, Later, Motion, Next, Pair, Place, Selection};
 use crate::event::{Button, Event, Key, Mods};
 use crate::find::{Query, ReplaceAll};
 use crate::font::{CELL_H, CELL_W, Font};
@@ -379,6 +379,9 @@ const AUTOSCROLL_MS: u64 = 50;
 /// While the folder is being searched, the window looks this often at
 /// what has been found so far.
 const RESULTS_POLL_MS: u64 = 25;
+
+/// How often the window looks for more of a file that is being read.
+const LOAD_POLL_MS: u64 = 15;
 const WHEEL_LINES: i32 = 3;
 const WHEEL_COLS: i32 = 6;
 const MAX_SCALE: i32 = 4;
@@ -450,6 +453,11 @@ pub struct App {
     tree_shown: bool,
     /// The row of the tree that was clicked last, to tell a double click.
     tree_clicked: Option<usize>,
+    /// Where a click has just changed the line ends, until the mouse
+    /// leaves it or something else is done: the next click there changes
+    /// them again, though the words are shorter now and have moved, or a
+    /// message has their place.
+    ends_held: Option<Rect>,
     /// The window is split in two panes, side by side, that each show
     /// the text of a tab: the same one or two different ones.
     split: bool,
@@ -480,6 +488,15 @@ pub struct App {
 struct Aside {
     tab: usize,
     tab_scroll: i32,
+}
+
+/// Where the right end of the status line starts when it is `right`, with
+/// cells `cw` wide; none when the `message` beside the file's `name` is
+/// too long to stand beside it, and has its place.
+fn status_right_x(status: Rect, cw: i32, name: &str, message: &str, right: &str) -> Option<i32> {
+    let right_x = status.right() - cw - right.chars().count() as i32 * cw;
+    let left_cells = 1 + name.chars().count() + 3 + message.chars().count() + 2;
+    (message.is_empty() || left_cells as i32 * cw <= right_x).then_some(right_x)
 }
 
 /// `text` in at most `room` characters, visibly cut when it is longer.
@@ -602,6 +619,21 @@ fn draw_triangle(canvas: &mut Canvas, x: i32, y: i32, scale: i32, open: bool, co
     }
 }
 
+/// Selects and shows the hit that the search of the folder found on
+/// the line `hit`. False when the text is not what was searched: then
+/// the cursor goes to the line with that number, as near as there is
+/// one.
+fn show_hit(ed: &mut Editor, hit: &crate::folder::Line) -> bool {
+    if hit.still_in(&ed.doc.text) {
+        ed.show(hit.hit.clone());
+        return true;
+    }
+    let text = &ed.doc.text;
+    let at = text.line_to_byte(hit.number.min(text.line_count() - 1));
+    ed.show(at..at);
+    false
+}
+
 impl App {
     pub fn new(editor: Editor, clipboard: Box<dyn Clipboard>, width: i32, height: i32) -> App {
         let message = if editor.doc.is_new && editor.doc.path.is_some() {
@@ -646,6 +678,7 @@ impl App {
             tree: None,
             tree_shown: false,
             tree_clicked: None,
+            ends_held: None,
             split: false,
             focus: 0,
             aside: Aside::default(),
@@ -704,7 +737,12 @@ impl App {
             if let Some(path) = ed.doc.path.as_ref().filter(|_| !ed.doc.is_new) {
                 session.tabs.push(Tab {
                     path: std::path::absolute(path).unwrap_or_else(|_| path.clone()),
-                    place: ed.place(),
+                    // Of a file that is still being read, the place it
+                    // is to have when it has been.
+                    place: match &ed.later {
+                        Some(Later::Place(place)) => *place,
+                        _ => ed.place(),
+                    },
                 });
             }
         }
@@ -721,15 +759,131 @@ impl App {
     /// Puts the cursor and the view of tab `index` back where `place`
     /// says, as nearly as its text and the window as it is now allow.
     pub fn restore_place(&mut self, index: usize, place: &Place) -> Fit {
-        // The room for the text depends on the tab: the line numbers of a
-        // longer text are wider.
-        let active = std::mem::replace(&mut self.active, index);
-        self.sync_view();
-        let fit = self.editor_mut().restore_place(place);
-        self.active = active;
-        self.sync_view();
+        if self.tabs[index].doc.is_loading() {
+            // A file that is still being read may not have that place
+            // yet: the cursor goes there when it has.
+            self.tabs[index].later = Some(Later::Place(*place));
+            self.arrive(index);
+            return Fit::Exact;
+        }
+        let fit = self.in_tab(index, |app| app.editor_mut().restore_place(place));
         self.dirty = true;
         fit
+    }
+
+    /// Does `work` with tab `index` in the place of the one in front.
+    /// The room for the text depends on the tab: the line numbers of a
+    /// longer text are wider.
+    fn in_tab<T>(&mut self, index: usize, work: impl FnOnce(&mut App) -> T) -> T {
+        let active = std::mem::replace(&mut self.active, index);
+        self.sync_view();
+        let done = work(self);
+        self.active = active;
+        self.sync_view();
+        done
+    }
+
+    /// How many bytes and lines of text the tabs have, for timing
+    /// reports.
+    pub fn sizes(&self) -> (usize, usize) {
+        let texts = self.tabs.iter().map(|ed| &ed.doc.text);
+        texts.fold((0, 0), |(bytes, lines), text| {
+            (bytes + text.len(), lines + text.line_count())
+        })
+    }
+
+    /// A view was drawn without its colours and is waiting for them:
+    /// the ticks that follow get them.
+    pub fn colours_owed(&self) -> bool {
+        let owed = |tab: usize| self.tabs[tab].colours.owed();
+        owed(self.active) || (self.split && owed(self.aside.tab))
+    }
+
+    /// A file is still being read, in any tab.
+    pub fn loading(&self) -> bool {
+        self.tabs.iter().any(|ed| ed.doc.is_loading())
+    }
+
+    /// Takes what has been read since the last look of every file that
+    /// is still being read, waiting up to `wait` for more of the one in
+    /// front. A file that turns out to be no text, or that cannot be
+    /// read to its end, loses its tab, and the status line says why.
+    /// Returns whether anything came.
+    pub fn loads_take(&mut self, wait: Duration) -> bool {
+        let mut any = false;
+        let mut index = 0;
+        while index < self.tabs.len() {
+            let ed = &mut self.tabs[index];
+            let before = ed.doc.version();
+            let wait = if index == self.active {
+                wait
+            } else {
+                Duration::ZERO
+            };
+            match ed.take_loaded(wait) {
+                Grown::Nothing => {}
+                Grown::Failed(why) => {
+                    let what = match &ed.doc.path {
+                        Some(_) => format!("Cannot open {}", ed.doc.name()),
+                        None => "Cannot read what was piped in".to_string(),
+                    };
+                    self.close_tab(index, false);
+                    self.warn(format!("{what}: {why}"));
+                    any = true;
+                    continue;
+                }
+                grown => {
+                    any = true;
+                    let now = ed.doc.version();
+                    // More text at the end is no edit: a selection that
+                    // is being dragged goes on.
+                    if let Drag::Text { version, .. } = &mut self.drag
+                        && index == self.active
+                        && *version == before
+                        && !matches!(grown, Grown::Changed(_))
+                    {
+                        *version = now;
+                    }
+                    self.arrive(index);
+                }
+            }
+            index += 1;
+        }
+        any
+    }
+
+    /// Carries out what was wanted of tab `index` when its file had
+    /// been read far enough, if it has been now.
+    fn arrive(&mut self, index: usize) {
+        let Some(later) = self.tabs[index].take_later() else {
+            return;
+        };
+        self.dirty = true;
+        let note = self.in_tab(index, |app| {
+            let ed = app.editor_mut();
+            let name = ed.doc.name();
+            match later {
+                Later::Place(place) => match ed.restore_place(&place) {
+                    Fit::Exact => None,
+                    Fit::CursorMoved => Some(format!("{name} has changed: the cursor was moved")),
+                    Fit::ViewMoved => Some(format!("{name} has changed: the view was moved")),
+                },
+                Later::Line(line, typed) => {
+                    let lines = ed.doc.text.line_count();
+                    if line >= lines {
+                        return Some(opener::no_line(&typed, &name, lines));
+                    }
+                    let at = ed.doc.text.line_to_byte(line);
+                    ed.show(at..at);
+                    None
+                }
+                Later::Hit(hit) => (!show_hit(ed, &hit))
+                    .then(|| format!("{name} has changed since it was searched")),
+            }
+        });
+        if let Some(note) = note.filter(|_| index == self.active) {
+            self.note(note);
+        }
     }
 
     /// Shows `text` in the status line until the next key press or click.
@@ -839,7 +993,7 @@ impl App {
             true => self.tabs.get(self.aside.tab).unwrap_or(self.editor()),
             false => self.editor(),
         };
-        let digits = tab.doc.text.line_count().to_string().len().max(3) as i32;
+        let digits = tab.doc.lines_expected().to_string().len().max(3) as i32;
         let gutter_w = ((digits + 2) * cw).min(w);
         let vbar_w = bar.min(w - gutter_w);
         let hbar_h = bar.min(body_h);
@@ -1380,12 +1534,17 @@ impl App {
         } else {
             None
         };
-        // The threads that search the folder and list its files do not
-        // wake the window; the window looks in on them.
-        let look = match (self.opener_listing(), self.folder_searching()) {
-            (true, _) => OPENER_POLL_MS,
-            (false, true) => RESULTS_POLL_MS,
-            (false, false) => return wait,
+        // The threads that search the folder, list its files and read a
+        // big file do not wake the window; the window looks in on them.
+        let look = match (
+            self.opener_listing(),
+            self.loading(),
+            self.folder_searching(),
+        ) {
+            (true, _, _) => OPENER_POLL_MS,
+            (false, true, _) => LOAD_POLL_MS,
+            (false, false, true) => RESULTS_POLL_MS,
+            (false, false, false) => return wait,
         };
         Some(wait.map_or(look, |ms| ms.min(look)))
     }
@@ -1491,6 +1650,12 @@ impl App {
                 clicks,
                 mods,
             } => {
+                // As the status line is now: a message or a file name
+                // that is in their place goes with this very click.
+                let on_ends = [self.line_ends_spot(), self.ends_held]
+                    .into_iter()
+                    .flatten()
+                    .find(|spot| spot.contains(x, y));
                 let armed = self.begin_input();
                 self.mouse = (x, y);
                 // A click anywhere drops a file name that was being typed.
@@ -1515,6 +1680,10 @@ impl App {
                     _ if after_opener => {}
                     Button::Left if on_opener => self.opener_click(x, y, clicks),
                     _ if on_opener => {}
+                    Button::Left if on_ends.is_some() => {
+                        self.convert_line_ends();
+                        self.ends_held = on_ends;
+                    }
                     Button::Left => self.mouse_down(x, y, clicks, mods, armed),
                     Button::Middle => {
                         // A tab in the row of either pane.
@@ -1539,9 +1708,14 @@ impl App {
             }
             Event::MouseMove { x, y } => {
                 self.mouse = (x, y);
+                if self.ends_held.is_some_and(|spot| !spot.contains(x, y)) {
+                    self.ends_held = None;
+                }
                 self.mouse_drag(true);
             }
             Event::Wheel { dx, dy, mods } => {
+                self.ends_held = None;
+                self.tabs[self.active].later = None;
                 if mods.ctrl {
                     self.set_scale(self.scale + dy.signum());
                 } else if self.opener_at(self.mouse.0, self.mouse.1) {
@@ -1584,6 +1758,7 @@ impl App {
                 }
             }
             Event::Resize { w, h } => {
+                self.ends_held = None;
                 self.width = w;
                 self.height = h;
                 self.settle();
@@ -1597,12 +1772,17 @@ impl App {
                 // its colours ready. Nothing in view changes by it.
                 let ed = &mut self.tabs[self.active];
                 ed.colours.catch_up(&ed.doc, SLICE_BYTES);
+                // With one exception: a view that was drawn without
+                // colours, because the reading was too far from it
+                // for a frame, gets them when it has got there.
+                let mut reached = ed.colours_reached();
                 if self.split && !self.same_in_both() {
                     let ed = &mut self.tabs[self.aside.tab];
                     ed.colours.catch_up(&ed.doc, SLICE_BYTES);
+                    reached |= ed.colours_reached();
                 }
                 // The find bar's search goes on in the same way.
-                let mut found_more = self.find_work();
+                let mut found_more = self.find_work() || reached;
                 // And so does the making of the pictures in the minimaps:
                 // of what a frame left to make, and of what has since
                 // been learnt about the colours of text out of view.
@@ -1613,6 +1793,8 @@ impl App {
                 // And the files of the folder from the thread that
                 // lists them for the opener.
                 found_more |= self.opener_take(Duration::ZERO);
+                // And more of a file that is still being read.
+                found_more |= self.loads_take(Duration::ZERO);
                 if self.autoscrolling()
                     && self.now_ms.saturating_sub(self.last_autoscroll_ms) >= AUTOSCROLL_MS
                 {
@@ -1632,6 +1814,14 @@ impl App {
         // bar's search is of the text in front as it is now.
         self.find_keep_up(at_tick);
         self.dirty = true;
+        for ed in &mut self.tabs {
+            if std::mem::take(&mut ed.refused) {
+                let name = ed.doc.name();
+                self.message =
+                    format!("{name} is still being read: it can be edited when it is all here");
+                self.alarm = false;
+            }
+        }
     }
 
     /// Common start of anything the user does on purpose. Returns what was
@@ -1639,6 +1829,10 @@ impl App {
     fn begin_input(&mut self) -> Armed {
         self.last_input_ms = self.now_ms;
         self.message.clear();
+        self.ends_held = None;
+        // The cursor is where the user puts it, not where it was to go
+        // once the file had been read that far.
+        self.tabs[self.active].later = None;
         if self.find.job.take().is_some() {
             self.note("Replace all was stopped");
         }
@@ -2100,7 +2294,8 @@ impl App {
                 // An empty text that was never given a name or typed into
                 // makes way for the file; anything else keeps its tab.
                 let front = &self.editor().doc;
-                if front.path.is_none() && !front.modified && front.text.len() == 0 {
+                let unused = front.path.is_none() && !front.modified && !front.is_loading();
+                if unused && front.text.len() == 0 {
                     self.tabs[self.active] = Editor::new(doc);
                     self.view_changed();
                 } else {
@@ -2388,6 +2583,11 @@ impl App {
     /// unless the bar does already.
     fn can_replace(&mut self) -> bool {
         self.find_follow();
+        if self.editor().doc.is_loading() {
+            // Said by `handle`, as for any other edit.
+            self.editor_mut().refused = true;
+            return false;
+        }
         if self.find_query().is_none() {
             self.note("Nothing to replace: the bar asks for nothing");
             return false;
@@ -3256,11 +3456,20 @@ impl App {
 
     /// The two ends of the status line: the file name (starred when there
     /// are unsaved changes), and the cursor position with the facts about
-    /// the file.
-    fn status_words(&self) -> (String, String) {
+    /// the file. And which characters of the right end say what line
+    /// ends the file has.
+    fn status_words(&self) -> (String, String, Range<usize>) {
         let ed = self.editor();
         let doc = &ed.doc;
-        let name = format!("{}{}", doc.name(), if doc.modified { " *" } else { "" });
+        let mut name = format!("{}{}", doc.name(), if doc.modified { " *" } else { "" });
+        match doc.loaded() {
+            Some((read, Some(size))) => {
+                let part = read * 100 / size.max(1);
+                name.push_str(&format!(" (reading, {}%)", part.min(99)));
+            }
+            Some((read, None)) => name.push_str(&format!(" (reading, {} MB so far)", read >> 20)),
+            None => {}
+        }
         let (line, col) = ed.line_col(ed.cursor().head);
         let mut right = format!(
             "Ln {}, Col {}",
@@ -3284,21 +3493,64 @@ impl App {
         }
         let lines = doc.text.line_count();
         right.push_str(&format!(
-            "   {} line{}   {}   {}",
+            "   {} line{}   {}   ",
             grouped(lines as u64),
             if lines == 1 { "" } else { "s" },
             doc.encoding.label(),
-            doc.line_end_label()
         ));
+        let ends = right.chars().count();
+        right.push_str(doc.line_end_label());
+        let ends = ends..right.chars().count();
         if let Some(lang) = Lang::of(doc.path.as_deref(), &doc.text) {
             right.push_str(&format!("   {}", lang.name()));
         }
-        (name, right)
+        (name, right, ends)
+    }
+
+    /// Where the status line says what line ends the file has, with a
+    /// cell of room on either side: a click there changes them. Nowhere
+    /// while a file name is asked for, or a message has the place of the
+    /// right end.
+    fn line_ends_spot(&self) -> Option<Rect> {
+        if self.prompt.is_some() {
+            return None;
+        }
+        let (status, cw) = (self.layout().status, self.cell_w());
+        let (name, right, ends) = self.status_words();
+        let right_x = status_right_x(status, cw, &name, &self.message, &right)?;
+        Some(Rect::new(
+            right_x + (ends.start as i32 - 1) * cw,
+            status.y + 1,
+            (ends.len() as i32 + 2) * cw,
+            status.h - 1,
+        ))
+    }
+
+    /// The middle of that part of the status line, for a script to click
+    /// on.
+    pub fn line_ends_pixel(&self) -> Option<(i32, i32)> {
+        let spot = self.line_ends_spot()?;
+        Some((spot.x + spot.w / 2, spot.y + spot.h / 2))
+    }
+
+    /// A click on the line ends in the status line: a file with both
+    /// kinds gets the kind most of it has throughout, and a file of one
+    /// kind gets the other.
+    fn convert_line_ends(&mut self) {
+        let doc = &self.editor().doc;
+        let (mixed, lines) = (doc.has_mixed_line_ends(), doc.text.line_count());
+        let crlf = doc.is_crlf() == mixed;
+        self.editor_mut().convert_line_ends(crlf);
+        let now = self.editor().doc.line_end_label();
+        self.note(match lines {
+            1 => format!("New lines will end in {now}"),
+            _ => format!("All line ends are now {now}"),
+        });
     }
 
     /// The status line as text: what is on its left, a bar, what is on its right.
     pub fn status_line(&self) -> String {
-        let (name, right) = self.status_words();
+        let (name, right, _) = self.status_words();
         if let Some(prompt) = &self.prompt {
             let words = if self.message.is_empty() {
                 PROMPT_HINT
@@ -3378,6 +3630,9 @@ impl App {
     pub fn colour_lines(&mut self) -> Vec<String> {
         let ed = &mut self.tabs[self.active];
         let mut painted = Painted::default();
+        // As they are once the reading has got to the view, which a
+        // frame does not wait for.
+        ed.colours.mark_at(&ed.doc, ed.top);
         ed.colours
             .paint(&ed.doc, ed.top, ed.rows, &[], &mut painted);
         let mut out = Vec::new();
@@ -3866,7 +4121,10 @@ impl App {
         let held_v = matches!(self.drag, Drag::VBar { .. });
         let held_h = matches!(self.drag, Drag::HBar { .. });
         let held_map = matches!(self.drag, Drag::Map { .. });
-        let (name, right) = self.status_words();
+        let (name, right, _) = self.status_words();
+        let ends_hover = self
+            .line_ends_spot()
+            .filter(|spot| spot.contains(self.mouse.0, self.mouse.1) || self.ends_held.is_some());
         self.clamp_tree();
         let tree_bar = self.tree_bar();
         let tree_hover = self.tree_row_at(self.mouse.0, self.mouse.1);
@@ -4248,7 +4506,7 @@ impl App {
         // A message that does not fit beside the position takes its place:
         // being told why a save failed matters more than the column number.
         let left_cells = 1 + name.chars().count() + 3 + message.chars().count() + 2;
-        let message_wins = !message.is_empty() && left_cells as i32 * cw > right_x;
+        let message_wins = status_right_x(lay.status, cw, &name, message, &right).is_none();
         let mut shown = message.clone();
         let mut show_name = true;
         if message_wins {
@@ -4257,6 +4515,10 @@ impl App {
             show_name = left_cells - 3 <= room;
             shown = cut_to(&shown, room);
         } else {
+            // The line ends can be clicked on, and show it under the mouse.
+            if let Some(spot) = ends_hover {
+                canvas.fill(spot, theme.tab_hover);
+            }
             draw_text(
                 canvas,
                 font,
@@ -4286,7 +4548,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::document::Document;
-    use crate::document::tests::TestDir;
+    use crate::document::tests::{Fed, TestDir};
     use crate::editor::UNDO_PAUSE_MS;
 
     const CTRL: Mods = Mods::CTRL;
@@ -4579,6 +4841,635 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond");
         assert_eq!(app.message, "Saved a.txt (12 bytes)");
         assert_eq!(app.title(), "a.txt - minicode");
+    }
+
+    #[test]
+    fn a_windows_file_with_a_stray_unix_line_is_saved_as_a_windows_file() {
+        let dir = TestDir::new("app-save-line-ends");
+        let path = dir.file("dos.txt");
+        std::fs::write(&path, "one\r\ntwo\nthree\r\nfour\r\n").unwrap();
+        let mut app = App::new(
+            Editor::new(Document::open(&path).unwrap()),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        assert!(
+            app.status_line()
+                .ends_with("5 lines   UTF-8   CRLF (mixed)")
+        );
+        // End is the end of what the line says: nothing typed there comes
+        // between the CR and the LF, and Enter adds both.
+        key(&mut app, Key::End, NONE);
+        typed(&mut app, "!");
+        key(&mut app, Key::Enter, NONE);
+        typed(&mut app, "new");
+        app.clipboard.set("a\nb");
+        key(&mut app, Key::Char('v'), CTRL);
+        key(&mut app, Key::Char('s'), CTRL);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one!\r\nnewa\r\nb\r\ntwo\nthree\r\nfour\r\n"
+        );
+        assert_eq!(app.message, "Saved dos.txt (32 bytes)");
+        // With the Unix line joined to the next, all of the file is one kind.
+        key(&mut app, Key::Down, NONE);
+        key(&mut app, Key::End, NONE);
+        key(&mut app, Key::Delete, NONE);
+        assert!(app.status_line().ends_with("6 lines   UTF-8   CRLF"));
+        key(&mut app, Key::Char('z'), CTRL);
+        assert!(
+            app.status_line()
+                .ends_with("7 lines   UTF-8   CRLF (mixed)")
+        );
+        // What is copied leaves with plain line breaks, as from any file.
+        key(&mut app, Key::Char('a'), CTRL);
+        key(&mut app, Key::Char('c'), CTRL);
+        assert_eq!(
+            app.clipboard.get().as_deref(),
+            Some("one!\nnewa\nb\ntwo\nthree\nfour\n")
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_line_ends_in_the_status_line_changes_them_all() {
+        let dir = TestDir::new("app-line-ends-click");
+        let path = dir.file("dos.txt");
+        let file = "one\r\ntwo\nthree\r\nfour\r\n";
+        std::fs::write(&path, file).unwrap();
+        let mut app = App::new(
+            Editor::new(Document::open(&path).unwrap()),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.blink = false;
+        let ends = |app: &App| app.status_line().rsplit("   ").next().unwrap().to_string();
+        let on_disk = || std::fs::read_to_string(&path).unwrap();
+        let click_ends = |app: &mut App, button: Button| {
+            let spot = app.line_ends_pixel().expect("the line ends are shown");
+            click_at(app, spot, button);
+        };
+        assert_eq!(ends(&app), "CRLF (mixed)");
+
+        // The first click makes all of a mixed file the kind most of it
+        // is. Nothing is written before the file is saved.
+        click_ends(&mut app, Button::Left);
+        assert_eq!(ends(&app), "CRLF");
+        assert_eq!(app.message, "All line ends are now CRLF");
+        assert_eq!(app.title(), "*dos.txt - minicode");
+        assert_eq!(text(&app), "one\ntwo\nthree\nfour\n");
+        assert_eq!(on_disk(), file);
+        key(&mut app, Key::Char('s'), CTRL);
+        assert_eq!(on_disk(), "one\r\ntwo\r\nthree\r\nfour\r\n");
+        assert_eq!(app.title(), "dos.txt - minicode");
+
+        // The next one makes them the other kind, and what is typed
+        // after it goes with them.
+        click_ends(&mut app, Button::Left);
+        assert_eq!(ends(&app), "LF");
+        assert_eq!(app.message, "All line ends are now LF");
+        key(&mut app, Key::End, NONE);
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Char('s'), CTRL);
+        assert_eq!(on_disk(), "one\n\ntwo\nthree\nfour\n");
+
+        // Each is a step of undo, back to the file as it was opened.
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!((text(&app).len(), ends(&app).as_str()), (19, "LF"));
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(ends(&app), "CRLF");
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(ends(&app), "CRLF (mixed)");
+        key(&mut app, Key::Char('s'), CTRL);
+        assert_eq!(on_disk(), file);
+        key(&mut app, Key::Char('y'), CTRL);
+        assert_eq!(ends(&app), "CRLF");
+        assert_eq!(app.title(), "*dos.txt - minicode");
+
+        // Only the left button does it, and only on those words.
+        click_ends(&mut app, Button::Right);
+        click_ends(&mut app, Button::Middle);
+        let spot = app.line_ends_spot().unwrap();
+        click_at(&mut app, (spot.x - 1, spot.y + 2), Button::Left);
+        click_at(&mut app, (spot.right(), spot.y + 2), Button::Left);
+        assert_eq!(ends(&app), "CRLF");
+        // They show under the mouse that they can be clicked on.
+        let hover = app.theme.tab_hover;
+        app.render();
+        assert_eq!(count_color(&app, spot, hover), 0);
+        app.handle(Event::MouseMove {
+            x: spot.x,
+            y: spot.y,
+        });
+        app.render();
+        assert!(count_color(&app, spot, hover) > 100);
+
+        // A message that has taken their place is not clicked through,
+        // nor is a file name that is being asked for.
+        let at = app.line_ends_pixel().unwrap();
+        app.warn("NOT SAVED: ".to_string() + &"a long reason ".repeat(5));
+        assert_eq!(app.line_ends_pixel(), None);
+        click_at(&mut app, at, Button::Left);
+        assert_eq!((ends(&app).as_str(), app.message.as_str()), ("CRLF", ""));
+        key(&mut app, Key::Char('s'), CTRL_SHIFT);
+        assert_eq!(app.line_ends_pixel(), None);
+        click_at(&mut app, at, Button::Left);
+        assert!(app.prompt.is_none());
+        assert_eq!(ends(&app), "CRLF");
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(ends(&app), "LF");
+
+        // A text without a line break: the kind is for the lines to come.
+        key(&mut app, Key::Char('n'), CTRL);
+        typed(&mut app, "new");
+        click_ends(&mut app, Button::Left);
+        assert_eq!(app.message, "New lines will end in CRLF");
+        key(&mut app, Key::Enter, NONE);
+        let mut out = Vec::new();
+        app.editor().doc.write_to(&mut out).unwrap();
+        assert_eq!(out, b"new\r\n");
+    }
+
+    #[test]
+    fn a_latin1_file_shows_its_letters_and_is_saved_as_latin1() {
+        let dir = TestDir::new("app-latin1");
+        let path = dir.file("menu.txt");
+        let file = b"\r\ncaf\xE9 cr\xE8me \xC0 la carte\r\nGr\xFC\xDFe \x93so\x94 \xBFno?\r\n";
+        std::fs::write(&path, file).unwrap();
+        let mut app = App::new(
+            Editor::new(Document::open(&path).unwrap()),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.blink = false;
+        assert!(app.status_line().ends_with("4 lines   Latin-1   CRLF"));
+        let lines = ["café crème À la carte", "Grüße \u{93}so\u{94} ¿no?"];
+        assert_eq!(text(&app), format!("\n{}\n{}\n", lines[0], lines[1]));
+
+        // Each character is drawn as the font has it, to the pixel. The
+        // two bytes that are no characters of Latin-1 are boxes.
+        app.render();
+        let (font, lay, fg) = (Font::builtin(), app.layout(), app.theme.fg);
+        let drawn = |app: &App, line: i32, col: i32| -> [u8; 16] {
+            let (x, y) = (lay.text_x + col * 8, lay.text.y + line * 16);
+            std::array::from_fn(|row| {
+                (0..8).fold(0, |bits, i| {
+                    bits << 1 | u8::from(app.canvas.pixel(x + i, y + row as i32) == fg)
+                })
+            })
+        };
+        let boxed = *font.glyph('\u{1}');
+        for (line, words) in lines.iter().enumerate() {
+            for (col, ch) in words.chars().enumerate() {
+                let glyph = drawn(&app, line as i32 + 1, col as i32);
+                assert_eq!(glyph, *font.glyph(ch), "{ch:?}");
+                assert_eq!(glyph == boxed, ('\u{80}'..'\u{A0}').contains(&ch), "{ch:?}");
+            }
+        }
+
+        // What is typed is saved a byte a character, and a character
+        // Latin-1 has no byte for as a question mark. The rest of the
+        // file is as it was.
+        key(&mut app, Key::Down, NONE);
+        typed(&mut app, "né à Æ €, ");
+        key(&mut app, Key::Char('s'), CTRL);
+        let edited = b"\r\nn\xE9 \xE0 \xC6 ?, caf\xE9 cr\xE8me \xC0 la carte\r\nGr\xFC\xDFe \x93so\x94 \xBFno?\r\n";
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+        assert!(app.status_line().ends_with("Latin-1   CRLF"));
+        // Under another name it is the same file.
+        let copy = dir.file("copy.txt");
+        ask_save_as(&mut app, copy.to_str().unwrap());
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(std::fs::read(&copy).unwrap(), edited);
+        let again = Document::open(&copy).unwrap();
+        assert_eq!(again.encoding.label(), "Latin-1");
+        assert_eq!(again.text.to_string(), text(&app));
+    }
+
+    #[test]
+    fn a_utf16_file_is_read_edited_and_saved_as_utf16() {
+        let utf16 = |text: &str| -> Vec<u8> {
+            let text = format!("\u{FEFF}{text}");
+            text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+        };
+        let dir = TestDir::new("app-utf16");
+        let path = dir.file("notes.txt");
+        std::fs::write(&path, utf16("\r\nGröße: 5 µm\r\n")).unwrap();
+        let mut app = App::new(
+            Editor::new(Document::open(&path).unwrap()),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.blink = false;
+        assert!(app.status_line().ends_with("3 lines   UTF-16 BE   CRLF"));
+        assert_eq!(text(&app), "\nGröße: 5 µm\n");
+        // It is on screen as text: the first letters of its second line.
+        app.render();
+        let (font, lay, fg) = (Font::builtin(), app.layout(), app.theme.fg);
+        for (col, ch) in "Größe".chars().enumerate() {
+            let (x, y) = (lay.text_x + col as i32 * 8, lay.text.y + 16);
+            let dots: u32 = font.glyph(ch).iter().map(|row| row.count_ones()).sum();
+            assert_eq!(count_color(&app, Rect::new(x, y, 8, 16), fg), dots as usize);
+        }
+        // What is typed and pasted goes in whole, and the file is saved
+        // as it was read: the same mark, the same order, the same line ends.
+        key(&mut app, Key::Down, NONE);
+        typed(&mut app, "€ ");
+        key(&mut app, Key::End, NONE);
+        key(&mut app, Key::Enter, NONE);
+        app.clipboard.set("𝄞 →");
+        key(&mut app, Key::Char('v'), CTRL);
+        key(&mut app, Key::Char('s'), CTRL);
+        let saved = utf16("\r\n€ Größe: 5 µm\r\n𝄞 →\r\n");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(app.message, "Saved notes.txt (48 bytes)");
+        assert!(app.status_line().ends_with("UTF-16 BE   CRLF"));
+        // The line ends are converted in it as in any file.
+        key(&mut app, Key::Home, NONE);
+        let spot = app.line_ends_pixel().unwrap();
+        click_at(&mut app, spot, Button::Left);
+        key(&mut app, Key::Char('s'), CTRL);
+        let unix = utf16("\n€ Größe: 5 µm\n𝄞 →\n");
+        assert_eq!(std::fs::read(&path).unwrap(), unix);
+    }
+
+    /// An editor on a text that is read from what the test sends, as
+    /// a big file is read from the disk, under the name `name`.
+    fn fed(dir: &TestDir, name: &str) -> (App, std::sync::mpsc::Sender<Vec<u8>>) {
+        let (mut doc, to) = Fed::document();
+        doc.path = Some(dir.file(name));
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        app.blink = false;
+        (app, to)
+    }
+
+    /// Lets the window take what is read, as its ticks do, until `done`.
+    fn read_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        for _ in 0..2000 {
+            if done(app) {
+                return;
+            }
+            app.loads_take(Duration::from_millis(10));
+            app.handle(Event::Tick);
+        }
+        panic!("nothing more was read: {}", app.status_line());
+    }
+
+    fn numbered(lines: std::ops::Range<usize>) -> Vec<u8> {
+        let lines: String = lines.map(|n| format!("line {n}\n")).collect();
+        lines.into_bytes()
+    }
+
+    #[test]
+    fn a_file_that_is_still_being_read_is_shown_and_moved_in_but_not_edited() {
+        let dir = TestDir::new("app-reading");
+        let (mut app, to) = fed(&dir, "big.txt");
+        assert!(app.loading() && app.wait_ms() == Some(LOAD_POLL_MS));
+        assert!(
+            app.status_line()
+                .starts_with("big.txt (reading, 0 MB so far)  |")
+        );
+        to.send(numbered(0..50)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.len() > 0);
+        assert!(app.needs_redraw());
+        assert_eq!(app.editor().doc.text.line_count(), 51);
+        assert!(app.status_line().contains("51 lines   UTF-8   LF"));
+
+        // The cursor moves and text is selected and copied as in any file.
+        key(&mut app, Key::Down, NONE);
+        key(&mut app, Key::End, Mods::SHIFT);
+        key(&mut app, Key::Char('c'), CTRL);
+        assert_eq!(app.clipboard.get().as_deref(), Some("line 1"));
+        // Nothing changes the text: not typing, not a key, not a paste,
+        // not a click on the line ends.
+        let before = text(&app);
+        typed(&mut app, "x");
+        let wait = "big.txt is still being read: it can be edited when it is all here";
+        assert_eq!(app.message, wait);
+        assert!(!app.alarmed());
+        key(&mut app, Key::Right, NONE);
+        assert_eq!(app.message, "");
+        for (press, mods) in [
+            (Key::Enter, NONE),
+            (Key::Backspace, NONE),
+            (Key::Delete, NONE),
+            (Key::Tab, NONE),
+            (Key::Char('v'), CTRL),
+            (Key::Char('x'), CTRL),
+            (Key::Char('z'), CTRL),
+            (Key::Char('d'), CTRL_SHIFT),
+            (Key::Char('/'), CTRL),
+        ] {
+            key(&mut app, press, mods);
+            assert_eq!(text(&app), before, "after {press:?}");
+        }
+        key(&mut app, Key::Left, NONE);
+        let spot = app.line_ends_pixel().unwrap();
+        click_at(&mut app, spot, Button::Left);
+        assert_eq!(app.message, wait);
+        assert!(app.status_line().ends_with("UTF-8   LF"));
+        assert!(!app.editor().doc.modified && !app.any_unsaved());
+        // And nothing writes the start of the file over the file.
+        key(&mut app, Key::Char('s'), CTRL);
+        assert_eq!(app.message, "NOT SAVED: it is still being read");
+        assert!(!dir.file("big.txt").exists());
+
+        // The find bar finds in it, and replaces nothing.
+        key(&mut app, Key::Char('h'), CTRL);
+        typed(&mut app, "line 4");
+        assert!(app.find_line().contains("of 11"), "{}", app.find_line());
+        key(&mut app, Key::Tab, NONE);
+        typed(&mut app, "row");
+        key(&mut app, Key::Enter, NONE);
+        assert_eq!(app.message, wait);
+        key(&mut app, Key::Enter, CTRL_ALT);
+        assert_eq!(app.message, wait);
+        assert!(!app.replacing());
+        key(&mut app, Key::Escape, NONE);
+        assert_eq!(text(&app), before);
+
+        // More of it comes in at the end, and the cursor stays put.
+        let place = where_is(&app);
+        to.send(numbered(50..300)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() == 301);
+        assert_eq!(where_is(&app), place);
+        assert!(app.loading());
+        // The end of what there is so far can be gone to.
+        key(&mut app, Key::End, CTRL);
+        assert_eq!(where_is(&app), (301, 1));
+
+        // When all of it is there it is a file like any other.
+        drop(to);
+        read_until(&mut app, |app| !app.loading());
+        assert_eq!(app.wait_ms(), None);
+        assert!(app.status_line().starts_with("big.txt  |"));
+        typed(&mut app, "the end");
+        key(&mut app, Key::Char('s'), CTRL);
+        let saved = std::fs::read_to_string(dir.file("big.txt")).unwrap();
+        assert!(saved.starts_with("line 0\n") && saved.ends_with("line 299\nthe end"));
+        key(&mut app, Key::Char('z'), CTRL);
+        assert_eq!(text(&app).len(), saved.len() - 7);
+    }
+
+    #[test]
+    fn the_cursor_goes_where_it_was_asked_to_when_the_file_has_been_read_that_far() {
+        let dir = TestDir::new("app-reading-later");
+        let (mut app, to) = fed(&dir, "big.txt");
+        // A session puts the cursor back where it was.
+        let place = Place {
+            anchor: (500, 2),
+            head: (500, 5),
+            top: 490,
+            left: 0,
+        };
+        assert_eq!(app.restore_place(0, &place), Fit::Exact);
+        assert_eq!(
+            app.session().tabs[0].place,
+            place,
+            "kept for the next session"
+        );
+        to.send(numbered(0..100)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.len() > 0);
+        // Not as near as the text so far allows: when it is there.
+        assert_eq!((where_is(&app), app.editor().top), ((1, 1), 0));
+        to.send(numbered(100..2000)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() > 2000);
+        assert_eq!((where_is(&app), app.editor().top), ((501, 6), 490));
+        assert_eq!(selection(&app), "ne ");
+        assert_eq!(app.message, "");
+
+        // A line that is asked for.
+        key(&mut app, Key::Char('g'), CTRL);
+        typed(&mut app, "5000");
+        key(&mut app, Key::Enter, NONE);
+        assert!(!app.opener.shown);
+        assert_eq!(where_is(&app), (501, 6));
+        to.send(numbered(2000..6000)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() > 6000);
+        assert_eq!(where_is(&app), (5000, 1));
+        assert!(app.editor().top < 4999 && 4999 < app.editor().top + app.editor().rows);
+
+        // Whoever moves the cursor meanwhile has it where they put it.
+        key(&mut app, Key::Char('g'), CTRL);
+        typed(&mut app, "9000");
+        key(&mut app, Key::Enter, NONE);
+        key(&mut app, Key::Up, NONE);
+        to.send(numbered(6000..10_000)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() > 10_000);
+        assert_eq!(where_is(&app), (4999, 1));
+
+        // A line that the search of the folder found a hit on, when
+        // the file was still as it was searched: the hit is selected.
+        let all = String::from_utf8(numbered(0..20_000)).unwrap();
+        let hit = |number: usize, shown: &str| {
+            let start = all.find(&format!("line {number}\n")).unwrap();
+            Later::Hit(Box::new(crate::folder::Line {
+                number,
+                start,
+                hit: start + 5..start + 10,
+                shown: shown.to_string(),
+                at: start,
+                cut_front: false,
+                cut_end: false,
+                marks: vec![5..10],
+            }))
+        };
+        app.editor_mut().later = Some(hit(12_000, "line 12000"));
+        app.arrive(0);
+        assert_eq!(where_is(&app), (4999, 1));
+        to.send(numbered(10_000..13_000)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() > 13_000);
+        assert_eq!(
+            (where_is(&app), selection(&app)),
+            ((12_001, 11), "12000".into())
+        );
+        assert_eq!(app.message, "");
+        // And one that is not what was found there: its line, and a word
+        // about it.
+        app.editor_mut().later = Some(hit(15_000, "other 15000"));
+        to.send(numbered(13_000..16_000)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() > 16_000);
+        assert_eq!(where_is(&app), (15_001, 1));
+        assert_eq!(app.message, "big.txt has changed since it was searched");
+        key(&mut app, Key::Char('g'), CTRL);
+        typed(&mut app, "4999");
+        key(&mut app, Key::Enter, NONE);
+
+        // A line that the file turns out not to have.
+        key(&mut app, Key::Char('g'), CTRL);
+        typed(&mut app, "20000");
+        key(&mut app, Key::Enter, NONE);
+        drop(to);
+        read_until(&mut app, |app| !app.loading());
+        assert_eq!(where_is(&app), (4999, 1));
+        assert_eq!(
+            app.message,
+            "There is no line 20000: big.txt has 16,001 lines"
+        );
+    }
+
+    #[test]
+    fn a_file_that_turns_out_to_be_no_text_loses_its_tab() {
+        let dir = TestDir::new("app-reading-fails");
+        let (mut app, to) = fed(&dir, "big.bin");
+        to.send(numbered(0..100)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.len() > 0);
+        key(&mut app, Key::Down, NONE);
+        to.send(b"and then \0\0\0".to_vec()).unwrap();
+        read_until(&mut app, |app| !app.loading());
+        // The only tab makes way for an empty text without a name, so
+        // that nothing typed can land on the file.
+        assert_eq!(app.tab_line(), "[untitled]");
+        assert_eq!(text(&app), "");
+        assert_eq!(
+            app.message,
+            "Cannot open big.bin: it is a binary file, not text"
+        );
+        assert!(app.alarmed());
+        typed(&mut app, "typed");
+        assert!(app.editor().doc.path.is_none());
+
+        // Beside other tabs it goes, wherever it is, and they stay.
+        let mut app = app_with(&["a.txt", "b.txt"]);
+        let (mut doc, to) = Fed::document();
+        doc.path = Some(dir.file("big.bin"));
+        app.add_tab(Editor::new(doc));
+        assert_eq!(app.tab_line(), "[a.txt]  b.txt  big.bin");
+        to.send(b"\xFF\xFEa\0b".to_vec()).unwrap();
+        drop(to);
+        read_until(&mut app, |app| !app.loading());
+        assert_eq!(app.tab_line(), "[a.txt]  b.txt");
+        assert_eq!(
+            app.message,
+            "Cannot open big.bin: it starts as UTF-16 text but ends in half a character"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_latin1_after_all_keeps_the_cursor_on_its_line() {
+        let dir = TestDir::new("app-reading-latin1");
+        let (mut app, to) = fed(&dir, "names.txt");
+        let lines = "Zoë née Müller\n".repeat(40);
+        to.send(lines.into_bytes()).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.len() > 0);
+        key(&mut app, Key::Down, NONE);
+        key(&mut app, Key::Down, NONE);
+        key(&mut app, Key::End, NONE);
+        assert_eq!(where_is(&app), (3, 15));
+        to.send(b"Ren\xE9\n".to_vec()).unwrap();
+        read_until(&mut app, |app| app.status_line().contains("Latin-1"));
+        // Every é before it is two letters now, as the bytes say.
+        assert!(text(&app).starts_with("ZoÃ« nÃ©e MÃ¼ller\n"));
+        assert!(text(&app).ends_with("René\n"));
+        assert_eq!(where_is(&app).0, 3);
+        drop(to);
+        read_until(&mut app, |app| !app.loading());
+        typed(&mut app, "!");
+        key(&mut app, Key::Char('s'), CTRL);
+        let saved = std::fs::read(dir.file("names.txt")).unwrap();
+        assert!(saved.ends_with(b"Ren\xE9\n") && saved.starts_with("Zoë née Müller\n".as_bytes()));
+    }
+
+    #[test]
+    fn a_selection_is_dragged_on_while_more_of_the_file_comes_in() {
+        let dir = TestDir::new("app-reading-drag");
+        let (mut app, to) = fed(&dir, "big.txt");
+        to.send(numbered(0..10)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.len() > 0);
+        press(&mut app, 1, 1, 1, NONE);
+        move_to(&mut app, 2, 5);
+        assert_eq!(selection(&app), "line 0\nline");
+        to.send(numbered(10..500)).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.line_count() > 500);
+        move_to(&mut app, 3, 5);
+        assert_eq!(selection(&app), "line 0\nline 1\nline");
+        release(&mut app);
+        drop(to);
+    }
+
+    #[test]
+    fn text_that_comes_in_through_a_pipe_is_in_no_file_and_counts_as_unsaved() {
+        let (doc, to) = Fed::document();
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        assert_eq!(
+            app.status_line(),
+            "untitled (reading, 0 MB so far)  |  Ln 1, Col 1   1 line   UTF-8   LF"
+        );
+        to.send(b"piped\r\n".to_vec()).unwrap();
+        read_until(&mut app, |app| app.editor().doc.text.len() > 0);
+        // A file that is opened meanwhile gets a tab of its own.
+        let dir = TestDir::new("app-reading-pipe");
+        std::fs::write(dir.file("other.txt"), "other").unwrap();
+        app.open_file(&dir.file("other.txt"));
+        assert_eq!(app.tab_line(), "untitled  [other.txt]");
+        assert!(!app.any_unsaved());
+        drop(to);
+        read_until(&mut app, |app| !app.loading());
+        assert_eq!(app.tab_line(), "untitled *  [other.txt]");
+        key(&mut app, Key::Tab, CTRL);
+        assert_eq!(
+            app.status_line(),
+            "untitled *  |  Ln 1, Col 1   2 lines   UTF-8   CRLF"
+        );
+        key(&mut app, Key::Char('q'), CTRL);
+        assert!(!app.quit, "{}", app.message);
+    }
+
+    #[test]
+    fn the_line_ends_are_clicked_again_where_they_were_clicked() {
+        let mut app = app("one\r\ntwo\nthree\r\n");
+        let ends = |app: &App| app.status_line().rsplit("   ").next().unwrap().to_string();
+        // The words get shorter under the mouse, which need not go after
+        // them for the second click.
+        let at = app.line_ends_pixel().unwrap();
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(ends(&app), "CRLF");
+        let spot = app.line_ends_spot().unwrap();
+        assert!(!spot.contains(at.0, at.1));
+        app.render();
+        assert!(count_color(&app, spot, app.theme.tab_hover) > 100);
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(ends(&app), "LF");
+        // Once it has been elsewhere, the words are where they are.
+        app.handle(Event::MouseMove { x: 0, y: 0 });
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(ends(&app), "LF");
+        app.render();
+        let spot = app.line_ends_spot().unwrap();
+        assert_eq!(count_color(&app, spot, app.theme.tab_hover), 0);
+
+        // In a narrow window what the click says takes the place of the
+        // words. The next click is still for them, until the mouse goes.
+        app.handle(Event::Resize { w: 400, h: 424 });
+        let at = app.line_ends_pixel().unwrap();
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(app.message, "All line ends are now CRLF");
+        assert_eq!(app.line_ends_pixel(), None);
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(app.message, "All line ends are now LF");
+        app.handle(Event::MouseMove { x: 0, y: 0 });
+        click_at(&mut app, at, Button::Left);
+        assert_eq!((ends(&app).as_str(), app.message.as_str()), ("LF", ""));
+        // A key between two clicks ends it too.
+        click_at(&mut app, at, Button::Left);
+        key(&mut app, Key::Right, NONE);
+        assert_eq!(ends(&app), "CRLF");
+        app.note("A message long enough to have the place of the words");
+        click_at(&mut app, at, Button::Left);
+        assert_eq!(ends(&app), "CRLF");
     }
 
     #[test]
@@ -7792,6 +8683,38 @@ mod tests {
             assert_eq!(underline(&app, 2, col), 8, "column {col}");
         }
         assert_eq!(underline(&app, 2, 4), 0);
+    }
+
+    #[test]
+    fn a_jump_far_ahead_of_the_colouring_is_drawn_plain_and_then_in_colour() {
+        // A comment of 3.4 MB: more than a frame reads for its colours.
+        let mut app = app_with(&["a.txt"]);
+        app.tabs[0] = named("long.c", &long_comment(150_000));
+        app.render();
+        let read = app.colour_read();
+        key(&mut app, Key::End, CTRL);
+        app.render();
+        assert!(app.colour_read() - read < 2_200_000);
+        let theme = Theme::light();
+        let last = app.editor().rows as i32 - 1;
+        // The end of the comment and the code after it, all plain.
+        assert!(drawn_in(&app, last - 3, 0, theme.fg));
+        assert!(drawn_in(&app, last - 2, 10, theme.fg));
+        assert!(app.colours_owed() && app.has_work());
+        // The ticks after it read on, and the one that gets there has
+        // the window drawn again.
+        let mut ticks = 0;
+        while app.colours_owed() {
+            assert!(!app.needs_redraw());
+            app.handle(Event::Tick);
+            ticks += 1;
+        }
+        assert!(ticks < 20 && app.needs_redraw(), "{ticks} ticks");
+        app.render();
+        assert!(drawn_in(&app, last - 3, 0, theme.comment));
+        assert!(drawn_in(&app, last - 2, 0, theme.comment));
+        assert!(drawn_in(&app, last - 2, 10, theme.type_name));
+        assert!(drawn_in(&app, last - 1, 0, theme.type_name));
     }
 
     /// A C file: a line of code, a block comment of `lines` lines, code.

@@ -1,13 +1,18 @@
 //! A file being edited: its text, where it lives on disk, and how it was
 //! encoded there so that saving writes it back the same way.
 
+mod load;
+
 use crate::rope::Rope;
+pub use load::PART;
+use load::{Arrived, Intake, Loading, Sizes, Snapshot};
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
@@ -17,6 +22,11 @@ pub enum Encoding {
     /// One byte per character. Used for files that are not valid UTF-8, since
     /// it can hold any byte and so never changes a file it cannot understand.
     Latin1,
+    /// Two bytes per character, or four, the low byte of each two first;
+    /// with a byte order mark at the start of the file that says so.
+    Utf16Le,
+    /// The same with the high byte first.
+    Utf16Be,
 }
 
 impl Encoding {
@@ -25,19 +35,72 @@ impl Encoding {
             Encoding::Utf8 => "UTF-8",
             Encoding::Utf8Bom => "UTF-8 BOM",
             Encoding::Latin1 => "Latin-1",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
         }
+    }
+
+    /// What a file in this encoding starts with before its text.
+    fn mark(self) -> &'static [u8] {
+        match self {
+            Encoding::Utf8 | Encoding::Latin1 => &[],
+            Encoding::Utf8Bom => &BOM,
+            Encoding::Utf16Le => &[0xFF, 0xFE],
+            Encoding::Utf16Be => &[0xFE, 0xFF],
+        }
+    }
+
+    /// The encoding that the first bytes of a file say it is in, if they
+    /// say UTF-16: its byte order mark, in one byte order or the other.
+    pub fn utf16_of(bytes: &[u8]) -> Option<Encoding> {
+        [Encoding::Utf16Le, Encoding::Utf16Be]
+            .into_iter()
+            .find(|encoding| bytes.starts_with(encoding.mark()))
     }
 }
 
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
+/// What is said of a file that is no text.
+const BINARY: &str = "it is a binary file, not text";
+
+/// The letters of `Mixed::kinds`.
+const CRLF: u8 = b'c';
+const LF: u8 = b'l';
+
+/// How the line breaks of a text are written in its file. In memory every
+/// line ends with a single `\n`. A copy shares everything with the
+/// original, as a copy of the text does, so undo keeps one with every
+/// text it keeps.
+#[derive(Clone)]
+pub struct LineEnds {
+    /// The file uses CR LF line ends: all of them are, or more than half.
+    /// The CRs are put back when saving, and a line break that is typed
+    /// or pasted gets one.
+    crlf: bool,
+    /// Set for a file with line ends of both kinds, which each stay as
+    /// they are; see `Document::replace`.
+    mixed: Option<Mixed>,
+}
+
+/// How each line break is written in a file that has line ends of both
+/// kinds.
+#[derive(Clone)]
+struct Mixed {
+    /// A letter for each line break of the text, in order: `CRLF` or `LF`.
+    /// Kept in a rope so that a break added or taken out among millions
+    /// costs no more than the edit of the text does.
+    kinds: Rope,
+    /// How many of them are not the kind the document's new line breaks
+    /// get. With none left the file is of one kind.
+    odd: usize,
+}
+
 pub struct Document {
     pub text: Rope,
     pub path: Option<PathBuf>,
     pub encoding: Encoding,
-    /// The file uses CR LF line ends. In memory every line ends with a single
-    /// `\n`; the CRs are put back when saving.
-    pub crlf: bool,
+    ends: LineEnds,
     /// The text differs from what was last saved, or from what was opened.
     pub modified: bool,
     /// The path did not exist when opened; the file appears on first save.
@@ -52,6 +115,22 @@ pub struct Document {
     newest: u64,
     /// The number of the text that was opened or last saved.
     saved: u64,
+    /// The reading of the file, while it is still going on.
+    loading: Option<Loading>,
+}
+
+/// What `Document::take_loaded` did to the text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Grown {
+    Nothing,
+    /// More of the file is at its end.
+    More,
+    /// The same, and that is all of it.
+    All,
+    /// It is another text from its start, and whether that is all of it.
+    Changed(bool),
+    /// The file cannot be had: why.
+    Failed(String),
 }
 
 impl Document {
@@ -60,60 +139,47 @@ impl Document {
             text: Rope::new(),
             path: None,
             encoding: Encoding::Utf8,
-            crlf: false,
+            ends: LineEnds {
+                crlf: false,
+                mixed: None,
+            },
             modified: false,
             is_new: true,
             swept: false,
             version: 0,
             newest: 0,
             saved: 0,
+            loading: None,
         }
     }
 
-    pub fn from_bytes(bytes: Vec<u8>) -> Document {
-        let (mut text, encoding) = match String::from_utf8(bytes) {
-            Ok(mut text) => {
-                if text.as_bytes().starts_with(&BOM) {
-                    text.drain(..BOM.len());
-                    (text, Encoding::Utf8Bom)
-                } else {
-                    (text, Encoding::Utf8)
-                }
-            }
-            Err(e) => (
-                e.as_bytes().iter().map(|&b| b as char).collect(),
-                Encoding::Latin1,
-            ),
-        };
+    /// The document that the bytes of a file are, in whichever encoding
+    /// they are in; or why they cannot be edited as text, in words fit for
+    /// the status line.
+    pub fn read(bytes: Vec<u8>) -> Result<Document, String> {
+        let mut intake = Intake::new(true);
+        intake.feed(&bytes)?;
+        intake.end()?;
+        Ok(Document::of(intake.snapshot()))
+    }
 
-        // Only a file whose line ends are all CR LF is treated as such. One
-        // with mixed ends keeps its CRs as ordinary characters, so saving
-        // never rewrites line ends the user did not touch.
-        let bytes = text.as_bytes();
-        let (mut crlf, mut other) = (0usize, 0usize);
-        for (i, &b) in bytes.iter().enumerate() {
-            match b {
-                b'\n' if i > 0 && bytes[i - 1] == b'\r' => crlf += 1,
-                b'\n' => other += 1,
-                b'\r' if bytes.get(i + 1) != Some(&b'\n') => other += 1,
-                _ => {}
-            }
-        }
-        let crlf = crlf > 0 && other == 0;
-        if crlf {
-            text = text.replace("\r\n", "\n");
-        }
+    /// The same for bytes that are known to be UTF-8 or, failing that,
+    /// Latin-1, which any bytes are.
+    pub fn from_bytes(bytes: Vec<u8>) -> Document {
+        let mut intake = Intake::new(false);
+        // Nothing is refused that is not looked for.
+        let _ = intake.feed(&bytes).and_then(|()| intake.end());
+        Document::of(intake.snapshot())
+    }
+
+    /// The document of a file that held what `snapshot` has.
+    fn of(snapshot: Snapshot) -> Document {
         Document {
-            text: Rope::from_text(&text),
-            path: None,
-            encoding,
-            crlf,
-            modified: false,
+            text: snapshot.text,
+            encoding: snapshot.encoding,
+            ends: snapshot.ends,
             is_new: false,
-            swept: false,
-            version: 0,
-            newest: 0,
-            saved: 0,
+            ..Document::empty()
         }
     }
 
@@ -121,17 +187,17 @@ impl Document {
     /// that will be written there on save. Anything that cannot be edited as
     /// text is refused, with the reason in words fit for the status line.
     pub fn open(path: &Path) -> Result<Document, String> {
-        Document::load(path, true)
+        Document::load(path, true, Sizes::default())
     }
 
     /// Opens a file that is expected to be there, such as one picked from a
     /// list. If it has gone in the meantime that is an error like any
     /// other, where `open` would start a new file of that name.
     pub fn open_existing(path: &Path) -> Result<Document, String> {
-        Document::load(path, false)
+        Document::load(path, false, Sizes::default())
     }
 
-    fn load(path: &Path, may_be_new: bool) -> Result<Document, String> {
+    fn load(path: &Path, may_be_new: bool, sizes: Sizes) -> Result<Document, String> {
         let gone = || "it is no longer there".to_string();
         let mut doc = match fs::metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && may_be_new => Document::empty(),
@@ -140,27 +206,127 @@ impl Document {
             Ok(meta) if meta.is_dir() => return Err("it is a folder, not a file".to_string()),
             // Devices and pipes can block forever or never end.
             Ok(meta) if !meta.is_file() => return Err("it is not a regular file".to_string()),
-            Ok(_) => {
-                let bytes = fs::read(path).map_err(|e| match e.kind() {
-                    io::ErrorKind::PermissionDenied => {
-                        "you have no permission to read it".to_string()
-                    }
+            Ok(meta) => {
+                let file = File::open(path).map_err(|e| match e.kind() {
                     // Gone between being looked at and being read.
                     io::ErrorKind::NotFound => gone(),
-                    _ => reason(&e),
+                    _ => read_reason(&e),
                 })?;
-                if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-                    return Err("it is UTF-16 text, which minicode cannot read yet".to_string());
-                }
-                // Text never holds a zero byte; programs, pictures and archives do.
-                if bytes.contains(&0) {
-                    return Err("it is a binary file, not text".to_string());
-                }
-                Document::from_bytes(bytes)
+                // A small file is read here and now. Of a big one only
+                // the start is, so that its tab opens with text in it and
+                // what is plainly no text gets no tab; the rest follows.
+                let whole = meta.len() <= sizes.whole_most;
+                let first = if whole { usize::MAX } else { sizes.part };
+                Document::from_source(Box::new(file), Some(meta.len()), first, sizes.part)?
             }
         };
         doc.path = Some(path.to_path_buf());
         Ok(doc)
+    }
+
+    /// The document that `source` holds the bytes of. The `first` bytes
+    /// are read before this returns, and what is no text by then is
+    /// refused. If there are more, a thread reads them, `part` bytes at
+    /// a time, and the document is `loading` until `take_loaded` has
+    /// been handed the last of them. `size` is how many bytes there are
+    /// in all, where that is known.
+    pub fn from_source(
+        mut source: Box<dyn Read + Send>,
+        size: Option<u64>,
+        first: usize,
+        part: usize,
+    ) -> Result<Document, String> {
+        let mut intake = Intake::new(true);
+        let mut buf = Vec::new();
+        let mut read = 0;
+        let mut ended = false;
+        while read < first && !ended {
+            buf.clear();
+            let want = (first - read).min(PART) as u64;
+            let got = (&mut source)
+                .take(want)
+                .read_to_end(&mut buf)
+                .map_err(|e| read_reason(&e))?;
+            intake.feed(&buf)?;
+            read += got;
+            ended = (got as u64) < want;
+        }
+        if ended {
+            intake.end()?;
+            return Ok(Document::of(intake.snapshot()));
+        }
+        let mut doc = Document::of(intake.snapshot());
+        doc.loading = Some(Loading::start(source, intake, read as u64, size, part));
+        Ok(doc)
+    }
+
+    /// The file is still being read: the text is its start, and grows
+    /// with every `take_loaded`. Until it is whole it cannot be edited
+    /// or saved.
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    /// How many bytes of the file are in the text so far, and how many
+    /// the file has, if that is known; none when it has all been read.
+    pub fn loaded(&self) -> Option<(u64, Option<u64>)> {
+        self.loading.as_ref().map(|load| (load.read, load.size))
+    }
+
+    /// How many lines the text has; of a file that is still being read,
+    /// about how many it is going to have, going by the lines so far.
+    /// The line numbers are given their room by this, once and not
+    /// again with every digit more.
+    pub fn lines_expected(&self) -> usize {
+        let lines = self.text.line_count();
+        match self.loaded() {
+            Some((read, Some(size))) if read > 0 => {
+                lines.max((lines as u128 * size as u128 / read as u128) as usize)
+            }
+            _ => lines,
+        }
+    }
+
+    /// Takes what has been read of the file since the last call, waiting
+    /// up to `wait` for it. The text only ever grows at its end, with
+    /// one exception: a file that turns out not to be UTF-8 far into it
+    /// is Latin-1 from its start (`Grown::Changed`). When reading fails,
+    /// or the file is no text after all, the document is of no use and
+    /// the reason is returned for the status line.
+    pub fn take_loaded(&mut self, wait: Duration) -> Grown {
+        let Some(loading) = &mut self.loading else {
+            return Grown::Nothing;
+        };
+        let (snapshot, all) = match loading.take(wait) {
+            Arrived::Nothing => return Grown::Nothing,
+            Arrived::More(snapshot) => (snapshot, false),
+            Arrived::All(snapshot) => (snapshot, true),
+            Arrived::Failed(why) => {
+                self.loading = None;
+                return Grown::Failed(why);
+            }
+        };
+        let changed = snapshot.encoding != self.encoding && self.text.len() > 0;
+        self.text = snapshot.text;
+        self.ends = snapshot.ends;
+        self.encoding = snapshot.encoding;
+        // A new text, and the one that counts as saved.
+        self.newest += 1;
+        self.version = self.newest;
+        self.saved = self.version;
+        if all {
+            self.loading = None;
+            if self.path.is_none() {
+                // What came in through a pipe is in no file yet.
+                self.saved = u64::MAX;
+                self.modified = true;
+            }
+        }
+        match (changed, all) {
+            (true, _) => Grown::Changed(all),
+            (false, true) => Grown::All,
+            (false, false) => Grown::More,
+        }
     }
 
     pub fn name(&self) -> String {
@@ -175,12 +341,110 @@ impl Document {
     }
 
     pub fn line_end_label(&self) -> &'static str {
-        if self.crlf { "CRLF" } else { "LF" }
+        match (self.ends.crlf, self.ends.mixed.is_some()) {
+            (true, false) => "CRLF",
+            (false, false) => "LF",
+            (true, true) => "CRLF (mixed)",
+            (false, true) => "LF (mixed)",
+        }
+    }
+
+    /// How the line breaks are written: what `restore` needs beside the
+    /// text to put it back.
+    pub fn line_ends(&self) -> LineEnds {
+        self.ends.clone()
+    }
+
+    /// Whether the file's line ends are CR LF: what a new line break gets.
+    pub fn is_crlf(&self) -> bool {
+        self.ends.crlf
+    }
+
+    /// Whether the file has line ends of both kinds.
+    pub fn has_mixed_line_ends(&self) -> bool {
+        self.ends.mixed.is_some()
+    }
+
+    /// Makes every line end CR LF, or every one LF, and new ones too. It
+    /// is an edit like any other, though the text in memory is the same
+    /// before and after. False, and nothing done, when the file has no
+    /// other line ends already.
+    pub fn set_line_ends(&mut self, crlf: bool) -> bool {
+        if self.ends.crlf == crlf && self.ends.mixed.is_none() {
+            return false;
+        }
+        self.ends = LineEnds { crlf, mixed: None };
+        self.newest += 1;
+        self.version = self.newest;
+        self.modified = true;
+        true
+    }
+
+    /// Notes that of the line breaks from the `first` on, `gone` went and
+    /// `come` new ones stand there. Where as many came as went, a stretch
+    /// of lines was changed and not their number: each line break is still
+    /// the kind it was. Otherwise those that came are the document's kind.
+    fn put_breaks(&mut self, first: usize, gone: usize, come: usize) {
+        let Some(ends) = &mut self.ends.mixed else {
+            return;
+        };
+        if gone == come {
+            return;
+        }
+        debug_assert!(first + gone <= ends.kinds.len());
+        if first + gone > ends.kinds.len() {
+            self.ends.mixed = None;
+            return;
+        }
+        let own = if self.ends.crlf { CRLF } else { LF };
+        let odd: usize = ends
+            .kinds
+            .chunks(first..first + gone)
+            .map(|kinds| kinds.bytes().filter(|&kind| kind != own).count())
+            .sum();
+        ends.odd -= odd;
+        ends.kinds.delete(first..first + gone);
+        ends.kinds
+            .insert(first, &String::from(own as char).repeat(come));
+        if ends.odd == 0 {
+            self.ends.mixed = None;
+        }
     }
 
     /// Puts `text` in place of the whole text, as an edit like any
-    /// other: what replacing every hit of a search comes to.
-    pub fn set_text(&mut self, text: Rope) {
+    /// other: what replacing every hit of a search comes to. `puts` says
+    /// where it differs from the text there is: every stretch that is
+    /// replaced, in order, as where it starts in the text there is, how
+    /// many bytes go and how many come. It is asked only for a text with
+    /// line ends of both kinds, which stay as they are outside those
+    /// stretches.
+    pub fn set_text(&mut self, text: Rope, puts: impl FnOnce() -> Vec<(usize, usize, usize)>) {
+        if self.ends.mixed.is_some() {
+            let mut shift = 0isize;
+            let breaks: Vec<(usize, usize, usize)> = puts()
+                .into_iter()
+                .filter_map(|(at, gone, come)| {
+                    let new = at.saturating_add_signed(shift);
+                    shift += come as isize - gone as isize;
+                    let gone = breaks_in(&self.text, at..at + gone);
+                    let come = breaks_in(&text, new..new + come);
+                    // Most stretches have no line break in them, and which
+                    // line one is in costs more to find than that.
+                    (gone != come).then(|| (self.text.byte_to_line(at), gone, come))
+                })
+                .collect();
+            // Last first, so that the earlier ones are still where they were.
+            for &(first, gone, come) in breaks.iter().rev() {
+                self.put_breaks(first, gone, come);
+            }
+            // Stretches that do not add up to the new text would leave the
+            // wrong line ends on every line after them.
+            let fits = |ends: &Mixed| ends.kinds.len() + 1 == text.line_count();
+            debug_assert!(self.ends.mixed.as_ref().is_none_or(fits));
+            if !self.ends.mixed.as_ref().is_none_or(fits) {
+                self.ends.mixed = None;
+            }
+        }
         self.text = text;
         self.newest += 1;
         self.version = self.newest;
@@ -188,10 +452,23 @@ impl Document {
     }
 
     /// Where the text changes a piece at a time: replaces `range` with
-    /// `text`.
+    /// `text`. In a text with line ends of both kinds, the line breaks
+    /// outside `range` stay the kind they are; for those in it see
+    /// `put_breaks`.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        debug_assert!(
+            !self.is_loading(),
+            "a text that is being read is not edited"
+        );
         if range.is_empty() && text.is_empty() {
             return;
+        }
+        if self.ends.mixed.is_some() {
+            let gone = breaks_in(&self.text, range.clone());
+            let come = text.bytes().filter(|&b| b == b'\n').count();
+            if gone != come {
+                self.put_breaks(self.text.byte_to_line(range.start), gone, come);
+            }
         }
         self.text.delete(range.clone());
         self.text.insert(range.start, text);
@@ -210,11 +487,13 @@ impl Document {
         self.version == self.saved
     }
 
-    /// Puts back a text this document held before, with the number it had
-    /// then: what undo and redo do. The document counts as modified unless
-    /// that text is the one last saved.
-    pub fn restore(&mut self, text: Rope, version: u64) {
+    /// Puts back a text this document held before, with the line ends
+    /// (`line_ends`) and the number it had then: what undo and redo do.
+    /// The document counts as modified unless that text is the one last
+    /// saved.
+    pub fn restore(&mut self, text: Rope, ends: LineEnds, version: u64) {
         self.text = text;
+        self.ends = ends;
         self.version = version;
         self.modified = !self.is_as_saved();
     }
@@ -238,30 +517,55 @@ impl Document {
 
     /// Writes the document in its on-disk form. Returns the number of bytes.
     pub fn write_to(&self, out: &mut impl Write) -> io::Result<u64> {
-        let mut written = 0u64;
-        if self.encoding == Encoding::Utf8Bom {
-            out.write_all(&BOM)?;
-            written += BOM.len() as u64;
-        }
+        let mark = self.encoding.mark();
+        out.write_all(mark)?;
+        let mut written = mark.len() as u64;
         let mut buf: Vec<u8> = Vec::new();
+        // The kind of each line break in turn, where they differ.
+        let mut kinds = self.ends.mixed.as_ref().map(|ends| {
+            ends.kinds
+                .chunks(0..ends.kinds.len())
+                .flat_map(|kinds| kinds.bytes())
+        });
         for chunk in self.text.chunks(0..self.text.len()) {
-            let chunk: Cow<str> = if self.crlf {
-                Cow::Owned(chunk.replace('\n', "\r\n"))
-            } else {
-                Cow::Borrowed(chunk)
-            };
-            let bytes = if self.encoding == Encoding::Latin1 {
-                buf.clear();
-                buf.extend(chunk.chars().map(|c| {
-                    if c as u32 > 0xFF {
-                        b'?'
-                    } else {
-                        c as u32 as u8
+            let chunk: Cow<str> = match &mut kinds {
+                Some(kinds) => {
+                    let mut out = String::with_capacity(chunk.len() + chunk.len() / 16);
+                    for line in chunk.split_inclusive('\n') {
+                        let Some(line) = line.strip_suffix('\n') else {
+                            out.push_str(line);
+                            continue;
+                        };
+                        let crlf = kinds.next().map_or(self.ends.crlf, |kind| kind == CRLF);
+                        out.push_str(line);
+                        out.push_str(if crlf { "\r\n" } else { "\n" });
                     }
-                }));
-                &buf[..]
-            } else {
-                chunk.as_bytes()
+                    Cow::Owned(out)
+                }
+                None if self.ends.crlf => Cow::Owned(chunk.replace('\n', "\r\n")),
+                None => Cow::Borrowed(chunk),
+            };
+            buf.clear();
+            let bytes = match self.encoding {
+                Encoding::Utf8 | Encoding::Utf8Bom => chunk.as_bytes(),
+                Encoding::Latin1 => {
+                    buf.extend(chunk.chars().map(|c| {
+                        if c as u32 > 0xFF {
+                            b'?'
+                        } else {
+                            c as u32 as u8
+                        }
+                    }));
+                    &buf[..]
+                }
+                Encoding::Utf16Le => {
+                    buf.extend(chunk.encode_utf16().flat_map(u16::to_le_bytes));
+                    &buf[..]
+                }
+                Encoding::Utf16Be => {
+                    buf.extend(chunk.encode_utf16().flat_map(u16::to_be_bytes));
+                    &buf[..]
+                }
             };
             out.write_all(bytes)?;
             written += bytes.len() as u64;
@@ -273,6 +577,11 @@ impl Document {
     /// `replace_file`). On failure the document stays modified and the error
     /// says why in words fit for the status line.
     pub fn save(&mut self) -> Result<u64, String> {
+        // The start of a file written over the whole of it would be the
+        // end of the rest.
+        if self.is_loading() {
+            return Err("it is still being read".to_string());
+        }
         let path = self.path.clone().ok_or("this text has no file name")?;
         let written = replace_file(&path, |file| self.write_file(file))?;
         self.modified = false;
@@ -328,6 +637,25 @@ impl Document {
         out.flush()?;
         out.get_ref().sync_all()?;
         Ok(written)
+    }
+}
+
+/// How many line breaks `range` of `text` has. A short stretch is read, a
+/// long one worked out from the lines its two ends are in.
+fn breaks_in(text: &Rope, range: Range<usize>) -> usize {
+    if range.len() > 256 {
+        return text.byte_to_line(range.end) - text.byte_to_line(range.start);
+    }
+    text.chunks(range)
+        .map(|chunk| chunk.bytes().filter(|&b| b == b'\n').count())
+        .sum()
+}
+
+/// Why a file could not be read, in plain words.
+fn read_reason(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => "you have no permission to read it".to_string(),
+        _ => reason(error),
     }
 }
 
@@ -506,7 +834,10 @@ pub fn replace_file(
 
 #[cfg(test)]
 pub mod tests {
+    pub use super::load::tests::Fed;
     use super::*;
+    use crate::rope::Builder;
+    use crate::rope::tests::Rng;
 
     /// A fresh, empty folder under `scratch/` for one test, removed on drop.
     pub struct TestDir(pub PathBuf);
@@ -541,12 +872,21 @@ pub mod tests {
 
     #[test]
     fn files_are_written_back_byte_for_byte() {
-        let cases: [&[u8]; 9] = [
+        let cases: [&[u8]; 18] = [
             b"",
             b"plain\ntext\n",
             b"no final newline",
             b"dos\r\nfile\r\n",
+            b"dos\r\nfile\r\nno final newline",
             b"mixed\r\nends\nhere\rtoo",
+            b"mostly\r\ndos\r\nbut\nnot\r\nall\r\n",
+            b"mostly\nunix\r\nbut\nnot\nall",
+            b"half\r\nand\nhalf\r\n\n",
+            b"\n\r\n\r\n\n",
+            b"\r\n\n",
+            b"a CR before\r\r\nits line end\n",
+            b"a CR\rin a dos\r\nfile\r\n",
+            b"old mac\ronly\r",
             "café → 𝄞\n".as_bytes(),
             b"\xEF\xBB\xBFwith bom\r\n",
             b"latin1 caf\xE9\r\nline\r\n",
@@ -562,13 +902,36 @@ pub mod tests {
     #[test]
     fn encoding_and_line_ends_are_detected() {
         let doc = Document::from_bytes(b"a\r\nb\r\n".to_vec());
-        assert!(doc.crlf);
+        assert!(doc.ends.crlf);
         assert_eq!(doc.text.to_string(), "a\nb\n");
         assert_eq!(doc.text.line_count(), 3);
 
-        let doc = Document::from_bytes(b"a\r\nb\n".to_vec());
-        assert!(!doc.crlf);
-        assert_eq!(doc.text.to_string(), "a\r\nb\n");
+        assert_eq!(doc.line_end_label(), "CRLF");
+        assert_eq!(
+            Document::from_bytes(b"a\nb".to_vec()).line_end_label(),
+            "LF"
+        );
+        assert_eq!(Document::from_bytes(b"a".to_vec()).line_end_label(), "LF");
+
+        // With both kinds, the file's are those that most of its lines have.
+        // In memory the text is the same whichever a line has.
+        let doc = Document::from_bytes(b"a\r\nb\nc\r\n".to_vec());
+        assert!(doc.ends.crlf);
+        assert_eq!(doc.text.to_string(), "a\nb\nc\n");
+        assert_eq!(doc.line_end_label(), "CRLF (mixed)");
+        let doc = Document::from_bytes(b"a\nb\r\nc\n".to_vec());
+        assert!(!doc.ends.crlf);
+        assert_eq!(doc.text.to_string(), "a\nb\nc\n");
+        assert_eq!(doc.line_end_label(), "LF (mixed)");
+        let doc = Document::from_bytes(b"as many\r\nof each\n".to_vec());
+        assert!(!doc.ends.crlf);
+        assert_eq!(doc.line_end_label(), "LF (mixed)");
+
+        // A CR by itself is a character of its line and no line end.
+        let doc = Document::from_bytes(b"a\rb\r\nc\r\n".to_vec());
+        assert!(doc.ends.crlf);
+        assert_eq!(doc.text.to_string(), "a\rb\nc\n");
+        assert_eq!(doc.line_end_label(), "CRLF");
 
         let doc = Document::from_bytes(b"\xEF\xBB\xBFhi".to_vec());
         assert_eq!(doc.encoding, Encoding::Utf8Bom);
@@ -585,6 +948,354 @@ pub mod tests {
         doc.replace(3..3, "\nnew");
         assert!(doc.modified);
         assert_eq!(bytes_out(&doc), b"one\r\nnew\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn a_file_with_a_few_other_line_ends_keeps_them_and_adds_its_own_kind() {
+        // A Windows file in which one line ends as on Unix.
+        let mut doc = Document::from_bytes(b"one\r\ntwo\nthree\r\nfour\r\n".to_vec());
+        assert_eq!(doc.text.to_string(), "one\ntwo\nthree\nfour\n");
+        // Typing in a line, at its end too, leaves its line end alone.
+        doc.replace(3..3, "!");
+        doc.replace(8..8, "?");
+        assert_eq!(bytes_out(&doc), b"one!\r\ntwo?\nthree\r\nfour\r\n");
+        // A new line break is the file's kind, before the odd line, in it
+        // and after it.
+        doc.replace(0..0, "zero\n");
+        doc.replace(11..11, "\n");
+        doc.replace(doc.text.len()..doc.text.len(), "five\n");
+        assert_eq!(
+            bytes_out(&doc),
+            b"zero\r\none!\r\nt\r\nwo?\nthree\r\nfour\r\nfive\r\n"
+        );
+        // Lines changed without their number changing keep their ends.
+        doc.replace(5..21, "ONE\nT\nWO\nTHREE");
+        assert_eq!(
+            bytes_out(&doc),
+            b"zero\r\nONE\r\nT\r\nWO\nTHREE\r\nfour\r\nfive\r\n"
+        );
+        assert_eq!(doc.line_end_label(), "CRLF (mixed)");
+        // Two lines made one lose the line end between them, and no other.
+        doc.replace(10..11, "");
+        assert_eq!(
+            bytes_out(&doc),
+            b"zero\r\nONE\r\nTWO\nTHREE\r\nfour\r\nfive\r\n"
+        );
+        // With the odd one gone the file is of one kind.
+        let (mixed, ends, version) = (doc.text.clone(), doc.line_ends(), doc.version());
+        doc.replace(12..13, " ");
+        assert_eq!(
+            bytes_out(&doc),
+            b"zero\r\nONE\r\nTWO THREE\r\nfour\r\nfive\r\n"
+        );
+        assert_eq!(doc.line_end_label(), "CRLF");
+        // Undo brings the text back with the line ends it had.
+        doc.restore(mixed, ends, version);
+        assert_eq!(
+            bytes_out(&doc),
+            b"zero\r\nONE\r\nTWO\nTHREE\r\nfour\r\nfive\r\n"
+        );
+        assert_eq!(doc.line_end_label(), "CRLF (mixed)");
+
+        // The same the other way round: a Unix file with one line from
+        // Windows gets Unix line ends.
+        let mut doc = Document::from_bytes(b"one\ntwo\r\nthree\n".to_vec());
+        doc.replace(3..3, "\nnew");
+        doc.replace(11..11, "\nnew");
+        assert_eq!(bytes_out(&doc), b"one\nnew\ntwo\nnew\r\nthree\n");
+        // In Latin-1 too.
+        let mut doc = Document::from_bytes(b"caf\xE9\r\nth\xE9\nlait\r\n".to_vec());
+        assert_eq!(doc.encoding, Encoding::Latin1);
+        doc.replace(5..5, "\n");
+        assert_eq!(bytes_out(&doc), b"caf\xE9\r\n\r\nth\xE9\nlait\r\n");
+    }
+
+    #[test]
+    fn a_whole_text_put_in_place_keeps_the_line_ends_outside_what_changed() {
+        let file = b"a one\r\nb one\nc\r\nd one\r\ne\nf one";
+        let mut doc = Document::from_bytes(file.to_vec());
+        // Every `one` becomes `1\n2`, as replacing every hit would do it.
+        let old = doc.text.clone();
+        let hits: Vec<usize> = old.to_string().match_indices("one").map(|m| m.0).collect();
+        let mut built = Builder::new();
+        let mut at = 0;
+        for &hit in &hits {
+            built.push_rope(&old, at..hit);
+            built.push_str("1\n2");
+            at = hit + 3;
+        }
+        built.push_rope(&old, at..old.len());
+        doc.set_text(built.finish(), || {
+            hits.iter().map(|&hit| (hit, 3, 3)).collect()
+        });
+        assert!(doc.modified);
+        assert_eq!(
+            String::from_utf8(bytes_out(&doc)).unwrap(),
+            "a 1\r\n2\r\nb 1\r\n2\nc\r\nd 1\r\n2\r\ne\nf 1\r\n2"
+        );
+        // A text of one kind is not asked what changed.
+        let mut doc = Document::from_bytes(b"a\r\nb\r\n".to_vec());
+        doc.set_text(Rope::from_text("a\nb\nc\n"), || unreachable!());
+        assert_eq!(bytes_out(&doc), b"a\r\nb\r\nc\r\n");
+    }
+
+    /// A text beside the kind of each of its line breaks, kept the plain
+    /// way: what a document with line ends of both kinds has to come to.
+    struct Plain {
+        text: String,
+        crlf: Vec<bool>,
+        own: bool,
+    }
+
+    impl Plain {
+        fn of(file: &str) -> Plain {
+            let crlf: Vec<bool> = file
+                .match_indices('\n')
+                .map(|(at, _)| file[..at].ends_with('\r'))
+                .collect();
+            Plain {
+                text: file.replace("\r\n", "\n"),
+                own: crlf.iter().filter(|&&crlf| crlf).count() * 2 > crlf.len(),
+                crlf,
+            }
+        }
+
+        fn replace(&mut self, range: Range<usize>, new: &str) {
+            let breaks = |text: &str| text.matches('\n').count();
+            let first = breaks(&self.text[..range.start]);
+            let (gone, come) = (breaks(&self.text[range.clone()]), breaks(new));
+            if gone != come {
+                self.crlf
+                    .splice(first..first + gone, std::iter::repeat_n(self.own, come));
+            }
+            self.text.replace_range(range, new);
+        }
+
+        fn file(&self) -> String {
+            let mut kinds = self.crlf.iter();
+            let mut file = String::new();
+            for ch in self.text.chars() {
+                if ch == '\n' && *kinds.next().unwrap() {
+                    file.push('\r');
+                }
+                file.push(ch);
+            }
+            assert!(kinds.next().is_none());
+            file
+        }
+    }
+
+    #[test]
+    fn line_ends_of_both_kinds_come_through_any_edits() {
+        let mut rng = Rng(0x11E5_E2D5);
+        let pieces = [
+            "x",
+            "",
+            "ab ",
+            "\n",
+            "\n\n",
+            "one\ntwo",
+            "\nthree\nfour\n",
+            "",
+        ];
+        for round in 0..400 {
+            // Up to 30 lines, of which none, some, half, most or all end
+            // in CR LF, with or without a line break at the end.
+            let share = rng.below(5);
+            let mut file = String::new();
+            for line in 0..rng.below(30) {
+                file.push_str(&"line ".repeat(rng.below(3)));
+                file.push_str(&line.to_string());
+                file.push_str(if rng.below(4) < share { "\r\n" } else { "\n" });
+            }
+            if rng.below(2) == 0 {
+                file.push_str("end");
+            }
+            let mut doc = Document::from_bytes(file.clone().into_bytes());
+            let mut plain = Plain::of(&file);
+            assert_eq!(doc.is_crlf(), plain.own, "{file:?}");
+            assert_eq!(doc.text.to_string(), plain.text);
+            let mut kept = Vec::new();
+            for step in 0..40 {
+                let len = plain.text.len();
+                match rng.below(12) {
+                    // What undo keeps of a text, and what it puts back.
+                    0 => kept.push((
+                        (doc.text.clone(), doc.line_ends(), doc.version()),
+                        (plain.text.clone(), plain.crlf.clone(), plain.own),
+                    )),
+                    1 if !kept.is_empty() => {
+                        let ((text, ends, version), (plain_text, crlf, own)) =
+                            kept[rng.below(kept.len())].clone();
+                        doc.restore(text, ends, version);
+                        (plain.text, plain.crlf, plain.own) = (plain_text, crlf, own);
+                    }
+                    // All of them made one kind, and new ones with them.
+                    3 => {
+                        let crlf = rng.below(2) == 0;
+                        let odd = plain.crlf.iter().any(|&kind| kind != crlf);
+                        let (version, was) = (doc.version(), doc.modified);
+                        assert_eq!(doc.set_line_ends(crlf), odd || plain.own != crlf);
+                        assert_eq!(doc.version() != version, odd || plain.own != crlf);
+                        assert_eq!(doc.modified, was || doc.version() != version);
+                        plain.own = crlf;
+                        plain.crlf.fill(crlf);
+                    }
+                    // Up to three stretches replaced at once, in a text
+                    // that is put in place whole.
+                    2 => {
+                        let old = doc.text.clone();
+                        let mut built = Builder::new();
+                        let (mut at, mut puts) = (0, Vec::new());
+                        for _ in 0..rng.below(4) {
+                            let start = at + rng.below(len - at + 1);
+                            let end = (start + rng.below(9)).min(len);
+                            let new = pieces[rng.below(pieces.len())];
+                            built.push_rope(&old, at..start);
+                            built.push_str(new);
+                            puts.push((start, end - start, new));
+                            at = end;
+                        }
+                        built.push_rope(&old, at..len);
+                        doc.set_text(built.finish(), || {
+                            let puts = puts.iter().map(|&(at, gone, new)| (at, gone, new.len()));
+                            puts.collect()
+                        });
+                        for &(at, gone, new) in puts.iter().rev() {
+                            plain.replace(at..at + gone, new);
+                        }
+                    }
+                    _ => {
+                        let start = rng.below(len + 1);
+                        let end = (start + rng.below(12) * rng.below(3)).min(len);
+                        let new = pieces[rng.below(pieces.len())];
+                        doc.replace(start..end, new);
+                        plain.replace(start..end, new);
+                    }
+                }
+                assert_eq!(doc.text.to_string(), plain.text);
+                assert_eq!(
+                    String::from_utf8(bytes_out(&doc)).unwrap(),
+                    plain.file(),
+                    "round {round}, step {step}, from {file:?}"
+                );
+                // Only a text that has both kinds says so.
+                let odd = plain.crlf.iter().any(|&crlf| crlf != plain.own);
+                assert_eq!(doc.has_mixed_line_ends(), odd);
+                let label = if plain.own { "CRLF" } else { "LF" };
+                let label = label.to_string() + if odd { " (mixed)" } else { "" };
+                assert_eq!(doc.line_end_label(), label);
+            }
+        }
+    }
+
+    /// A file with `text` in UTF-16 after its byte order mark.
+    fn utf16(text: &str, big: bool) -> Vec<u8> {
+        let bytes = if big {
+            u16::to_be_bytes
+        } else {
+            u16::to_le_bytes
+        };
+        "\u{FEFF}"
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .flat_map(bytes)
+            .collect()
+    }
+
+    #[test]
+    fn utf16_files_are_read_and_written_back_in_their_byte_order() {
+        assert_eq!(utf16("hi", false), b"\xFF\xFEh\0i\0");
+        assert_eq!(utf16("hi", true), b"\xFE\xFF\0h\0i");
+        for big in [false, true] {
+            let label = if big { "UTF-16 BE" } else { "UTF-16 LE" };
+            // As they are read, so they are written, byte for byte.
+            for (file, text, ends) in [
+                ("", "", "LF"),
+                ("plain\ntext\n", "plain\ntext\n", "LF"),
+                ("no final newline", "no final newline", "LF"),
+                ("dos\r\nfile\r\n", "dos\nfile\n", "CRLF"),
+                ("a\r\nb\nc\r\nd", "a\nb\nc\nd", "CRLF (mixed)"),
+                ("a CR\rin it\n", "a CR\rin it\n", "LF"),
+                ("café → 𝄞 ÿþ\r\n", "café → 𝄞 ÿþ\n", "CRLF"),
+                // A mark that is not the first thing is a character.
+                ("\u{FEFF}twice\n\u{FFFE}", "\u{FEFF}twice\n\u{FFFE}", "LF"),
+            ] {
+                let doc = Document::read(utf16(file, big)).unwrap();
+                assert_eq!(doc.encoding.label(), label);
+                assert_eq!(doc.text.to_string(), text);
+                assert_eq!(doc.line_end_label(), ends, "{file:?}");
+                assert_eq!(bytes_out(&doc), utf16(file, big), "{file:?}");
+                assert!(!doc.modified);
+            }
+            // What is put in is written in the same encoding, with the
+            // file's line ends: letters of one unit and of two.
+            let mut doc = Document::read(utf16("one\r\ntwo\r\n", big)).unwrap();
+            doc.replace(3..3, " é\n𝄞");
+            assert_eq!(bytes_out(&doc), utf16("one é\r\n𝄞\r\ntwo\r\n", big));
+            assert_eq!(
+                doc.clean_input("→ 𝄞\r\n"),
+                "→ 𝄞\n",
+                "nothing it cannot hold"
+            );
+            assert!(doc.set_line_ends(false));
+            assert_eq!(bytes_out(&doc), utf16("one é\n𝄞\ntwo\n", big));
+        }
+
+        // On disk: opened, edited and saved, and saved under another name.
+        let dir = TestDir::new("utf16");
+        let (path, copy) = (dir.file("notes.txt"), dir.file("copy.txt"));
+        fs::write(&path, utf16("Größe: 5 µm\r\n", false)).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        assert_eq!(doc.text.to_string(), "Größe: 5 µm\n");
+        doc.replace(0..0, "€ ");
+        let written = doc.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), utf16("€ Größe: 5 µm\r\n", false));
+        assert_eq!(written, 2 + 15 * 2);
+        doc.save_as(&copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&path).unwrap());
+        let again = Document::open_existing(&copy).unwrap();
+        assert_eq!(again.encoding, Encoding::Utf16Le);
+        assert_eq!(again.text.to_string(), doc.text.to_string());
+    }
+
+    #[test]
+    fn any_text_comes_back_from_utf16_as_it_went_in() {
+        let mut rng = Rng(0x0016_BE1E);
+        let letters = [
+            'a',
+            'Z',
+            ' ',
+            '\t',
+            '\r',
+            '\n',
+            'é',
+            'ÿ',
+            '→',
+            '\u{FEFF}',
+            '𝄞',
+            '\u{10FFFF}',
+        ];
+        for round in 0..300 {
+            let mut file = String::new();
+            for _ in 0..rng.below(60) {
+                match rng.below(8) {
+                    0 => file.push_str("\r\n"),
+                    _ => file.push(letters[rng.below(letters.len())]),
+                }
+            }
+            for big in [false, true] {
+                let bytes = utf16(&file, big);
+                let doc = Document::read(bytes.clone()).unwrap();
+                assert_eq!(bytes_out(&doc), bytes, "round {round}: {file:?}");
+                assert_eq!(doc.text.to_string(), file.replace("\r\n", "\n"));
+                // Cut anywhere, it is refused or it is what was cut.
+                let cut = rng.below(bytes.len() + 1);
+                if let Ok(doc) = Document::read(bytes[..cut].to_vec()) {
+                    assert_eq!(bytes_out(&doc), bytes[..cut], "round {round}, cut at {cut}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -884,12 +1595,38 @@ pub mod tests {
         fs::write(&binary, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
         assert_eq!(why(&binary), "it is a binary file, not text");
 
+        // What has the mark of UTF-16 and is no UTF-16 text: half a
+        // character at the end, half of a pair of two, a character of
+        // zero. And UTF-16 without its mark, which nothing tells from a
+        // program.
         let utf16 = dir.file("utf16.txt");
-        fs::write(&utf16, b"\xFF\xFEh\0i\0").unwrap();
-        assert_eq!(
-            why(&utf16),
-            "it is UTF-16 text, which minicode cannot read yet"
-        );
+        for (bytes, reason) in [
+            (
+                &b"\xFF\xFEh\0i"[..],
+                "it starts as UTF-16 text but ends in half a character",
+            ),
+            (
+                b"\xFE\xFF\0h\xD8\x34\0i",
+                "it starts as UTF-16 text but is not all UTF-16",
+            ),
+            (
+                b"\xFF\xFEh\0\x1E\xDD",
+                "it starts as UTF-16 text but is not all UTF-16",
+            ),
+            (b"\xFF\xFEh\0\0\0i\0", "it is a binary file, not text"),
+            (b"h\0i\0", "it is a binary file, not text"),
+            (
+                b"\xFF\xFE\0\0h\0\0\0",
+                "it is UTF-32 text, which minicode cannot read",
+            ),
+            (
+                b"\0\0\xFE\xFF\0\0\0h",
+                "it is UTF-32 text, which minicode cannot read",
+            ),
+        ] {
+            fs::write(&utf16, bytes).unwrap();
+            assert_eq!(why(&utf16), reason, "{bytes:?}");
+        }
 
         assert_eq!(why(Path::new("/dev/null")), "it is not a regular file");
 

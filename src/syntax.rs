@@ -309,8 +309,8 @@ pub fn letters(line: &str, spans: &[Span]) -> String {
 /// Reads one line, without its line break, that starts in `state`. Puts
 /// what it finds into `out` and returns the state the next line starts in.
 pub fn scan(lang: Lang, state: State, line: &str, out: &mut Sink) -> State {
-    // In a file of mixed line ends the CR of a CR LF is part of the line.
-    // It is not part of what the line says.
+    // A CR that is in the text is not part of a line end, but at the end
+    // of a line it is not part of what the line says either.
     let line = line.strip_suffix('\r').unwrap_or(line);
     match lang {
         Lang::Rust => rust::scan(line, state, out),

@@ -151,6 +151,46 @@ impl Rope {
         }
     }
 
+    /// Adds the text of `other` at the end, as the nodes it is: nothing of
+    /// either text is read or copied, whatever their sizes. This is how a
+    /// file that is read a part at a time grows.
+    pub fn append(&mut self, other: &Rope) {
+        if other.len() == 0 {
+            return;
+        }
+        if self.len() == 0 {
+            *self = other.clone();
+            return;
+        }
+        if other.len() <= MAX_LEAF {
+            // Too little for nodes of its own: many such would leave a
+            // tree of crumbs.
+            let at = self.len();
+            for chunk in other.chunks(0..other.len()) {
+                self.insert(self.len(), chunk);
+            }
+            debug_assert_eq!(self.len(), at + other.len());
+            return;
+        }
+        // A text that is lower than what comes after it is stood on
+        // branches of one child until it is as high.
+        let theirs = other.height();
+        let mut mine = self.height();
+        while mine < theirs {
+            self.root = Kid::branch(vec![self.root.clone()]);
+            mine += 1;
+        }
+        let sibling = if mine == theirs {
+            Some(other.root.clone())
+        } else {
+            append_node(&mut self.root, mine - theirs, &other.root)
+        };
+        if let Some(sibling) = sibling {
+            let old = std::mem::replace(&mut self.root, Kid::leaf(String::new()));
+            self.root = Kid::branch(vec![old, sibling]);
+        }
+    }
+
     /// Removes the bytes in `range`, whose ends must be char boundaries.
     pub fn delete(&mut self, range: Range<usize>) {
         assert!(
@@ -749,6 +789,26 @@ fn insert_piece(kid: &mut Kid, at: usize, piece: &str) -> Option<Kid> {
     }
 }
 
+/// Puts the node `other` after the last node of its height under `kid`,
+/// which stands `above` levels higher. When `kid` had to split, returns
+/// the new right-hand sibling for the caller to place after it.
+fn append_node(kid: &mut Kid, above: usize, other: &Kid) -> Option<Kid> {
+    let Node::Branch(kids) = Arc::make_mut(&mut kid.node) else {
+        unreachable!("a node that stands above another is a branch");
+    };
+    if above == 1 {
+        kids.push(other.clone());
+    } else if let Some(last) = kids.last_mut()
+        && let Some(sibling) = append_node(last, above - 1, other)
+    {
+        kids.push(sibling);
+    }
+    let split = (kids.len() > MAX_KIDS).then(|| Kid::branch(kids.split_off(kids.len() / 2)));
+    kid.bytes = kids.iter().map(|k| k.bytes).sum();
+    kid.breaks = kids.iter().map(|k| k.breaks).sum();
+    split
+}
+
 /// Removes `start..end` (offsets within this node), which never covers the
 /// whole node: the caller drops wholly covered children itself.
 fn delete_range(kid: &mut Kid, start: usize, end: usize) {
@@ -1286,6 +1346,58 @@ pub mod tests {
         let mut builder = Builder::new();
         builder.push_rope(old, 0..old.len());
         builder.work() < old.len() / 50
+    }
+
+    #[test]
+    fn texts_are_joined_end_to_end_whatever_their_sizes() {
+        let mut rng = Rng(77);
+        for _ in 0..60 {
+            let mut rope = Rope::new();
+            let mut model = String::new();
+            // Pieces of a few bytes, of a few pieces and of a few
+            // branches, in any order.
+            for _ in 0..rng.below(12) + 1 {
+                let size = [0, 5, 3000, 9000, 70_000, 400_000][rng.below(6)];
+                let piece = random_text(&mut rng, size);
+                let other = Rope::from_text(&piece);
+                let before = rope.clone();
+                rope.append(&other);
+                assert_eq!(before.to_string(), model, "a copy stays as it was");
+                model.push_str(&piece);
+                assert_eq!(other.to_string(), piece);
+            }
+            assert_same(&rope, &model, &mut rng);
+            // It is a text like any other afterwards.
+            let at = random_boundary(&mut rng, &model);
+            rope.insert(at, "new\n");
+            model.insert_str(at, "new\n");
+            let (a, b) = (
+                random_boundary(&mut rng, &model),
+                random_boundary(&mut rng, &model),
+            );
+            rope.delete(a.min(b)..a.max(b));
+            model.replace_range(a.min(b)..a.max(b), "");
+            assert_same(&rope, &model, &mut rng);
+        }
+    }
+
+    #[test]
+    fn a_text_joined_from_many_parts_stays_low() {
+        // 2,000 parts of 100 KB: as low as the same text built at once,
+        // or a level more, and never a level for every part.
+        let part = "some ordinary line of text, neither long nor short\n".repeat(2000);
+        let piece = Rope::from_text(&part);
+        let mut rope = Rope::new();
+        for _ in 0..2000 {
+            rope.append(&piece);
+        }
+        assert_eq!(rope.len(), 2000 * part.len());
+        assert_eq!(rope.line_count(), 2000 * 2000 + 1);
+        let depth = rope.check();
+        let whole = Rope::from_text(&part.repeat(40)).check();
+        assert!(depth <= whole + 2, "{depth} levels against {whole}");
+        let line = rope.line_range(3_999_999);
+        assert_eq!(rope.slice(line), part.lines().last().unwrap());
     }
 
     /// Not part of the normal run: `cargo test --offline --release -- --ignored --nocapture big_text`.

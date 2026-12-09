@@ -89,8 +89,9 @@ echo "exit status $?"
 
 echo
 echo "--- 4. The same file: a comment opened at the start, the end in the other pane ---"
-# The end of the file is on show, so all of the file is read for the frame
-# after the key, as after a jump to the end with one pane.
+# The end of the file is on show, and all of the file is to be read again
+# for its colours: the frame after the key reads 2 MB of it and the ticks
+# the rest, as after a jump to the end with one pane.
 {
     idle
     echo "key ctrl+end"

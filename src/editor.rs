@@ -19,8 +19,9 @@ pub use pane::Put;
 pub use assist::Pair;
 
 use crate::colour::Colouring;
-use crate::document::Document;
+use crate::document::{Document, Grown, LineEnds};
 use crate::find::{self, Search};
+use crate::folder::Line as Hit;
 use crate::rope::{Builder, Rope};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -178,6 +179,10 @@ pub enum Next {
 struct Step {
     kind: EditKind,
     before_text: Rope,
+    /// How its line breaks were written in the file, and the same for
+    /// `after_text`, held when that is.
+    before_ends: LineEnds,
+    after_ends: Option<LineEnds>,
     before_version: u64,
     before_sels: Vec<Selection>,
     before_main: usize,
@@ -288,6 +293,38 @@ pub struct Editor {
     /// What the editing command that is being carried out has done to
     /// the text so far, for its step of undo.
     log: Vec<pane::Change>,
+    /// An editing command was asked for and not carried out, because
+    /// the file is still being read. Whoever shows messages takes it.
+    pub refused: bool,
+    /// Where the cursor is to go when the file has been read that far.
+    pub later: Option<Later>,
+}
+
+/// A place in a file that is still being read, asked for before the
+/// text has got there.
+#[derive(Clone, Debug)]
+pub enum Later {
+    /// Where a view of the text was left.
+    Place(Place),
+    /// The start of a line, counted from 0, and the number as it was
+    /// typed.
+    Line(usize, String),
+    /// A line that the search of the folder found a hit in.
+    Hit(Box<Hit>),
+}
+
+impl Later {
+    /// Whether `text`, the start of the file, has all that this is
+    /// about, with a view of `rows` lines around it.
+    fn within(&self, text: &Rope, rows: usize) -> bool {
+        // The last line may be the start of a longer one.
+        let last = text.line_count() - 1;
+        match self {
+            Later::Place(place) => place.anchor.0.max(place.head.0).max(place.top) + rows < last,
+            Later::Line(line, _) => line + rows < last,
+            Later::Hit(hit) => hit.number + rows < last,
+        }
+    }
 }
 
 impl Editor {
@@ -314,7 +351,40 @@ impl Editor {
             other: None,
             pane: 0,
             log: Vec::new(),
+            refused: false,
+            later: None,
         }
+    }
+
+    /// Takes what has been read of the file since the last call (see
+    /// `Document::take_loaded`). Text that came at the end leaves every
+    /// cursor where it is. A text that is another from its start keeps
+    /// the cursor and the view on their lines.
+    pub fn take_loaded(&mut self, wait: std::time::Duration) -> Grown {
+        if !self.doc.is_loading() {
+            return Grown::Nothing;
+        }
+        let place = self.place();
+        let grown = self.doc.take_loaded(wait);
+        if let Grown::Changed(_) = grown {
+            self.sels = vec![Selection::caret(0)];
+            self.main = 0;
+            self.pairs.clear();
+            self.other = None;
+            self.restore_place(&place);
+        }
+        grown
+    }
+
+    /// What is wanted of the text once it has been read that far, if
+    /// that is now: all of it has been read, or enough to show the place.
+    pub fn take_later(&mut self) -> Option<Later> {
+        let ready = !self.doc.is_loading()
+            || self
+                .later
+                .as_ref()
+                .is_some_and(|later| later.within(&self.doc.text, self.rows));
+        self.later.take_if(|_| ready)
     }
 
     fn text(&self) -> &Rope {
@@ -890,6 +960,11 @@ impl Editor {
     /// and otherwise as a new step, after which nothing is left to redo.
     fn record(&mut self, kind: EditKind, change: impl FnOnce(&mut Editor)) {
         debug_assert!(self.log.is_empty());
+        if self.doc.is_loading() {
+            // The text is the start of a file that is still being read.
+            self.refused = true;
+            return;
+        }
         if self.continues(kind) {
             change(self);
             let (version, sels, now) = (self.doc.version(), self.sels.clone(), self.now_ms);
@@ -909,6 +984,7 @@ impl Editor {
             return;
         }
         let before_text = self.doc.text.clone();
+        let before_ends = self.doc.line_ends();
         let before_version = self.doc.version();
         let before_sels = self.sels.clone();
         let before_main = self.main;
@@ -929,6 +1005,8 @@ impl Editor {
         self.undo.push_back(Step {
             kind,
             before_text,
+            before_ends,
+            after_ends: None,
             before_version,
             before_sels,
             before_main,
@@ -952,8 +1030,12 @@ impl Editor {
             return false;
         };
         let (was, panes) = (self.doc.text.clone(), self.views());
-        self.doc
-            .restore(step.before_text.clone(), step.before_version);
+        step.after_ends = Some(self.doc.line_ends());
+        self.doc.restore(
+            step.before_text.clone(),
+            step.before_ends.clone(),
+            step.before_version,
+        );
         self.crossed(&step.log, true, &step.after_panes, &step.before_panes, &was);
         step.after_text = Some(was);
         self.sels = step.before_sels.clone();
@@ -975,11 +1057,11 @@ impl Editor {
         let Some(mut step) = self.redo.pop() else {
             return false;
         };
-        let Some(text) = step.after_text.take() else {
+        let (Some(text), Some(ends)) = (step.after_text.take(), step.after_ends.take()) else {
             return false;
         };
         let (was, panes) = (self.doc.text.clone(), self.views());
-        self.doc.restore(text, step.after_version);
+        self.doc.restore(text, ends, step.after_version);
         self.crossed(
             &step.log,
             false,
@@ -996,6 +1078,18 @@ impl Editor {
         step.after_panes = self.views();
         self.undo.push_back(step);
         true
+    }
+
+    /// Makes every line end of the file CR LF, or every one LF, as one
+    /// step of undo; the text and the cursors stay as they are. False
+    /// when the file has no other line ends already.
+    pub fn convert_line_ends(&mut self, crlf: bool) -> bool {
+        let before = self.doc.version();
+        self.record(EditKind::Other, |ed| {
+            ed.doc.set_line_ends(crlf);
+        });
+        self.sealed = true;
+        self.doc.version() != before
     }
 
     /// Ends the current undo step: the next edit starts a new one. For
@@ -3794,6 +3888,83 @@ mod tests {
         ed.backspace();
         assert_eq!(undo_all(&mut ed), ["ax y|\nbx y|\ncx y|", "a|\nb|\nc|"]);
         assert_eq!(ed.sels.len(), 3);
+    }
+
+    #[test]
+    fn line_ends_of_both_kinds_stay_as_they_are_through_the_commands() {
+        fn saved(ed: &Editor) -> String {
+            let mut out = Vec::new();
+            ed.doc.write_to(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+        // A Windows file in which one line ends as on Unix. No line has
+        // a CR in it for the cursor to get behind.
+        let file = "one\r\ntwo\nthree\r\nfour\r\n";
+        let mut ed = editor(file);
+        assert_eq!(marked(&ed), "|one\ntwo\nthree\nfour\n");
+        ed.move_cursors(Motion::End, false);
+        keys(&mut ed, "!");
+        ed.newline();
+        keys(&mut ed, "new");
+        assert_eq!(saved(&ed), "one!\r\nnew\r\ntwo\nthree\r\nfour\r\n");
+        // What is pasted gets the file's line ends, whichever it had.
+        ed.insert("a\r\nb\nc");
+        let pasted = "one!\r\nnewa\r\nb\r\nc\r\ntwo\nthree\r\nfour\r\n";
+        assert_eq!(saved(&ed), pasted);
+        // The odd line keeps its end when it is typed in and copied; the
+        // copy is a new line.
+        ed.move_cursors(Motion::Down, false);
+        keys(&mut ed, "-");
+        assert_eq!(saved(&ed), pasted.replace("two", "t-wo"));
+        ed.duplicate_lines();
+        let copied = pasted.replace("two\n", "t-wo\nt-wo\r\n");
+        assert_eq!(saved(&ed), copied);
+        // Two lines made one lose the line end between them.
+        ed.move_cursors(Motion::End, false);
+        ed.delete_forward();
+        assert_eq!(saved(&ed), copied.replace("t-wo\r\nthree", "t-wothree"));
+        // A line moved past others leaves the rest as they are.
+        ed.move_cursors(Motion::DocEnd, false);
+        ed.move_cursors(Motion::Up, false);
+        assert!(ed.move_lines(false));
+        let moved = "one!\r\nnewa\r\nb\r\nc\r\nt-wo\nfour\r\nt-wothree\r\n";
+        assert_eq!(saved(&ed), moved);
+        // Undo goes back to the file byte for byte, and redo forth again.
+        while ed.undo() {}
+        assert_eq!(saved(&ed), file);
+        assert!(!ed.doc.modified);
+        while ed.redo() {}
+        assert_eq!(saved(&ed), moved);
+
+        // All of them made one kind is a step of undo like any other,
+        // and a line break after it is of that kind.
+        assert!(ed.convert_line_ends(false));
+        assert!(!ed.convert_line_ends(false), "they are already");
+        ed.newline();
+        assert_eq!(
+            saved(&ed),
+            moved.replace("\r\n", "\n").replace("four\n", "\nfour\n")
+        );
+        ed.undo();
+        assert_eq!(saved(&ed), moved.replace("\r\n", "\n"));
+        ed.undo();
+        assert_eq!(saved(&ed), moved);
+        assert!(ed.convert_line_ends(true));
+        assert_eq!(saved(&ed), moved.replace("t-wo\n", "t-wo\r\n"));
+        while ed.undo() {}
+        assert_eq!(saved(&ed), file);
+        assert!(!ed.doc.modified);
+        while ed.redo() {}
+        assert_eq!(saved(&ed), moved.replace("t-wo\n", "t-wo\r\n"));
+
+        // A copy of the last line, which has no line end, gets the file's.
+        let file = "one\ntwo\r\nthree\nlast";
+        let mut ed = editor(file);
+        ed.move_cursors(Motion::DocEnd, false);
+        ed.duplicate_lines();
+        assert_eq!(saved(&ed), "one\ntwo\r\nthree\nlast\nlast");
+        ed.undo();
+        assert_eq!(saved(&ed), file);
     }
 
     #[test]

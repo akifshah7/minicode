@@ -74,6 +74,16 @@
 //!                           that they run while it is going on; `folder
 //!                           wait` waits for it, and the commands after it
 //!                           wait again
+//! reading go-on|wait       a big file is read while the window is open (see
+//!                           `document/load.rs`), and every command waits
+//!                           until all of it is there, so that a script
+//!                           finds the same every time. After `reading
+//!                           go-on` the commands do not wait: they run
+//!                           while the file is being read, and `wait` lets
+//!                           it be read meanwhile, with the work that the
+//!                           window does on it when it is left alone.
+//!                           `reading wait` waits for the end, and the
+//!                           commands after it wait again
 //! wait MILLISECONDS         pause for real; the editor's own clock, which
 //!                           only `hold` moves, stands still
 //! quit                      stop here
@@ -95,6 +105,8 @@
 //! its cross, and `results:N` the Nth of its rows in view, from 1. The
 //! panel must be open. `opener:text` is the box of the quick opener and
 //! `opener:N` the Nth of its files in view, from 1; it must be open too.
+//! `status:ends` is where the status line says what line ends the file
+//! has, to click on; a message too long to stand beside that hides it.
 //! `pane:1` is the middle of the left pane's text and `pane:2` of the
 //! right one's, in a window that Ctrl+\ has split: a click there gives
 //! that pane the keys. A `LINE:COL` is a place in the pane that has them,
@@ -127,6 +139,8 @@ pub enum Place {
     Find(String),
     Results(String),
     Opener(String),
+    /// Where the status line says what line ends the file has.
+    LineEnds,
     Pane(usize),
     /// A tab in the row of tabs over a pane, or its close cross: the
     /// pane, the tab, and whether it is the cross.
@@ -182,6 +196,8 @@ pub enum Command {
     Minimap(String),
     /// Whether the commands that follow wait for a search of the folder.
     FolderWait(bool),
+    /// Whether they wait for a big file to have been read to its end.
+    ReadingWait(bool),
     Wait(u64),
     Quit,
 }
@@ -203,6 +219,9 @@ pub enum Request {
     Print(String),
     /// Wait for a search of the folder after every command, or do not.
     FolderWait(bool),
+    /// Wait before every command until the files that are being read
+    /// have been read to their ends, or do not.
+    ReadingWait(bool),
     Wait(u64),
     Quit,
 }
@@ -361,6 +380,15 @@ fn parse_line(line: &str) -> Result<Command, String> {
                 ));
             }
         },
+        "reading" => match take(&mut words, "go-on or wait")? {
+            "go-on" => Command::ReadingWait(false),
+            "wait" => Command::ReadingWait(true),
+            other => {
+                return Err(format!(
+                    "reading is followed by go-on or wait, not {other:?}"
+                ));
+            }
+        },
         "wait" => Command::Wait(number(take(&mut words, "a time in milliseconds")?)?),
         "quit" => Command::Quit,
         other => return Err(format!("unknown command {other:?}")),
@@ -452,6 +480,12 @@ fn place(words: &mut Vec<&str>) -> Result<Place, String> {
             ));
         }
         return Ok(Place::Opener(part.to_string()));
+    }
+    if let Some(part) = first.strip_prefix("status:") {
+        return match part {
+            "ends" => Ok(Place::LineEnds),
+            _ => Err(format!("the status line has ends, not {part:?}")),
+        };
     }
     if let Some(rest) = first.strip_prefix("pane:") {
         let (pane, tab) = match rest.split_once(':') {
@@ -576,6 +610,10 @@ fn pixel(app: &App, place: &Place) -> Result<(i32, i32), String> {
                 Some(_) => format!("the quick opener has no file {part} in view"),
                 None => "the quick opener is not open".to_string(),
             }),
+        Place::LineEnds => app.line_ends_pixel().ok_or(
+            "the status line does not show the line ends: a message or a file name is there"
+                .to_string(),
+        ),
         Place::Pane(n) => app.pane_pixel(n).ok_or(match n {
             1 => "the left pane has no room for text".to_string(),
             _ => "the window is not split: there is no second pane".to_string(),
@@ -818,6 +856,7 @@ pub fn run(app: &mut App, command: &Command) -> Result<Request, String> {
             }));
         }
         Command::FolderWait(wait) => return Ok(Request::FolderWait(*wait)),
+        Command::ReadingWait(wait) => return Ok(Request::ReadingWait(*wait)),
         Command::Wait(ms) => return Ok(Request::Wait(*ms)),
         Command::Quit => return Ok(Request::Quit),
     }
@@ -1332,6 +1371,49 @@ mod tests {
     }
 
     #[test]
+    fn a_script_clicks_on_the_line_ends_in_the_status_line() {
+        assert_eq!(
+            commands("click status:ends"),
+            [Command::Click {
+                at: Place::LineEnds,
+                clicks: 1,
+                mods: Mods::NONE
+            }]
+        );
+        assert_eq!(
+            parse("click status:name").unwrap_err(),
+            "line 1: the status line has ends, not \"name\""
+        );
+        let doc = Document::from_bytes(b"one\r\ntwo\nthree\r\n".to_vec());
+        let mut app = App::new(
+            Editor::new(doc),
+            Box::new(MemoryClipboard::default()),
+            640,
+            400,
+        );
+        let mut printed = Vec::new();
+        let source = "status\nclick status:ends\nstatus\nclick status:ends\nstatus\n\
+                      key ctrl+z 2\nstatus\nkey ctrl+shift+s\nclick status:ends";
+        for step in parse(source).unwrap() {
+            match run(&mut app, &step.command) {
+                Ok(Request::Print(text)) => printed.push(text),
+                Ok(_) => {}
+                Err(why) => printed.push(why),
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                "untitled  |  Ln 1, Col 1   4 lines   UTF-8   CRLF (mixed)",
+                "untitled *   All line ends are now CRLF  |  Ln 1, Col 1   4 lines   UTF-8   CRLF",
+                "untitled *   All line ends are now LF  |  Ln 1, Col 1   4 lines   UTF-8   LF",
+                "untitled  |  Ln 1, Col 1   4 lines   UTF-8   CRLF (mixed)",
+                "the status line does not show the line ends: a message or a file name is there",
+            ]
+        );
+    }
+
+    #[test]
     fn a_script_works_with_the_find_bar() {
         assert_eq!(
             commands(
@@ -1458,6 +1540,14 @@ mod tests {
         assert_eq!(
             parse("folder").unwrap_err(),
             "line 1: expected go-on or wait"
+        );
+        assert_eq!(
+            commands("reading go-on\nreading wait"),
+            [Command::ReadingWait(false), Command::ReadingWait(true)]
+        );
+        assert_eq!(
+            parse("reading on").unwrap_err(),
+            "line 1: reading is followed by go-on or wait, not \"on\""
         );
 
         let dir = TestDir::new("script-results");

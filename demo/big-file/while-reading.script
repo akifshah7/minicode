@@ -1,0 +1,19 @@
+# 390 MB coming in through a pipe. The commands do not wait for it: the
+# keys are pressed and the frames drawn while it is read.
+reading go-on
+status 10 as the window opens
+key pagedown 30
+type x
+key ctrl+end
+status 11 PageDown x30, a letter and Ctrl+End: the end so far
+wheel up 40
+key ctrl+end
+wait 100
+key pageup 30
+key ctrl+end
+wait 100
+key ctrl+home
+key ctrl+end
+status 12 a little later
+reading wait
+status 13 when all of it has been read

@@ -1,0 +1,21 @@
+# 390 MB, all read: through it by keys, the wheel, the minimap and the
+# number of a line. The text has not been read for its colours yet when
+# the first of these jumps to its end. (demo/big-file.sh adds a picture
+# and a search.)
+status 20 all read
+key ctrl+end
+status 21 Ctrl+End
+key pageup 50
+key ctrl+home
+key pagedown 50
+wheel down 200
+status 22 PageUp x50, Ctrl+Home, PageDown x50, wheel down x200
+click map:8000000
+status 23 a click in the minimap on the row of line 8,000,000
+click map:12000000
+click map:400000
+key ctrl+g
+type 9999999
+key enter
+status 24 Ctrl+G 9999999 Enter
+minimap 24

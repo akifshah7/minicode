@@ -9,6 +9,7 @@ the clipboard; zlib compresses screenshots. Everything else is in `src/`.
 | --- | --- |
 | `rope.rs` | Stores the text. |
 | `document.rs` | A file: its text, path, encoding and line ends; loading and saving. |
+| `document/load.rs` | Reading a file a part at a time: the bytes of a file made into text, line ends and encoding in parts of any size, and the two threads that read a big file beside the window. |
 | `editor.rs` | A document plus cursors and scroll position; every editing and moving command, and the undo history. One per tab. |
 | `editor/assist.rs` | The typing help, as more commands of the editor: brackets and quotes closed and typed over or put around a selection, the indentation of a new line and of a closing bracket, Tab, Shift+Tab and Backspace by the level, Ctrl+/, the bracket pair at the cursor. |
 | `editor/pane.rs` | The second view of a text, for a window split in two panes: the cursors and the scroll position of the pane that does not have the keys, kept on their text while it is edited from the other one, and what a change of the text says about itself so that they can be. |
@@ -75,6 +76,15 @@ change in 30 MB makes a handful of nodes; 480,000 changes make every piece
 new, in one pass. The new tree may have a few branches with a single
 child where a shared branch follows a new piece; nothing depends on
 branches being full.
+
+Two texts are joined end to end without reading or copying either
+(`Rope::append`): the tree of the second is hung on at the right edge of
+the first, at the level where it fits, and a branch that gets too full on
+the way up is split. A text of a few bytes is put into the last piece
+instead, so that many small ones leave no tree of crumbs. A file that is
+read a megabyte at a time grows this way (see Files), and since a copy of a
+rope shares everything with it, handing over the whole text after every
+megabyte costs a handful of nodes.
 
 Known limits: a whole file is read into memory; a paste is inserted in 2 KB
 pieces (fine for megabytes, slow for gigabytes); and a single line of many
@@ -645,11 +655,12 @@ A selection of the waiting pane that held the line break of a line
 which Alt+Down then made the last line loses it, there being none.
 Ctrl+Z still brings the cursor of the pane it is pressed in to the
 step. The colours of the lower pane
-need everything above it to be read: a comment opened in one pane
-while the other shows the end of the 30 MB file makes the next frame
-read all of it, 100 to 131 ms, and again when it is closed or undone,
-which with one pane happens only on a jump to the end (see Syntax
-colouring). While the find bar or the results panel has the keys, F6
+need everything above it to be read: after a comment is opened in one
+pane while the other shows the end of the 30 MB file, the next frame
+reads 2 MB of that (11 ms; it read all of it, 100 to 131 ms) and draws
+the lower pane with the colours of before, and the ticks read the rest,
+as after a jump to the end with one pane (see Syntax colouring); and
+again when it is closed or undone. While the find bar or the results panel has the keys, F6
 is dropped like any key that is not theirs. Ctrl+\ is the key that
 types `\` without Shift or AltGr; where the layout has no such key
 there is no other way to split.
@@ -946,18 +957,204 @@ yet, so for such a tab the widest line of the file is measured, in one pass:
 ## Files
 
 Opening never stops the program. A path that does not exist opens as an empty
-text that is created on the first save. A folder, a device or pipe, a file
-that cannot be read, a UTF-16 file and a binary file (one holding a zero byte)
-are refused and the status line says why. A refused file gets no tab; if no
+text that is created on the first save. A folder, a device or pipe (but see
+`-` under Big files), a file
+that cannot be read and a binary file (one holding a zero byte, or in UTF-16
+a character of zero) are refused and the status line says why. A refused file gets no tab; if no
 file is left, the editor starts with an empty unnamed text. Nothing typed
 afterwards can land on the file that was refused, because a text without a
 name can only be saved by typing one.
 
 A file that is valid UTF-8 is edited as such (a byte order mark is remembered
 and written back). Other text is read as Latin-1, one character per byte,
-which cannot lose data. If every line end is CR LF the file is held with plain
-`\n` and the CRs return on save; a file with mixed line ends keeps them exactly
-as they are. A file opened and saved without edits is byte-for-byte unchanged.
+which cannot lose data. A file opened and saved without edits is
+byte-for-byte unchanged.
+
+A file that starts with the byte order mark of UTF-16, FF FE or FE FF, is
+read as UTF-16 in that byte order and saved the same way: the mark first,
+then two bytes for a character, or four, in the order the file had. The
+status line says `UTF-16 LE` or `UTF-16 BE`. In memory it is text like any
+other (the rope holds UTF-8 whatever the file holds), so its line ends are
+found, kept and converted as in any file, and nothing typed or pasted is
+beyond it. Reading makes nothing up. A file with the mark that ends in half
+a character, or has half of a pair of two without the other, is refused
+with the reason: shown with something put in for what could not be read, a
+save would change it. A character of zero makes it a binary file, as a
+zero byte does elsewhere. UTF-16 without the mark is not told from a
+program and is refused as one, and UTF-32, whose mark starts as that of
+UTF-16 does, is refused by name. All of that is `Document::read`, which
+the tab and the search of the folder both go through.
+
+**Big files.** A file of up to 8 MB is read at once, before its tab is
+there. Of a bigger one only the first megabyte is: enough for the tab to
+open with text in it, and for what is plainly no text to be refused as
+before, without a tab. The rest is read beside the window, which is drawn
+and takes keys meanwhile (`document/load.rs`). Before this a file of 30 MB
+held the window up for 77 ms, and one of 390 MB would have for ten times
+as long, with twice its size in memory on the way (82 MB for a file of
+37 MB); now the tab is there after 2 ms whatever the size, and the text
+is in memory once.
+
+Two threads share the work. One reads, a megabyte at a time or as much as
+there is, and blocks where a pipe has nothing. The other makes text of
+what the first has read so far, all of it at once: a source that is
+quicker than the making of text is taken in big parts, and what a slow one
+has is shown as soon as it is there. After every part it hands the window
+the whole document so far: the text, its line ends, its encoding. That is
+cheap because the text is a rope: the megabyte that came is hung on at the
+end (`Rope::append`) and a copy shares everything. The window looks every
+15 ms (`App::loads_take`, with a `Tick`), takes the last of what was
+handed over and puts it in the place of what it had. To the colouring, the
+find bar and the minimap that is an edit at the end of the text like any
+other, and they follow it by themselves, as they follow typing.
+
+Bytes become a document in one place, `Intake`, for small files too, which
+go through it in one part. The first four bytes say whether it is UTF-16
+(or UTF-32, refused) or starts with the mark of UTF-8. UTF-8 is checked a
+part at a time, and a character that a part ends in the middle of waits
+for the next; so does a CR at the end of a part, which is a line end if an
+LF comes next and a character if not, and in UTF-16 half a character and
+the first half of a pair. Line ends are counted as they come, and the
+letters that say which kind each is (see below) are started, from the
+count, at the first line end of the other kind. A file that turns out not
+to be UTF-8, however far into it, is Latin-1 from its first byte. If all
+before was plain ASCII, which is the same in both, nothing changes; if not,
+what was taken for UTF-8 is read again as Latin-1 from the rope, and the
+tab has another text from its start (`Grown::Changed`): the cursor and the
+view stay on their line and column. A test puts 3,000 files made at random
+(of every encoding, with line ends of one kind and of both, some cut off,
+some with a zero byte or a wrong byte anywhere) through `Intake` in parts
+of random sizes, down to a byte at a time: each must come out as the text,
+the encoding and the line ends that a plain reading of all its bytes
+gives, and be written back as the bytes it was, or be refused for the same
+reason.
+
+While a file is being read:
+
+- The status line says so beside the name, `big.rs (reading, 37%)`, or
+  for a pipe how many megabytes there are so far, and the count of lines
+  grows. The line numbers get their room once, by how many lines the file
+  will have if the rest is like the start (`Document::lines_expected`),
+  not again with every digit more.
+- The text can be scrolled, moved in, selected, copied and searched. It
+  cannot be edited: every editing command goes through `Editor::record`,
+  which does nothing then, and the status line says that the file is
+  still being read. It cannot be saved either (`Document::save`): the
+  start of a file written over the whole of it would be the end of the
+  rest.
+- A place that is asked for before the text has got there is kept
+  (`Later`, with the editor): the cursor and the view of a session, a
+  line by its number from the opener, a line with a hit from the search
+  of the folder. The cursor goes there when the file has been read a
+  view's worth past it, or to its end; a line that the file turns out
+  not to have is said then. Any key, click or turn of the wheel in
+  between drops it: the cursor is where the user puts it.
+- A file that is no text after all (a zero byte far into it, UTF-16 that
+  breaks off) or that cannot be read to its end loses its tab, and the
+  status line says why, as it does for a file that is refused at once.
+  Nothing is lost by that, since nothing could be typed into it.
+- Closing the tab, or quitting, ends the two threads after the part they
+  are at. The search of the folder reads such a file from the disk, not
+  from the tab that has only its start.
+
+`minicode -` reads what comes in on standard input in the same way, as a
+text without a name (`git log | minicode -`). Nothing of it is waited
+for, a pipe that pauses holds nothing up, and when it is all there the
+text counts as unsaved, since it is in no file.
+
+Measured in a release build on this machine. A Python file of 35 MB on
+the disk (1.35 million lines, in the page cache): the tab is there after
+2 ms, the first frame is on screen 20 to 40 ms after the program
+started, nearly all of which is opening the window, and the file has
+been read 55 to 82 ms after the start. The same file eleven times over
+through a pipe, 390 MB and 14.85 million lines, which is on no disk: the
+first frame after 20 to 35 ms, all of it read after 0.56 to 0.82 s; in
+between, with keys pressed, frames took 7 to 13 ms at most, a key 0.4 ms
+and a look for more of the file 5 to 8 ms. With all of it read, going to
+the end, back by pages, to the start, by the wheel, by clicks in the
+minimap and to line 9,999,999: frames 0.8 to 1.5 ms on average and 6 to
+11 ms at most, keys 6.4 ms at most. The program had 425 MB of memory at its peak (465 MB
+where every third line end was CR LF, which costs a byte a line). With
+the pipe stopped after 100 MB for seven seconds, frames took 1.9 ms at
+most. 390 MB with CR LF, with both kinds, in UTF-16, and in Latin-1 that
+shows as such only after 300 MB were read the same way and have their
+end where it belongs (`demo/big-file.sh`, twice, with the same three
+pictures both times). Inside the tests, 300 MB from a source that makes
+up lines: the first megabyte is text after 3.5 ms, all of it after
+0.54 s, and a look for more takes under 1 ms
+(`... --nocapture big_file_is_read`).
+
+What that does not show: a file of several hundred megabytes on a real
+disk. Nothing over 40 MB may be written here, so the big case was always
+a pipe. For the window that makes no difference, since it only ever takes
+what a thread hands it; the thread that reads does for a file what it does
+for a pipe, and a disk that is slow or cold only makes it later, as the
+pipe that stops does. How long a cold disk takes was not measured.
+
+Limits. The text is still in memory whole, so a file larger than memory
+cannot be opened. Saving is still done on the window's thread: 50 ms for
+35 MB, and for several hundred megabytes as long as the disk takes, which
+was not measured. A file cannot be edited until all of it is there. The
+8 MB are fixed. While a file is read its last line may be half a line,
+and Ctrl+End goes to the end so far. A file that turns out to be Latin-1
+keeps the cursor's line and column but not a selection or further
+cursors. A file that another program changes while it is read is read as
+it is found. Text from a pipe is "untitled" like any text without a file,
+and of two `-` only the first is read.
+
+A line end is CR LF or LF, and in memory every one is a plain `\n`: the CRs
+are taken off as the file is read and return on save. The cursor, the search
+and every command therefore work on the same text whichever the file has, and
+no CR is ever a character that the cursor can get behind. A CR that no LF
+follows is no line end; it stays in the text as a character of its line. The
+file's kind is the one that more than half of its line ends are, LF when
+there are as many of each, and a line break that is typed or pasted is of
+that kind.
+
+A file with line ends of both kinds keeps each of them as it is, and the
+status line says `CRLF (mixed)` or `LF (mixed)`. Which kind each line break
+is stands beside the text (`LineEnds` in `document.rs`): a letter for every
+line break, in a rope of their own, so that a line break added or taken out
+among millions costs what the edit of the text costs, and the copy that undo
+keeps with every text costs nothing. `Document::replace` keeps the letters in
+step with the text. The line breaks in the stretch that goes are taken out
+and those in what comes are put in as the file's kind; but a stretch that
+has as many line breaks after the edit as before it (lines indented, made
+comments, typed over) keeps the kind of each. A whole text put in place, as
+when every hit is replaced or lines are copied, says which stretches of the
+old text it replaced (`Document::set_text`), and each is treated the same
+way. Undo and redo put the letters back with the text. So a line end that no
+edit touched is written as it was read, and once the last odd one is gone
+the file is of one kind again and says so. Lines that change places are
+taken out and put in again, so their line ends become the file's kind. A
+file of one kind has no letters and pays nothing; a mixed one pays a byte a
+line, and for every edit that changes the number of lines the line it is in
+has to be looked up. Measured with every other line end LF in 400,000 lines
+(18 MB): replace all that joins all the lines, a save, undo and a save
+again took 1.35 s from start to exit, against 0.53 s with CR LF throughout.
+
+A click on the words `LF` or `CRLF` in the status line converts the file.
+One with both kinds gets the kind most of it has throughout, and one of a
+single kind gets the other, so either is at most two clicks away; the
+status line says what the line ends are now, and the words have a grey
+ground while the mouse is over them. Since the text in memory has no CRs,
+converting touches none of it, whatever the size of the file: the document
+forgets its letters and is told the new kind (`Document::set_line_ends`).
+It still counts as an edit. The text gets a new number, so the tab is
+marked as unsaved until the file is written, and it is a step of undo of
+its own, which is why a step keeps the line ends beside the text. In a
+text without a line break the click decides what the lines to come get.
+There is no menu to pick from because there are no menus, and no question
+is asked because nothing is written before the save and Ctrl+Z takes it
+back. The words are where a click finds them only while they are drawn: a
+click on a message that has their place, or with a file name being asked
+for, is decided by the status line as it was before the click cleared it.
+One exception makes a second click work without moving the mouse. The
+first leaves the words shorter and further right (`CRLF (mixed)` becomes
+`CRLF`), and in a narrow window what it says has their place; so where the
+first click found them stays good for another click until the mouse leaves
+that place, a key is pressed, or the window is scrolled or resized
+(`App::ends_held`).
 
 Saving writes the new contents to a temporary file beside the target, flushes
 it to disk, and renames it over the target, which the system does in one step.
@@ -1058,15 +1255,28 @@ the marks beyond still hold the old states, the first of them agrees, and
 the rest of the text is never read.
 
 Only the part of this that lies above the view has to be done before a
-frame can be drawn, and it is done then, so what is on screen is always
-right: also in a window that opens scrolled into the middle of a long
-comment, where the first frame reads everything above it. The rest is done
-when nothing else is going on, 256 KB per `Tick`, with a look for input
-between two slices. This also reads a newly opened file to its end, so
-that a later jump finds the marks there. It changes nothing that is in
-view and causes no redraw, but for the minimap of a big file, which is
-drawn again in colour when the file has been read to its end (see
-Minimap).
+frame can be drawn, and it is done then, up to 2 MB of it
+(`FRAME_BYTES`, about 7 ms): so what is on screen is right at once in
+any file of a few megabytes, also in a window that opens scrolled into
+the middle of a long comment. The rest is done when nothing else is going
+on, 256 KB per `Tick`, with a look for input between two slices. This
+also reads a newly opened file to its end, so that a later jump finds the
+marks there. It changes nothing that is in view and causes no redraw, with
+two exceptions. One is the minimap of a big file, which is drawn again in
+colour when the file has been read to its end (see Minimap). The other is
+a view that is further than 2 MB from where the reading has got to, as
+after a jump to the end of a big file that was only just opened
+(`Colouring::reach`). A frame does not wait for that, which took 1.4 s in
+354 MB. Where the reading has never been, nothing is known: the lines are
+drawn plain. Below an edit that changed what follows it, the marks still
+say what was true before, and the lines are drawn by those, which is
+nearly always right. Either way the view is owed its colours, the ticks
+read on, and the one that gets there has the window drawn again
+(`Colouring::take_reached`). The typing help and the bracket at the
+cursor ask in the same way and get no answer for a line that is not
+known, which they treat as text without a language until it is. A script
+waits for the colours after every command, and `colours` and `screenshot`
+show them as they are then.
 
 Nobody reports edits to the colouring. Before each frame it compares the
 text with the copy it kept from the frame before (see Text storage), and
@@ -1078,21 +1288,27 @@ without knowing about colours.
 
 **What it costs**, measured in a release build on this machine. Scanners
 read about 300 MB of Rust a second. In a 30 MB file (1.2 million lines) in
-a 1000x700 window that opens in the middle, the first frame takes about
-45 ms, of which nearly all is reading the 15 MB above the view; after that
+a 1000x700 window that opens in the middle, the first frame takes 10 to
+13 ms, of which nearly all is reading 2 MB of the 15 MB above the view;
+the ticks after it read the other 13 MB in some fifty slices, with a
+look for input between two, and then the view is drawn in colour (the
+frame used to read all 15 MB itself, in 45 ms); after that
 each key typed reads at most 4.1 KB and its frame takes 0.3 to 0.5 ms on
 average and 1.3 ms at most (`demo/colours.sh`, run seven times on two
 days; it was 2.4 KB before frames also looked for the partner of the
 bracket at the cursor, with the same times). In 354 MB (16.6 million lines) the first view
-in the middle takes 0.6 s, a key and the view after it 15 to 20 µs, and
+in the middle takes 6 ms and is drawn plain, with its colours there
+0.5 to 0.6 s later; a key and the view after it take 15 to 20 µs, and
 Enter 0.15 ms, because the marks below it are renumbered; the rest of the
 file is read in the background in 0.7 s, in slices of under 2 ms; the marks
 take 8 MB. The most a single key can cost is a comment opened far up
 followed at once by a jump to the end, before any background work: then
-everything between is read again. That took about 60 ms for the 15 MB
-below a comment opened in the middle of the 30 MB file, and 1.4 s for all
-of the 354 MB, and as much again when the comment is closed with the view at the
-end. Left alone for that long after the edit, the jump costs nothing.
+everything between is read again. The frame of the jump reads 2 MB of it
+and is drawn with the colours of before the comment; the ticks read the
+rest, which takes about 60 ms for the 15 MB below a comment opened in the
+middle of the 30 MB file and 1.1 to 1.5 s for all of the 354 MB, and then it is
+drawn again. Left alone for that long after the edit, the jump costs
+nothing.
 
 **Limits.** The font has one weight, so nothing is bold or italic and
 Markdown's strong and emphasised text differ from plain text by colour
@@ -1646,9 +1862,10 @@ longer one shows when the search arrives. What the groups of one hit
 took is found in one go however long the hit is, which for a hit of
 megabytes is a pause. After every hit was replaced in a long file, the
 colours of the lines in view have to be found again from the first hit
-on, as after any edit far above them (see Syntax colouring): with the
-end of the 30 MB file in view, the frame after a replace all, and the
-one after its undo, took 92 ms. Replace works on the whole text of the
+on, as after any edit far above them (see Syntax colouring), which the
+frame leaves to the ticks beyond its 2 MB: with the end of the 30 MB
+file in view, the frame after a replace all, and the one after its
+undo, takes 6 ms (it took 64 to 92 ms). Replace works on the whole text of the
 tab in front:
 not within a selection, and not across tabs or files. The case of what
 is replaced is not kept (`Total` becomes `sum`). There is no replace
@@ -1782,15 +1999,18 @@ status line says that the box will not be remembered.
 
 **What is left out**, and counted in the line that sums up: a file
 that is not text, which is the test a tab makes (a zero byte anywhere,
-or UTF-16), "binary"; a file that cannot be read, or a link that leads
+or the mark of UTF-16 before what is not), "binary"; a file that cannot
+be read, or a link that leads
 nowhere, "unreadable"; a file of more than 256 MB, "too big"; and a
 folder that cannot be read, with whatever is in it. Pipes, sockets and
 devices are passed over without a word: opening one can block for
 ever. A file is read a megabyte at a time and let go of at the first
-zero byte, so a program or a picture costs one read.
+zero byte, so a program or a picture costs one read. Only a file that
+starts with the mark of UTF-16, where every other byte may be zero, is
+read to its end.
 
 **The same hits, in the same places, as in a tab.** A file is turned
-into text by the code that opens a tab (`Document::from_bytes`: UTF-8
+into text by the code that opens a tab (`Document::read`: UTF-8, UTF-16
 or Latin-1, a byte order mark taken off, CR LF folded), and searched by
 the find bar's `Search`, so the hits are the find bar's hits and a line
 number or a place in the text means the same here as in the tab that
@@ -1929,9 +2149,9 @@ the search is stopped. The panel cannot be resized, a line too long for
 it is cut at its edge, as are the line that sums up and what stands
 beside the files box, and of the panel only the files box is remembered
 between runs. A hit is
-marked only as far as its line goes. Opening a line of a big file
-reads the file as any opening does: 67 ms for 30 MB, on the window's
-thread.
+marked only as far as its line goes. A line of a big file is opened
+as any big file is, beside the window (see Files), and the hit is
+gone to when the file has been read that far.
 
 ## Quick open and go to line
 
@@ -2117,11 +2337,24 @@ The whole window is redrawn into the canvas whenever something changed, and
 only then; while idle the program sleeps until the next event or cursor blink.
 A full redraw takes about 1 ms at 1600x1000 in a release build.
 
-The font is one 8x16 bitmap per printable ASCII character, written in
-`glyphs.txt` as rows of `#` and `.` and compiled in. Glyphs are 7 pixels wide
-with 1-pixel strokes; capitals sit on rows 2-11, lower case on 5-11. Zoom
-draws each font pixel as an NxN block (1 to 4). Other characters show as a
-hollow box.
+The font is one 8x16 bitmap per printable character of ASCII and of Latin-1
+(U+00A1 to U+00FF: the accented letters of western European languages and
+the signs among them), written in `glyphs.txt` as rows of `#` and `.` and
+compiled in. Glyphs are 7 pixels wide with 1-pixel strokes; capitals sit on
+rows 2-11, lower case on 5-11. Zoom draws each font pixel as an NxN block (1
+to 4). Other characters show as a hollow box.
+
+An accented small letter is the letter as it is, with the mark in rows 2 and
+3 and row 4 free; a ring takes row 1 as well, a cedilla rows 12 to 14. A
+capital has no room above it, so an accented capital is drawn a row
+shorter, in rows 3 to 11, with the mark in rows 0 and 1 (the ring of Å in
+rows 0 to 2, where the top of the letter was): every letter still stands on
+the same line, and a line of capitals with accents does not touch the line
+above it. The no-break space is drawn as a space and the soft
+hyphen as a hyphen. These are the characters a Latin-1 file can hold, a byte
+each, so such a file is shown as it reads; they are the same characters in
+a UTF-8 file, in a file name and in the find bar. The bytes 80 to 9F are no
+characters in Latin-1 and stay boxes.
 
 ## The window
 
@@ -2165,7 +2398,8 @@ the row that is picked out; `results:text`, `results:case`,
 opener: what its box asks for, the line under the box, and the files in
 view, each by its path with `[` `]` around the letters that were typed
 and `->` before the one that is picked out; `opener:text` is its box and
-`opener:3` the third of its files in view. `panes` prints the panes of the
+`opener:3` the third of its files in view. `status:ends` is where the
+status line says what line ends the file has. `panes` prints the panes of the
 window: one, or two with which of them has the keys, and of each the
 lines it shows and where its cursor is; `pane:1` and `pane:2` are the
 middle of the left pane's text and of the right one's, to click on or
@@ -2187,7 +2421,15 @@ every hit and a search of the folder, so that what a script prints does
 not depend on how fast it ran. After `folder go-on` a search of the
 folder is not waited for, so that a script can type while one is going
 on, until `folder wait`. The listing of the folder for the quick opener
-is always waited for. The real window is
+is always waited for. A big file, which is read beside the window, is
+waited for too, before anything of it is drawn and with nothing else
+done meanwhile, so that a script and its pictures find the whole file
+however fast it was read; after `reading go-on` the commands run while
+it is being read, `wait` lets it be read on with the work a window does
+when it is left alone, and `reading wait` waits for its end. So are the
+colours of a view that a frame had to draw without (see Syntax
+colouring). The file name `-` is standard input, in a script as
+anywhere. The real window is
 opened and drawn after every command, the cursor does not blink, real
 keyboard and mouse input is ignored, and `screenshot` saves the canvas. The
 window on screen was checked to be pixel-identical to the saved picture.
@@ -2405,9 +2647,11 @@ undo and redo from the bar, groups, empty hits, a pattern that cannot be
 read, and a text of 1.4 MB in which replacing is stopped by a key and
 then left to finish. For find in the whole folder, the thread is run on
 real folders and left to finish: the order of the files, the options, a
-program, a picture and a UTF-16 file, a file and a folder that may not
-be read, a socket, a link that leads nowhere and links that lead round
-in a circle, files in Latin-1 and with CR LF, of which every line found
+program, a picture, a UTF-16 file, which is searched, and one cut off
+in the middle of a character, which is not, a file and a folder that
+may not be read, a socket, a link that leads nowhere and links that lead
+round in a circle, files in Latin-1, in UTF-16 and with CR LF, of which
+every line found
 must be at that place in the document a tab would open; the limits on
 lines; a text handed over in place of the file on the disk; long lines;
 and for 60 random patterns over random files, what the thread finds in
@@ -2456,8 +2700,91 @@ named with its number, and both built-in themes are measured for
 contrast: each kind of text against the background, the line of the cursor
 and the selection. For the session, a project is worked on, quit and started
 again through the same code `main` uses, and the two windows must be drawn
-the same to the pixel. Tests that need files use `scratch/` and remove them.
-Fifteen runs are kept out of the normal run. One needs git: 300 folders
+the same to the pixel. For line ends: files with CR LF, with LF, with both
+in every proportion, with none at the end, with a CR before a CR LF and
+with CRs alone must be written back byte for byte; in a Windows file with
+one Unix line and the other way round, typing in a line and at its end,
+line breaks put in before, in and after the odd line, lines changed without
+their number changing, two lines made one, the odd line end taken away and
+brought back by undo; every hit replaced by text with a line break in it;
+and for 400 random files, 40 random steps each (a stretch replaced, up to
+three replaced at once in a text put in place whole, a text kept and an
+earlier one put back), what a save would write must be what the same steps
+give in a plain list of line ends, and the status line must say `mixed`
+exactly while both kinds are there. In the editor the keys of a session
+(End, typing, Enter, paste, a line copied, joined and moved) and undo and
+redo to both ends are checked against the bytes, and in the app a file on
+disk through End, Enter, paste, Ctrl+S, the words of the status line and
+what Ctrl+C hands out. For converting: the random steps above include all
+line ends made one kind or the other, which must be an edit exactly when
+it changes something; in the editor it is undone and redone among other
+steps; and in the app the words in the status line are clicked on in a
+mixed file on disk, once and twice with a save after each, undone back to
+the file as it was and saved again, clicked with the other buttons and a
+pixel beside them, drawn with and without the mouse over them, clicked
+where a long message and where a file name has their place, and clicked in
+a text without a line break; a second click on the pixel of the first,
+where the words no longer are and where the message of the first click
+has their place, which must convert again, and must not once the mouse
+has been elsewhere or a key was pressed. A script clicks on them as
+`status:ends`. For the font: every printable character of ASCII and of
+Latin-1 must have a drawing that is not blank, not the box and not the
+drawing of any other; an accented small letter must be its letter row for
+row with something above or below, and an accented capital must have its
+mark in rows 0 and 1, row 2 free and the letter from row 3 to row 11; none
+but the underscore may touch the next cell; and a drawing for a character
+outside the two sets is refused. In the app a Latin-1 file with CR LF is
+opened from disk and every character of two lines must be on screen as
+the font has it, pixel for pixel, with a box for the bytes 93 and 94; then
+letters are typed, with one Latin-1 cannot hold, and the file saved under
+its name and under another must be the bytes it was with a byte for each
+letter typed. For UTF-16: files in both byte orders, empty, with LF, with
+CR LF, with both, with a CR alone, with letters of two units and with a
+second mark, must be read as their text and written back byte for byte;
+what is put in must be written in the same order with the file's line
+ends; a file on disk is opened, edited, saved and saved under another
+name; for 300 random texts in each order the bytes must come back as
+they went in, and cut off anywhere the file must be refused or be what
+was cut; and a file that ends in half a character, one with half a pair,
+one with a character of zero, one without the mark and UTF-32 in both
+orders must each be refused with its reason. In the app a file with the
+high byte first is opened from disk, drawn, typed and pasted into with
+characters of one unit and of two, saved, and its line ends converted
+by a click.
+For big files: two texts joined end to end, of a few bytes, a few pieces
+and a few branches in any order, must be the two texts, leave a copy of
+the first as it was and take edits afterwards; 2,000 parts joined must
+not stand a level higher for every part. The 3,000 random files in
+parts of random sizes are described under Files. A document that is fed
+by the test, a few bytes at a time, must grow with what it is sent, keep
+a CR at the end of a part back, refuse to be saved meanwhile and write
+nothing, and be saved whole when the sending end is let go of; a zero
+byte, UTF-16 that stops in half a character and UTF-8 that turns out to
+be Latin-1 must each be said when they are come to; a file on disk of
+more than the size that is read at once (made small for the test) must
+open with its first part and no more, say how far it is, and end as the
+same text the file read at once gives; one that starts as no text must
+be refused before it has a tab; and a document that is dropped must end
+its threads. In the app, a text that is still being read is shown, moved
+in, selected, copied and searched, while typing, nine editing keys (a
+paste among them), a click on the line ends, the find bar's replacing of
+one hit and of all, and a save change nothing and say why; the cursor
+stays put as more comes in, and when all is there the file is typed
+into, saved and undone. A place of a session, a line asked for, a hit of
+the search of the folder and a line that the file does not have are
+each gone to, or said, when the text has got there and not before; a key
+in between drops the request. A file that turns out to be no text loses
+its tab, as the only tab and beside others; one that turns out to be
+Latin-1 keeps the cursor on its line and is saved as Latin-1; a
+selection is dragged on while more comes in; and text from a pipe counts
+as unsaved when it is all there. For the colours: a view at the end of a
+comment of 3.5 MB must read no more than a frame may, be plain, and have
+its colours after the ticks that follow, once; after an edit far up it
+must be drawn by what was noted, and then by what is true; and in the
+app the jump is drawn plain, the ticks ask for no frame until the one
+that gets there, and then it is drawn in colour.
+Tests that need files use `scratch/` and remove them.
+Sixteen runs are kept out of the normal run. One needs git: 300 folders
 with files, `.gitignore` files and an `info/exclude` made at random, of
 each of which, and of two folders inside it, the thread must list
 exactly the files that `git ls-files --others --exclude-standard` does
@@ -2465,9 +2792,11 @@ exactly the files that `git ls-files --others --exclude-standard` does
 2,419 files and folders left out; four rules broken on purpose, one
 after the other, were each caught by it). Three are
 timing runs for the opener: `... --nocapture fuzzy_timing`,
-`opener_timing` and `listing_timing`. The other eleven are timing runs:
+`opener_timing` and `listing_timing`. The other twelve are timing runs:
 300 MB of text with
-`cargo test --offline --release -- --ignored --nocapture big_text`, a
+`cargo test --offline --release -- --ignored --nocapture big_text`,
+300 MB read beside the window from a source that is no file with
+`... --nocapture big_file_is_read`, a
 folder of 100,000 files with `... --nocapture huge_folder`, a full undo
 history with `... --nocapture undo_history`, a view put back in a 5 MB file
 with `... --nocapture place_timing`, colouring in 354 MB of Rust with

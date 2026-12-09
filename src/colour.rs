@@ -40,6 +40,12 @@ pub const MARK_BYTES: usize = 4096;
 /// How much text one slice of work in the background reads.
 pub const SLICE_BYTES: usize = 256 * 1024;
 
+/// How much text a frame reads at most to find out what the lines in
+/// view start inside of: about 7 ms of reading. A view further than
+/// that from where the reading has got to is drawn without colours for
+/// now (see `Colouring::reach`).
+pub const FRAME_BYTES: usize = 2 << 20;
+
 /// The state at the start of a line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mark {
@@ -93,6 +99,10 @@ pub struct Colouring {
     /// picture made from the marks as they were noted (see `noted`) is
     /// still right as long as the text and this number are the same.
     shifts: u64,
+    /// The furthest line that was asked about before the reading had
+    /// got to it, and so was answered without knowing what it starts
+    /// inside of; `take_reached` says when the reading has got there.
+    owed: Option<usize>,
 }
 
 impl Default for Colouring {
@@ -110,6 +120,7 @@ impl Colouring {
             seen: Rope::new(),
             read: 0,
             shifts: 0,
+            owed: None,
         }
     }
 
@@ -244,6 +255,56 @@ impl Colouring {
         self.read += spent as u64;
     }
 
+    /// Reads on towards `line`, for a frame or a key, which cannot wait
+    /// for more than `FRAME_BYTES` of that. Returns the last mark at or
+    /// before `line` if what it says can be gone by: its state is right,
+    /// or it is a mark of before an edit further up that has not been
+    /// followed down to here yet, which is nearly always right as well.
+    /// Where there is no mark near `line` because the text has not been
+    /// read that far, nothing is known, and the line is owed.
+    fn reach(&mut self, line: usize) -> Option<Mark> {
+        self.settle(line, FRAME_BYTES);
+        let mark = self.marks[self.marks.partition_point(|mark| mark.line <= line) - 1];
+        if self.behind(line) {
+            self.owed = Some(self.owed.map_or(line, |owed| owed.max(line)));
+            if line - mark.line > MARK_LINES {
+                return None;
+            }
+        }
+        Some(mark)
+    }
+
+    /// Something is owed, and `take_reached` has not said yet that it
+    /// can be had.
+    pub fn owed(&self) -> bool {
+        self.owed.is_some()
+    }
+
+    /// Reads up to `line` however far that is: what it starts inside
+    /// of is known after this. For what is not a frame.
+    pub fn mark_at(&mut self, doc: &Document, line: usize) {
+        self.follow(doc);
+        self.settle(line, usize::MAX);
+    }
+
+    /// The reading has not got to `line` yet.
+    fn behind(&self, line: usize) -> bool {
+        self.stale
+            .first()
+            .is_some_and(|&at| self.marks[at].line < line)
+    }
+
+    /// Whether the reading has now got to a line that was owed (see
+    /// `reach`): what was drawn without knowing can be drawn again.
+    /// True once for each time it has.
+    pub fn take_reached(&mut self) -> bool {
+        let reached = self.owed.is_some_and(|line| !self.behind(line));
+        if reached {
+            self.owed = None;
+        }
+        reached
+    }
+
     /// Does a slice of the work that is left after an edit or after
     /// opening a file, so that a later jump to another part of the text
     /// finds it done. Returns whether there is more.
@@ -256,12 +317,12 @@ impl Colouring {
     /// For what reads the text beside the colouring (see `brackets.rs`):
     /// the language, and the line and the state of the last mark at or
     /// before `line`, which is never far from it. `None` when the text has
-    /// no language.
+    /// no language, and for a line that the reading has not got near
+    /// yet (see `reach`), which is then treated as text without one.
     pub fn mark_before(&mut self, doc: &Document, line: usize) -> Option<(Lang, usize, State)> {
         self.follow(doc);
         let lang = self.lang?;
-        self.settle(line, usize::MAX);
-        let mark = self.marks[self.marks.partition_point(|mark| mark.line <= line) - 1];
+        let mark = self.reach(line)?;
         Some((lang, mark.line, mark.state))
     }
 
@@ -334,10 +395,12 @@ impl Colouring {
         let Some(lang) = self.lang else {
             return;
         };
-        self.settle(top, usize::MAX);
-        let from = self.marks.partition_point(|mark| mark.line <= top) - 1;
-        let mut line = self.marks[from].line;
-        let mut state = self.marks[from].state;
+        // Lines that the reading has not got near are plain for now.
+        let Some(mark) = self.reach(top) else {
+            return;
+        };
+        let mut line = mark.line;
+        let mut state = mark.state;
         let mut read = 0;
         self.seen.each_line(line, |text| {
             if line < top {
@@ -495,7 +558,7 @@ pub mod tests {
                     // An earlier text put back whole, as undo does.
                     10 => {
                         if let Some((text, version)) = undone.pop() {
-                            doc.restore(text, version);
+                            doc.restore(text, doc.line_ends(), version);
                         }
                     }
                     // Some of the work in the background.
@@ -598,8 +661,9 @@ pub mod tests {
         let text = rust_text(20_000);
         let mut doc = doc("big.rs", &text);
         let mut colours = Colouring::new();
-        // The first look at the middle reads everything above it, once.
-        let top = 100_000;
+        // The first look further down reads everything above it, once:
+        // 1.1 MB, which a frame may.
+        let top = 60_000;
         let before = view(&mut colours, &doc, top, 50);
         let first = colours.read;
         let above = doc.text.line_to_byte(top + 50) as u64;
@@ -670,7 +734,7 @@ pub mod tests {
         while colours.catch_up(&doc, SLICE_BYTES) {}
         let read_once = colours.read;
         assert!(read_once >= text.len() as u64 && read_once < text.len() as u64 + 100);
-        let code = view(&mut colours, &doc, 150_000, 4);
+        let code = view(&mut colours, &doc, 80_000, 4);
         assert_eq!(code[2], "    kkk kkk         n");
 
         // A comment opened near the top: the view there is right at once
@@ -688,10 +752,10 @@ pub mod tests {
         assert!(colours.read - was < 6000, "{}", colours.read - was);
         assert!(colours.pending());
 
-        // Far down it is right as soon as it is looked at, which reads
-        // what lies between.
+        // Further down it is right as soon as it is looked at, which
+        // reads what lies between: 1.5 MB here, which a frame may.
         assert_eq!(
-            view(&mut colours, &doc, 150_000, 4)[2],
+            view(&mut colours, &doc, 80_000, 4)[2],
             "cccccccccccccccccccccc"
         );
         assert!(colours.pending());
@@ -701,10 +765,10 @@ pub mod tests {
         // without reading the rest of the text.
         let was = colours.read;
         type_at(&mut doc, 12, 0, "*/ ");
-        assert_eq!(view(&mut colours, &doc, 150_000, 4), code);
+        assert_eq!(view(&mut colours, &doc, 80_000, 4), code);
         while colours.catch_up(&doc, SLICE_BYTES) {}
         let cost = colours.read - was;
-        assert!(cost > 150_000 * 20 && cost < read_once * 9 / 10, "{cost}");
+        assert!(cost > 80_000 * 15 && cost < read_once * 9 / 10, "{cost}");
         assert_eq!(colours.read_all(&doc), Colouring::new().read_all(&doc));
     }
 
@@ -742,9 +806,9 @@ pub mod tests {
             ["cccccccc", "cccccc", "cccccc"]
         );
         let (after, after_version) = (doc.text.clone(), doc.version());
-        doc.restore(before, version);
+        doc.restore(before, doc.line_ends(), version);
         assert_eq!(view(&mut colours, &doc, 0, 3), ["ttt", "ttt", "ttt"]);
-        doc.restore(after, after_version);
+        doc.restore(after, doc.line_ends(), after_version);
         assert_eq!(
             view(&mut colours, &doc, 0, 3),
             ["cccccccc", "cccccc", "cccccc"]
@@ -824,6 +888,56 @@ pub mod tests {
         assert!(colours.read - was < 100);
     }
 
+    #[test]
+    fn a_view_far_from_what_has_been_read_gets_its_colours_when_the_reading_is_there() {
+        // A comment of 3.5 MB, and code after it.
+        let inside = "inside \"it\" 1\n".repeat(250_000);
+        let text = format!("/* opens\n{inside}closes */\nfn after() {{ 1 }}\nfn last() {{}}\n");
+        let doc = doc("a.rs", &text);
+        let lines = doc.text.line_count();
+        let (sure, _) = from_scratch(Lang::Rust, &text);
+        let mut colours = Colouring::new();
+        // A frame at the end reads no more than a frame may, and draws
+        // the lines plain: what they start inside of is not known.
+        let end = lines - 6;
+        let plain = view(&mut colours, &doc, end, 5);
+        assert!(colours.read <= (FRAME_BYTES + 2 * MARK_BYTES) as u64);
+        assert!(plain.iter().all(|line| line.trim().is_empty()), "{plain:?}");
+        assert!(colours.owed() && !colours.take_reached());
+        // Nor does a key there wait for it.
+        let mut fresh = Colouring::new();
+        assert_eq!(fresh.mark_before(&doc, end), None);
+        assert!(fresh.read <= (FRAME_BYTES + 2 * MARK_BYTES) as u64);
+        // What has been read is right meanwhile.
+        assert_eq!(view(&mut colours, &doc, 1000, 3), sure[1000..1003]);
+        // The ticks read on, and say once that they have got there.
+        let mut ticks = 0;
+        while !colours.take_reached() {
+            colours.catch_up(&doc, SLICE_BYTES);
+            ticks += 1;
+            assert!(ticks < 20, "{ticks} ticks");
+        }
+        assert!(!colours.owed() && !colours.take_reached());
+        assert_eq!(view(&mut colours, &doc, end, 5), sure[end..end + 5]);
+        assert!(colours.mark_before(&doc, end).is_some());
+
+        // After an edit far up, a view far down goes by what was noted
+        // there before, which is nearly always still right, and is
+        // owed the answer.
+        while colours.catch_up(&doc, usize::MAX) {}
+        let mut doc = doc;
+        doc.replace(0..2, "//");
+        let (now, _) = from_scratch(Lang::Rust, &doc.text.to_string());
+        assert_ne!(now[end..end + 5], sure[end..end + 5]);
+        assert_eq!(view(&mut colours, &doc, end, 5), sure[end..end + 5]);
+        assert!(colours.owed());
+        for _ in 0..20 {
+            colours.catch_up(&doc, SLICE_BYTES);
+        }
+        assert!(colours.take_reached() && !colours.take_reached());
+        assert_eq!(view(&mut colours, &doc, end, 5), now[end..end + 5]);
+    }
+
     /// Not part of the normal run:
     ///   cargo test --offline --release -- --ignored --nocapture big_file_colouring
     #[test]
@@ -843,16 +957,38 @@ pub mod tests {
             (t.elapsed(), colours.read - was)
         };
 
-        // A window that opens in the middle: everything above is read.
+        // The slices of the background work until the reading has got
+        // to a view that was drawn without it.
+        let arrive = |colours: &mut Colouring, doc: &Document| {
+            let (t, was) = (Instant::now(), colours.read);
+            while !colours.take_reached() {
+                if !colours.catch_up(doc, SLICE_BYTES) {
+                    assert!(colours.take_reached());
+                    break;
+                }
+            }
+            (t.elapsed(), colours.read - was)
+        };
+        let frame_most = (FRAME_BYTES + 2 * MARK_BYTES) as u64;
+
+        // A window that opens in the middle: the frame reads its share
+        // and is drawn plain, and everything above is read after it.
         let mut colours = Colouring::new();
         let middle = lines / 2;
         let (took, read) = key(&mut colours, &doc, middle);
         println!(
-            "first view, at line {middle}: {took:.0?} for {} MB, {:.0} MB/s",
+            "first view, at line {middle}: {took:.1?}, {} KB read, drawn plain",
+            read >> 10
+        );
+        assert!(read <= frame_most && out.borrow().spans.is_empty());
+        let (took, read) = arrive(&mut colours, &doc);
+        println!(
+            "the reading gets there: {took:.0?} for {} MB, {:.0} MB/s",
             read >> 20,
             read as f64 / 1e6 / took.as_secs_f64()
         );
         let (took, read) = key(&mut colours, &doc, middle);
+        assert!(!out.borrow().spans.is_empty());
         println!("the same view again: {took:.1?}, {read} bytes read");
 
         // Typing there, a key and a view of the window at a time.
@@ -931,21 +1067,30 @@ pub mod tests {
         println!("closing it again and jumping to the end: {took:.1?}, {read} bytes read");
         assert!(out.borrow().row(0).len() > 1 && read < 20_000);
         // Opened and looked at from the far end: now every line between
-        // has changed, and all of it is read again. This is the most a
-        // single key can cost.
+        // has changed, and all of it is to be read again. The frame
+        // reads its share of that, which is the most a single key can
+        // cost, and has the colours of before; the rest follows.
         doc.replace(0..0, "/* ");
         let (took, read) = key(&mut colours, &doc, lines - 100);
         println!(
-            "opening it and jumping to the end: {took:.1?}, {} MB read",
-            read >> 20
+            "opening it and jumping to the end: {took:.1?}, {} KB read, the colours of before",
+            read >> 10
         );
+        assert!(read <= frame_most && out.borrow().row(0).len() > 1);
+        let (took, read) = arrive(&mut colours, &doc);
+        println!("the reading gets there: {took:.1?} for {} MB", read >> 20);
+        key(&mut colours, &doc, lines - 100);
         assert_eq!(out.borrow().row(0).len(), 1);
         doc.replace(0..3, "");
         let (took, read) = key(&mut colours, &doc, lines - 100);
         println!(
-            "closing it with the view at the end: {took:.1?}, {} MB read",
-            read >> 20
+            "closing it with the view at the end: {took:.1?}, {} KB read, still a comment",
+            read >> 10
         );
+        assert!(read <= frame_most && out.borrow().row(0).len() == 1);
+        let (took, read) = arrive(&mut colours, &doc);
+        println!("the reading gets there: {took:.1?} for {} MB", read >> 20);
+        key(&mut colours, &doc, lines - 100);
         assert!(out.borrow().row(0).len() > 1);
 
         // Undo and redo swap the whole text.
@@ -954,7 +1099,7 @@ pub mod tests {
         doc.replace(at..at, "let pasted = \"text\";\n".repeat(200).as_str());
         key(&mut colours, &doc, middle);
         let t = Instant::now();
-        doc.restore(old, version);
+        doc.restore(old, doc.line_ends(), version);
         let (_, read) = key(&mut colours, &doc, middle);
         println!(
             "undo of a paste of 200 lines, and the view after it: {:.1?}, {read} bytes read",

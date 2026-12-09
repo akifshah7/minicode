@@ -160,7 +160,7 @@ fn only_a_line(name: &str, line: Line) -> bool {
 
 /// That line `typed` is not there, in a text called `name` of `lines`
 /// lines.
-fn no_line(typed: &str, name: &str, lines: usize) -> String {
+pub(super) fn no_line(typed: &str, name: &str, lines: usize) -> String {
     format!(
         "There is no line {typed}: {name} has {}",
         counted(lines, "line", "lines")
@@ -523,6 +523,14 @@ impl App {
     fn go_to_line(&mut self, n: usize, typed: &str) -> Result<(), String> {
         let ed = self.editor_mut();
         let lines = ed.doc.text.line_count();
+        if ed.doc.is_loading() && n > 0 {
+            // The file may have that line when it has all been read:
+            // the cursor goes there then, or the status line says no.
+            ed.later = Some(Later::Line(n - 1, typed.to_string()));
+            self.arrive(self.active);
+            self.find.wanted = None;
+            return Ok(());
+        }
         if n == 0 || n > lines {
             return Err(no_line(typed, &ed.doc.name(), lines));
         }

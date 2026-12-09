@@ -42,8 +42,9 @@ const USAGE: &str = "\
 usage: minicode [FILE...] [options]
 
   FILE...          the files to edit, each in its own tab; one that is
-                   missing is created on first save. The file tree shows
-                   the folder of the first. Without a FILE the last
+                   missing is created on first save. `-` is what comes in
+                   on standard input, as a text without a name. The file
+                   tree shows the folder of the first. Without a FILE the last
                    session comes back: its tabs, with the cursor and the
                    view of each, and its file tree. Without a session
                    either, one empty tab and the current folder
@@ -193,6 +194,23 @@ struct Timing {
     folder_slowest_frame: Duration,
     folder_inputs: u32,
     folder_slowest_input: Duration,
+    /// When the first frame was on screen, counted from `begun`.
+    begun: Option<Instant>,
+    first_shown: Duration,
+    /// When the last of the files that were read while the window was
+    /// open had been read to its end, counted likewise; and whether
+    /// one is being read still.
+    reading: bool,
+    read_by: Option<Duration>,
+    /// The frames drawn while a file was being read, the keys and
+    /// clicks of the script that came in meanwhile, and the looks for
+    /// more of the file.
+    reading_frames: u32,
+    reading_slowest_frame: Duration,
+    reading_inputs: u32,
+    reading_slowest_input: Duration,
+    reading_ticks: u32,
+    reading_slowest_tick: Duration,
 }
 
 impl Timing {
@@ -230,12 +248,32 @@ impl Timing {
             }
             _ => {}
         }
+        self.read_on(app);
+    }
+
+    /// Notes whether a file is still being read.
+    fn read_on(&mut self, app: &App) {
+        let reading = app.loading();
+        if self.reading && !reading {
+            self.read_by = self.begun.map(|begun| begun.elapsed());
+        }
+        self.reading = reading;
     }
 }
 
 /// A `Tick`, which does a slice of whatever work is waiting. A slice of
 /// the find bar's search is timed.
 fn tick(app: &mut App, timing: &mut Timing) {
+    if timing.reading {
+        // Also what was read of the file since the tick before is
+        // taken by this one.
+        let start = Instant::now();
+        app.handle(Event::Tick);
+        timing.reading_ticks += 1;
+        timing.reading_slowest_tick = timing.reading_slowest_tick.max(start.elapsed());
+        timing.read_on(app);
+        return;
+    }
     if !app.searching() {
         app.handle(Event::Tick);
         return;
@@ -267,7 +305,14 @@ fn frame(app: &mut App, window: &mut Window, timing: &mut Timing) {
             timing.folder_frames += 1;
             timing.folder_slowest_frame = timing.folder_slowest_frame.max(took);
         }
+        if timing.reading {
+            timing.reading_frames += 1;
+            timing.reading_slowest_frame = timing.reading_slowest_frame.max(took);
+        }
         window.present(&app.canvas);
+        if timing.frames == 1 {
+            timing.first_shown = timing.begun.map_or(took, |begun| begun.elapsed());
+        }
     }
     window.set_title(&app.title());
     window.set_pointer(app.pointer());
@@ -309,6 +354,27 @@ fn pump(app: &mut App, window: &mut Window) {
     }
 }
 
+/// Waits until every file that is being read has been read to its end.
+fn read_on(app: &mut App, timing: &mut Timing) {
+    while app.loading() {
+        app.loads_take(Duration::from_millis(10));
+    }
+    timing.read_on(app);
+}
+
+/// A view far from where the reading for its colours had got to is
+/// drawn without them, and again when they are there. A script finds it
+/// as it is then.
+fn settle_colours(app: &mut App, window: &mut Window, timing: &mut Timing) {
+    if !app.colours_owed() {
+        return;
+    }
+    while app.colours_owed() {
+        tick(app, timing);
+    }
+    frame(app, window, timing);
+}
+
 fn run_script(
     app: &mut App,
     window: &mut Window,
@@ -317,7 +383,19 @@ fn run_script(
 ) -> Result<(), String> {
     app.blink = false;
     pump(app, window);
+    // Whether every command waits for a file that is being read while
+    // the window is open, so that it finds the whole file. The file is
+    // then waited for before anything is drawn of it, and nothing else
+    // is done meanwhile: what a script prints and the pictures it takes
+    // do not depend on how fast the file was read. A script that starts
+    // with `reading go-on` finds the window as it opens.
+    let first = steps.first().map(|step| &step.command);
+    let mut reading_wait = first != Some(&Command::ReadingWait(false));
+    if reading_wait {
+        read_on(app, timing);
+    }
     frame(app, window, timing);
+    settle_colours(app, window, timing);
     // Whether every command waits for a search of the folder to finish.
     let mut folder_wait = true;
     for step in steps {
@@ -339,6 +417,10 @@ fn run_script(
                 timing.folder_inputs += 1;
                 timing.folder_slowest_input = timing.folder_slowest_input.max(took);
             }
+            if timing.reading {
+                timing.reading_inputs += 1;
+                timing.reading_slowest_input = timing.reading_slowest_input.max(took);
+            }
         }
         // In a window the find bar's search goes on between inputs. Here
         // it is left to finish, so that a script finds the same every time.
@@ -349,6 +431,16 @@ fn run_script(
         }
         if let Request::FolderWait(wait) = request {
             folder_wait = wait;
+        }
+        if let Request::ReadingWait(wait) = request {
+            reading_wait = wait;
+        }
+        if reading_wait {
+            read_on(app, timing);
+        } else if app.loading() {
+            // Not waited for: what has been read so far is taken, as a
+            // window does between inputs.
+            tick(app, timing);
         }
         // So is a search of the folder, which its own thread does: the
         // window is drawn as it would be meanwhile, whenever more has
@@ -373,7 +465,7 @@ fn run_script(
             frame(app, window, timing);
         }
         match request {
-            Request::Nothing | Request::FolderWait(_) => {}
+            Request::Nothing | Request::FolderWait(_) | Request::ReadingWait(_) => {}
             Request::Resize(w, h) => {
                 window.set_size(w, h);
                 // Give the display a moment to carry out the resize.
@@ -401,9 +493,18 @@ fn run_script(
                 frame(app, window, timing);
                 let deadline = Instant::now() + Duration::from_millis(ms);
                 while Instant::now() < deadline && !app.quit {
+                    // A file goes on being read meanwhile, and what
+                    // there is of it is worked through, as in a window
+                    // that is left alone.
+                    let reading = app.loading();
+                    if reading {
+                        tick(app, timing);
+                    }
                     pump(app, window);
                     frame(app, window, timing);
-                    std::thread::sleep(Duration::from_millis(5));
+                    if !(reading && app.has_work()) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
             }
             Request::Quit => break,
@@ -413,6 +514,7 @@ fn run_script(
             break;
         }
         frame(app, window, timing);
+        settle_colours(app, window, timing);
     }
     if app.any_unsaved() {
         eprintln!("minicode: the script ended with unsaved changes");
@@ -428,11 +530,23 @@ fn run_script(
 fn open_files(paths: &[PathBuf]) -> (Vec<Document>, Option<String>) {
     let mut docs: Vec<Document> = Vec::new();
     let mut notices = Vec::new();
+    let mut piped = false;
     for path in paths {
         if docs.iter().any(|doc| doc.is_at(path)) {
             continue;
         }
-        match Document::open(path) {
+        let from_pipe = path.as_os_str() == "-";
+        if from_pipe && std::mem::replace(&mut piped, true) {
+            continue;
+        }
+        let opened = if from_pipe {
+            // Nothing of it is waited for: a pipe has its text when
+            // the program at its other end gets round to it.
+            Document::from_source(Box::new(std::io::stdin()), None, 0, document::PART)
+        } else {
+            Document::open(path)
+        };
+        match opened {
             Ok(doc) => {
                 // Better to hear now than after an hour's typing.
                 if let Some(why) = doc.unsavable() {
@@ -684,7 +798,11 @@ fn run(options: Options) -> Result<(), String> {
     let (w, h) = window.size();
     app.handle(Event::Resize { w, h });
 
-    let mut timing = Timing::default();
+    let mut timing = Timing {
+        begun: Some(load_start),
+        reading: app.loading(),
+        ..Timing::default()
+    };
     let result = match &steps {
         Some(steps) => run_script(&mut app, &mut window, steps, &mut timing),
         None => {
@@ -706,6 +824,38 @@ fn run(options: Options) -> Result<(), String> {
             "drew the first frame at {}x{} in {:.2?}, reading {} bytes of text for it",
             app.canvas.w, app.canvas.h, timing.first, timing.first_read
         );
+        if timing.reading || timing.read_by.is_some() {
+            let (bytes, lines) = app.sizes();
+            let by = match timing.read_by {
+                Some(by) => format!("{by:.2?} after the start"),
+                None => "not before the end of the run".to_string(),
+            };
+            // A script waits for the file before its first frame,
+            // unless it says otherwise.
+            let waited = match timing.read_by {
+                Some(by) if by <= timing.first_shown => ", which the script waited with",
+                _ => "",
+            };
+            eprintln!(
+                "that was the start of a big file, and the rest was read beside the window: \
+                 it was over {by}, with {bytes} bytes and {lines} lines of text in the tabs. \
+                 The first frame was on screen {:.2?} after the start{waited}",
+                timing.first_shown
+            );
+            if timing.reading_ticks > 0 {
+                eprintln!(
+                    "while it was being read {} frames were drawn, slowest {:.2?}; {} commands \
+                     that type, press a key or click were run, slowest {:.2?}; and what had been \
+                     read was taken {} times, slowest {:.2?}",
+                    timing.reading_frames,
+                    timing.reading_slowest_frame,
+                    timing.reading_inputs,
+                    timing.reading_slowest_input,
+                    timing.reading_ticks,
+                    timing.reading_slowest_tick
+                );
+            }
+        }
         let later = timing.frames.saturating_sub(1);
         eprintln!(
             "drew {later} more: average {:.2?}, slowest {:.2?}, at most {} bytes of text read for one",
@@ -715,7 +865,8 @@ fn run(options: Options) -> Result<(), String> {
         );
         let searched_folder = !timing.folder_searches.is_empty();
         let opener = app.opener_times().clone();
-        if (timing.slices > 0 || searched_folder || opener.rankings > 0) && timing.inputs > 0 {
+        let background = timing.slices > 0 || searched_folder || opener.rankings > 0;
+        if (background || timing.reading_ticks > 0) && timing.inputs > 0 {
             eprintln!(
                 "ran {} commands that type, press a key or click: average {:.2?}, slowest {:.2?} \
                  (line {} of the script)",

@@ -81,6 +81,41 @@
   edit in a 300 MB text
 - [x] UTF-8, UTF-8 with BOM and Latin-1 files; LF and CRLF line ends kept as
   found
+- [x] A file with line ends of both kinds keeps each as it is, and new line
+  breaks get the kind most of the file has: a Windows file with a stray
+  Unix line is saved as a Windows file. The status line says `CRLF (mixed)`
+  or `LF (mixed)`. No CR is a character in the text any more, so End, a
+  click past the end of a line and the search treat every line alike
+- [x] UTF-16 files with a byte order mark, in either byte order, open as
+  text and are saved as UTF-16 in the same order with the mark; the
+  status line says `UTF-16 LE` or `UTF-16 BE`. Line ends are kept and
+  converted as in other files, and find in the whole folder searches
+  them. One that is not valid UTF-16 is refused with the reason instead
+  of being opened with something made up
+- [x] Accented letters are drawn: the font has every printable character
+  of Latin-1 (`é è ü ñ ç ß å ø É Ö`, `¿ ¡ « » £ § ° ± ½` and the rest), where it had
+  ASCII only and drew a box for each. A Latin-1 file is shown as it
+  reads and saved a byte a character, as it was; so are these letters in
+  a UTF-8 file, in file names, the find bar and the results
+- [x] A click on `LF` or `CRLF` in the status line converts the whole
+  file: one with both kinds gets the kind most of it has, one of a single
+  kind gets the other. It is one step of undo, the tab is marked unsaved,
+  and the file changes on disk at the next save. In a text without a line
+  break it sets what new lines get
+- [x] A big file opens right away: one over 8 MB has its tab after 2 ms,
+  with its first megabyte, and the rest is read beside the window,
+  which scrolls and takes keys meanwhile. The status line says
+  `big.rs (reading, 37%)`. 390 MB (14.85 million lines) were all there
+  0.6 to 0.8 s after the start, with frames of 13 ms at most while they
+  were read and 11 ms at most afterwards, wherever in the text, and
+  425 MB of memory where reading at once took twice the file
+- [x] Until all of a file is there it cannot be edited or saved, and the
+  status line says so; a place asked for meanwhile (by the session, by
+  Ctrl+G, by a line of find in the whole folder) is gone to when the
+  file has been read that far. A file that turns out to be no text
+  loses its tab with the reason
+- [x] `minicode -` reads standard input, as a text without a name:
+  `git log | minicode -`
 - [x] Ctrl+Q or closing the window asks twice when there are unsaved changes
   in any tab, and names the tabs
 - [x] The session is remembered: a start with no file named brings back the
@@ -106,7 +141,14 @@
   coloured as that language
 - [x] In JSON, what is not JSON is underlined in red; comments are allowed
 - [x] The colours are right wherever the window opens or jumps to, also in
-  the middle of a long comment or string
+  the middle of a long comment or string: at once where no more than
+  2 MB has to be read for them, and otherwise a moment later, without
+  the jump waiting for it
+- [x] No frame reads more than 2 MB for colours, whatever was edited
+  above the view. In 30 MB with the end in view, the frame after a
+  replace all of 480,000 hits takes 6 ms where it took 64 ms, and the
+  one after a comment is opened in the other pane, at the start, 11 ms
+  where it took 107 ms
 - [x] Colouring keeps up with typing in big files: a key reads a few
   dozen lines, not the file. 15 to 20 µs a key in a 354 MB file; the rest
   of a file is read in the background, without holding up input
@@ -240,7 +282,7 @@
 - [x] Enter or a click on a line opens the file in a tab (the one that
   has it, or a new one) with the hit selected and in view. F4 and
   Shift+F4 go to the next line and the one before from anywhere
-- [x] Binary files (a zero byte, or UTF-16), files and folders that may
+- [x] Binary files (a zero byte), files and folders that may
   not be read, and files over 256 MB are left out and counted in that
   line ("left out: 2 binary, 1 unreadable"). A link back up the tree is
   not followed round and round; pipes and devices are not opened
@@ -408,7 +450,7 @@
 ## Found along the way, not fixed yet
 
 Gaps that showed up while building the above. The three under "Do first"
-are the ones to do before anything else; the three under "Found while
+are the ones to do before anything else; the two under "Found while
 find was built" are the ones that were put off in that round.
 
 ### Do first
@@ -423,9 +465,11 @@ find was built" are the ones that were put off in that round.
 
 ### Found while find was built
 
-Three that came up while find, replace, find in the whole folder and the
+Two that came up while find, replace, find in the whole folder and the
 quick opener were built, and were put off. The gaps of each of those are
-further down, under its name.
+further down, under its name. A third, the slow frame after a replace
+all with the end of a long file in view, went when frames stopped
+reading more than 2 MB for colours.
 
 - [ ] The count of a pattern such as `a+b|a` never finishes over
   megabytes of `a` in one line. The time a pattern takes is bounded for
@@ -439,10 +483,6 @@ further down, under its name.
   is not in the list, and the opener has no option to take ignored
   files in, as find in the whole folder has with "Ignored files". The
   file tree opens it, and so does a line found with that option on
-- [ ] The frame after a replace all in a long file is slow: the colours
-  of the lines in view are found again from the first hit on. With the
-  end of a 30 MB file in view that frame took 92 ms, and so did the one
-  after Ctrl+Z
 
 ### Tabs and files
 
@@ -456,6 +496,51 @@ further down, under its name.
   of files, no selecting within it, no undo
 - [ ] A writable file in a folder that allows no new files cannot be saved,
   the price of never writing a file in place
+- [ ] A CR without an LF is not a line end but a character of its line,
+  so a file from an old Mac, with CRs only, is one long line
+- [ ] Line ends are converted with the mouse only: there is no key for
+  it, and no palette or menu to pick the kind from, so a mixed file
+  that is to get the kind fewer of its lines have takes two clicks
+  (in the same place). A click converts at once, without a question; a
+  double click converts twice, which leaves a file of one kind as it
+  was. While a long message of something else has their place in the
+  status line, the words cannot be clicked
+
+### Big files
+
+- [ ] The big case was only ever a pipe: nothing over 40 MB may be
+  written on this machine, so no file of several hundred megabytes was
+  read from a disk, warm or cold. A 35 MB file on disk and 390 MB
+  through a pipe go the same way from the thread that reads on; how
+  long a cold disk takes was not measured
+- [ ] Saving is still done on the window's thread: 50 ms for 35 MB, and
+  several hundred megabytes for as long as the disk takes, not measured
+- [ ] A file cannot be edited before all of it has been read, however
+  much of it is on screen
+- [ ] The text is in memory whole, 425 MB for a file of 390 MB: a file
+  larger than memory cannot be opened
+- [ ] Which files count as big is fixed at 8 MB, and a megabyte is read
+  at once whatever the disk
+- [ ] While a file is read, its last line may be half a line, Ctrl+End
+  goes to the end so far, and the room for the line numbers is a guess
+  from the lines so far, which can be a digit out. A pipe has no size
+  to guess from: there the text moves a cell to the right with every
+  digit more
+- [ ] A file that turns out not to be UTF-8 far into it becomes Latin-1
+  under the cursor: line and column stay, a selection and further
+  cursors do not
+- [ ] Text from a pipe is "untitled" and unsaved, so quitting asks first;
+  of two `-` the second is left out; and what a pipe still has to say
+  when its tab is closed is read until its next part and dropped
+- [ ] Five pictures of earlier demos are not what they were: in
+  `colours/14` to `17` and `quick-open/13` the minimap of a 30 MB file
+  is drawn from what the colouring had read at that moment, which is
+  now more, since a jump is followed by ticks where it used to be one
+  long frame. Both runs made after the change gave the same pictures
+- [ ] `demo/colours.sh` says a key in the 30 MB file reads at most
+  5.9 KB; DESIGN.md says 4.1 KB in two places. The build before this
+  round says 5.9 KB as well, so the number in the text was out of date
+  already
 
 ### File tree
 
@@ -513,9 +598,14 @@ further down, under its name.
   blocks made by indenting are not seen as code
 - [ ] JSON: a member name whose colon is on the next line is coloured as a
   value; mismatched brackets and missing commas are not marked
-- [ ] The most a key can cost: a comment opened far up and a jump to the
-  end straight after, before the background work has got there, reads
-  everything between (about 60 ms for 15 MB, 1.4 s for 354 MB)
+- [ ] A view more than 2 MB ahead of where the reading for colours has
+  got to is drawn plain at first (in a file just opened), or with the
+  colours of before an edit far up (a comment opened and a jump to the
+  end straight after, or opened in one pane while the other shows the
+  end), and again in colour when the reading is there: after about
+  60 ms for 15 MB and 1.1 to 1.5 s for 354 MB. The frame no longer
+  waits that long. Until then the typing help there treats the line as
+  plain text and no bracket is picked out
 - [ ] A line of several megabytes is read whole for every frame it is in
   view, about 3 ms a megabyte
 
@@ -597,8 +687,6 @@ further down, under its name.
   options, are forgotten when minicode quits
 - [ ] A hit that runs over a line break is marked to the end of its
   first line only
-- [ ] Opening a line of a big file reads the file on the window's
-  thread, as any opening does: 67 ms for 30 MB
 - [ ] The summing-up line is cut at the panel's edge when much was left
   out, which with a filter and a `.gitignore` is the usual case in a
   window 1,000 pixels wide; what the filter left out comes first. What
@@ -626,8 +714,6 @@ further down, under its name.
 - [ ] The line under the box is cut at the edge of the box when much was
   left out, a path too long for its row ends in three dots, and what
   was typed is forgotten when the opener closes
-- [ ] Opening a big file from the opener reads it on the window's
-  thread, as any opening does
 - [ ] Ctrl+P and Ctrl+G with real keys were only tried under Xvfb
 
 ### Themes
@@ -697,8 +783,11 @@ further down, under its name.
   nothing
 - [ ] With the keys in the find bar Alt+Down and Up and Ctrl+Shift+D do
   nothing
-- [ ] In a file with line ends of both kinds, a line keeps the `\r` it
-  has when it moves, also when it becomes the last line
+- [ ] In a file with line ends of both kinds, lines that change places
+  by Alt+Down and Up do not take their line ends along: of the two
+  stretches the shorter one, and the line break between them, get the
+  kind most of the file has. A copy made by Ctrl+Shift+D gets that kind
+  too, whatever the line it copies has
 - [ ] Ctrl+click with a real mouse, Ctrl+D, Ctrl+Shift+D, Alt+Down and
   Up and Ctrl+Alt+Down and Up
   were only tried under Xvfb. A desktop that keeps Ctrl+Alt+Up and Down
@@ -732,10 +821,6 @@ further down, under its name.
   takes back, also when the other pane made the step
 - [ ] A step of undo keeps 24 bytes for every place it changed: 11.5 MB
   for 480,000 hits replaced at once
-- [ ] A comment opened in one pane while the other shows a part far
-  below it reads everything between for the next frame, as a jump to
-  the end does with one pane: 100 to 131 ms in 30 MB with the other
-  pane at the end, and as much when it is closed or undone
 - [ ] The bracket at the cursor is picked out in the pane that has the
   keys only
 - [ ] While the find bar or the results panel has the keys, F6 does
@@ -829,8 +914,20 @@ further down, under its name.
   big ends the program, so lifting the limit means sending it in pieces
 - [ ] Sideways scrolling reaches only as far as the widest line shown so
   far, so Shift+wheel does nothing until a long line has been on screen
-- [ ] The font has printable ASCII only; every other character is drawn as a
-  hollow box (the text itself is kept intact)
+- [ ] The font has ASCII and Latin-1 only; every other character is drawn
+  as a hollow box (the text itself is kept intact). That goes for the
+  euro sign, curly quotes and dashes, Greek and Cyrillic, and for an
+  accent that is a character of its own after its letter
+- [ ] A file that is not UTF-8 is always read as Latin-1. One written on
+  Windows (Windows-1252) keeps every byte, but its euro sign, curly
+  quotes and dashes, the bytes 80 to 9F, are boxes on screen
+- [ ] UTF-16 without a byte order mark is refused as a binary file, and
+  so is UTF-32, by name. A UTF-16 file with one broken character (half
+  of a pair of two, or half a character at the end) is refused whole:
+  it cannot be opened to be repaired
+- [ ] A character typed or pasted into a Latin-1 file that Latin-1 has no
+  byte for becomes `?` at once, without a word in the status line; and
+  the encoding of a file cannot be changed
 - [ ] Never run on a real desktop: every check was under Xvfb, with no
   window manager and no other program to exchange clipboard text with
 - [ ] A demo script whose output is cut short (`demo/indent.sh | head`)
@@ -847,7 +944,7 @@ further down, under its name.
   the panes: an `if` in a `match` arm of `app.rs` and a `let ... else`
   in `tree.rs`
 - [ ] A single line of many megabytes is slow to draw far to the right, and
-  a file is read into memory whole
+  a file is kept in memory whole
 
 ## Planned
 
@@ -882,6 +979,22 @@ Asked for since:
   shrunk, with the part that is on screen marked
 - [ ] Minimap: a way to hide it; the cursor, what is selected and the
   find bar's hits in it (fine as it is for now)
+- [x] Line ends: a file with Windows line ends still has them after a
+  save, also one with a few Unix lines among them
+- [x] Line ends: convert a file to all LF or all CRLF, by a click on
+  the status line
+- [ ] Line ends: convert from a palette or by a key (the click is fine
+  for now)
+- [x] Latin-1: accented letters are shown, and the file is saved as
+  Latin-1
+- [ ] Latin-1: say so when a character it has no byte for becomes `?`
+  (silent is fine for now)
+- [x] UTF-16: a file with a byte order mark, in either order, opens
+  readable and is saved as UTF-16 in the same order
+- [x] Big files: a few hundred megabytes open right away and scroll
+  smoothly
+- [ ] Big files: the same shown with a file of that size on a disk,
+  not only through a pipe
 
 Needed before it can replace an everyday editor, besides the gaps above (my
 suggestions, in the order I would do them):
@@ -898,8 +1011,9 @@ suggestions, in the order I would do them):
 
 Smaller things:
 
-- [ ] More characters in the font (accented Latin letters first), bold for
-  colouring
+- [x] Accented Latin letters in the font: all of Latin-1
+- [ ] More characters in the font (the euro sign, curly quotes and dashes
+  first), bold for colouring
 - [x] Dark theme, colour settings
 - [x] Bracket matching, comment/uncomment
 - [x] Brackets and quotes closed or put around a selection, new lines
@@ -909,8 +1023,9 @@ Smaller things:
   colouring on or off
 - [x] Move lines up and down, with Alt+Up and Alt+Down
 - [x] Duplicate lines, with Ctrl+Shift+D
-- [ ] Show spaces, tabs and line ends; convert line ends and encoding; read
-  UTF-16 files
+- [ ] Save big files without holding up the window; edit a file while it
+  is still being read
+- [ ] Show spaces, tabs and line ends; convert the encoding
 - [ ] Word wrap
 - [ ] Insert/overwrite mode, middle-click paste, dragging selected text to
   move it

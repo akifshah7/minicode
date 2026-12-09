@@ -14,12 +14,12 @@
 //! big as it likes; none of that may hold up a key in the window, which
 //! only looks, now and then, at what the thread has sent it so far.
 //!
-//! A file is read as a tab would read it (`Document::from_bytes`), so a
+//! A file is read as a tab would read it (`Document::read`), so a
 //! line number or a place in the text means the same here as in the tab
 //! that later shows the file. A file that is open in a tab is searched
 //! as it is in that tab, not as it is on the disk.
 
-use crate::document::Document;
+use crate::document::{Document, Encoding};
 use crate::files::{Left, Scope, Step, Walk};
 use crate::find::{Query, Search};
 use crate::rope::Rope;
@@ -110,8 +110,9 @@ pub struct Counts {
     /// Files that were searched, and the bytes of text in them.
     pub searched: usize,
     pub bytes: u64,
-    /// Files left out: not text (a zero byte in it, or UTF-16), not to
-    /// be read, longer than `Limits::bytes`.
+    /// Files left out: not text (a zero byte in it, or the mark of
+    /// UTF-16 before something else), not to be read, longer than
+    /// `Limits::bytes`.
     pub binary: usize,
     pub unreadable: usize,
     pub too_big: usize,
@@ -390,13 +391,11 @@ impl Worker {
                     return None;
                 }
             }
-            // As a tab would refuse it: UTF-16, or a zero byte, which
-            // text never holds and programs, pictures and archives do.
-            // Most of those have one near their start, and are let go
-            // of there.
-            let utf16 = before < 2
-                && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]));
-            if utf16 || bytes[before..].contains(&0) {
+            // As a tab would refuse it: a zero byte, which text never
+            // holds and programs, pictures and archives do. Most of
+            // those have one near their start, and are let go of there.
+            // Only UTF-16 text is full of them, and is read to its end.
+            if Encoding::utf16_of(&bytes).is_none() && bytes[before..].contains(&0) {
                 self.counts.binary += 1;
                 return None;
             }
@@ -409,7 +408,17 @@ impl Worker {
                 return None;
             }
         }
-        Some(Document::from_bytes(bytes).text)
+        if Encoding::utf16_of(&bytes).is_none() {
+            return Some(Document::from_bytes(bytes).text);
+        }
+        match Document::read(bytes) {
+            Ok(doc) => Some(doc.text),
+            // It has the mark of UTF-16 and is something else.
+            Err(_) => {
+                self.counts.binary += 1;
+                None
+            }
+        }
     }
 
     /// Searches one file, and sends what was found in it.
@@ -779,8 +788,10 @@ mod tests {
         let mut late = b"word ".repeat(11);
         late.push(0);
         fs::write(dir.file("late-zero"), late).unwrap();
-        // "word" in UTF-16, with its byte order mark.
+        // "word" in UTF-16, with its byte order mark, and the same cut
+        // off in the middle of the d, which is no text.
         fs::write(dir.file("utf16.txt"), b"\xFF\xFEw\0o\0r\0d\0").unwrap();
+        fs::write(dir.file("utf16-cut.txt"), b"\xFF\xFEw\0o\0r\0d").unwrap();
         // What is no file at all: a socket, and a link that leads nowhere.
         let _socket = std::os::unix::net::UnixListener::bind(dir.file("socket")).unwrap();
         std::os::unix::fs::symlink("nowhere", dir.file("dangling")).unwrap();
@@ -801,6 +812,8 @@ mod tests {
             [
                 "a.txt (1)",
                 "  1: a [word]",
+                "utf16.txt (1)",
+                "  1: [word]",
                 "z.txt (1)",
                 "  1: the last [word]"
             ]
@@ -808,8 +821,8 @@ mod tests {
         assert_eq!(
             counts,
             Counts {
-                searched: 2,
-                bytes: 21,
+                searched: 3,
+                bytes: 25,
                 binary: 3,
                 unreadable: 2,
                 too_big: 1,
@@ -1089,6 +1102,10 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.file("mixed.txt"), "one café\r\ntwo café\nthree café\r").unwrap();
+        // UTF-16, the high byte of each two first, with CR LF.
+        let utf16 = "\u{FEFF}no hit\r\n𝄞 café\r\nle café";
+        let utf16: Vec<u8> = utf16.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        fs::write(dir.file("utf16.txt"), utf16).unwrap();
         let (files, counts) = hunt(&dir, text("CAFÉ"));
         assert_eq!(
             listed(&files),
@@ -1100,12 +1117,15 @@ mod tests {
                 "  1: [café] au lait",
                 "  2: un autre [café], s'il vous plaît",
                 "mixed.txt (3)",
-                "  1: one [café]\r",
+                "  1: one [café]",
                 "  2: two [café]",
                 "  3: three [café]\r",
+                "utf16.txt (2)",
+                "  2: 𝄞 [café]",
+                "  3: le [café]",
             ]
         );
-        assert_eq!(counts.searched, 3);
+        assert_eq!(counts.searched, 4);
         for file in &files {
             let doc = Document::open_existing(&file.path).unwrap();
             for line in &file.lines {

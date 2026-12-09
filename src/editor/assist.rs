@@ -838,6 +838,18 @@ impl Editor {
         self.shown_pair = Some((key, pair));
         pair
     }
+
+    /// Whether the colouring has now read as far as a view that was
+    /// drawn before it had (see `Colouring::take_reached`). The bracket
+    /// at the cursor was looked for without knowing what is a comment
+    /// there, and is looked for again.
+    pub fn colours_reached(&mut self) -> bool {
+        let reached = self.colours.take_reached();
+        if reached {
+            self.shown_pair = None;
+        }
+        reached
+    }
 }
 
 #[cfg(test)]
@@ -1411,6 +1423,13 @@ mod tests {
         ed
     }
 
+    /// The text as a save would write it.
+    fn saved(ed: &Editor) -> String {
+        let mut out = Vec::new();
+        ed.doc.write_to(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     fn toggled(name: &str, text: &str) -> String {
         let mut ed = selected(name, text);
         assert!(ed.toggle_comment());
@@ -1479,11 +1498,11 @@ mod tests {
         assert_eq!(marked(&ed), text);
         // Mixed line ends are kept, also by Markdown's closing sign.
         let mut ed = selected("a.md", "[one\r\ntwo]\n");
-        assert_eq!(ed.doc.text.to_string(), "one\r\ntwo\n", "kept as they are");
+        assert_eq!(saved(&ed), "one\r\ntwo\n", "kept as they are");
         assert!(ed.toggle_comment());
-        assert_eq!(ed.doc.text.to_string(), "<!-- one -->\r\n<!-- two -->\n");
+        assert_eq!(saved(&ed), "<!-- one -->\r\n<!-- two -->\n");
         assert!(ed.toggle_comment());
-        assert_eq!(ed.doc.text.to_string(), "one\r\ntwo\n");
+        assert_eq!(saved(&ed), "one\r\ntwo\n");
     }
 
     #[test]
@@ -1929,9 +1948,9 @@ mod tests {
         // Mixed line ends are kept.
         let mut ed = selected("a.py", "[a\r\nb]\n");
         ed.indent();
-        assert_eq!(ed.doc.text.to_string(), "    a\r\n    b\n");
+        assert_eq!(saved(&ed), "    a\r\n    b\n");
         ed.outdent();
-        assert_eq!(ed.doc.text.to_string(), "a\r\nb\n");
+        assert_eq!(saved(&ed), "a\r\nb\n");
     }
 
     // ---- the bracket at the cursor ----------------------------------------------
@@ -2037,7 +2056,7 @@ mod tests {
         println!("{} MB of Rust, {lines} lines", bytes >> 20);
         // The background work is done: every line's state is known.
         let t = Instant::now();
-        ed.colours.mark_before(&ed.doc, usize::MAX);
+        ed.colours.mark_at(&ed.doc, usize::MAX);
         println!("read to the end once: {:.0?}", t.elapsed());
         let timed = |ed: &mut Editor, what: &str, f: &mut dyn FnMut(&mut Editor)| {
             let (t, was) = (Instant::now(), ed.colours.read);

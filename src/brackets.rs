@@ -592,7 +592,7 @@ mod tests {
         assert!(read < REACH + 2 * line.len() + 16, "read {read} bytes");
         // Backwards the text up to the bracket has to be read once, for
         // the states of its lines; the search itself gives up in time.
-        colours.mark_before(&doc, usize::MAX);
+        colours.mark_at(&doc, usize::MAX);
         let before = colours.read;
         assert_eq!(partner(&mut colours, &doc, close).1, Found::TooFar);
         let read = (colours.read - before) as usize;

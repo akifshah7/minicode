@@ -778,6 +778,8 @@ impl App {
         let open = self
             .tabs
             .iter()
+            // But not one whose tab has only the start of it so far.
+            .filter(|ed| !ed.doc.is_loading())
             .filter_map(|ed| Some((ed.doc.real_path()?, ed.doc.text.clone())))
             .collect();
         let scope = Scope {
@@ -896,18 +898,10 @@ impl App {
                     return;
                 }
                 self.find.wanted = None;
-                let ed = self.editor_mut();
-                if line.still_in(&ed.doc.text) {
-                    ed.show(line.hit.clone());
-                } else {
-                    // The text is not what was searched: the line with
-                    // that number, as near as there is one.
-                    let text = &ed.doc.text;
-                    let at = text.line_to_byte(line.number.min(text.line_count() - 1));
-                    ed.show(at..at);
-                    let name = ed.doc.name();
-                    self.note(format!("{name} has changed since it was searched"));
-                }
+                // In a file that is still being read, when it has been
+                // read that far.
+                self.editor_mut().later = Some(Later::Hit(Box::new(line)));
+                self.arrive(self.active);
                 if to_text {
                     self.results.focus = false;
                 }

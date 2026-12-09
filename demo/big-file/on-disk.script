@@ -1,0 +1,18 @@
+# A file of 35 MB: the window is there with its first megabyte, and the
+# commands do not wait for the rest.
+reading go-on
+status 1 as the window opens
+key pagedown 5
+status 2 PageDown x5
+# A line that is not there yet: the cursor goes to it when it is.
+key ctrl+g
+type 1300000
+key enter
+status 3 Ctrl+G 1300000 Enter
+reading wait
+status 4 when all of it has been read
+# Now it is a file like any other.
+type x
+status 5 a letter typed
+key ctrl+z
+status 6 Ctrl+Z
